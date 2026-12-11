@@ -317,6 +317,23 @@
 
 #include "bf16.h"
 
+// -DMROPE (the Qwen family's M-RoPE, mrope.h): attn_prep ropes row p at p + Control::rope_shift - with BATCH_ROWS, at
+// p + the row's own word BROW_SHIFT of the row table (runtime::BatchRow::shift: each row is its slot's request's).
+// Unset, ROPE_P is the identity and the source below is token for token what it was, but for the pair of parentheses
+// it leaves around pm in the BATCH_ROWS builds.
+#ifdef MROPE
+#ifdef BATCH_ROWS
+#ifndef BROW_SHIFT
+#error "attn_prep BATCH_ROWS with MROPE: BROW_SHIFT (the row table's shift word) must be defined"
+#endif
+#define ROPE_P(p) ((p) + rows[m * BROW_WORDS + BROW_SHIFT])
+#else
+#define ROPE_P(p) ((p) + ctrl[CTRL_SHIFT])
+#endif
+#else
+#define ROPE_P(p) (p)
+#endif
+
 // sigmoid(x) = 1 / (1 + exp(-x)), plain `exp` (not `native_exp`). It is the
 // LAST op of attn_reduce for the same reason prep.cl keeps its SiLU last:
 // everything before it stays bit-comparable with the host.
@@ -413,9 +430,9 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
   // the two land on the same bits. cos/sin come from the loader's table, which
   // computed the angles in double (docs/13-loader.md, "The RoPE table").
 #ifndef BATCH_ROWS
-  __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pos + m) * 2 * ROT_HALF;
 #else
-  __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif
   float outv;
   if (i < ROT_HALF) {

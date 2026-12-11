@@ -151,6 +151,19 @@ add_executable(prefix_disk_test server/prefix_disk_test.cc)
 target_include_directories(prefix_disk_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_disk_test PRIVATE b70_server)
 add_test(NAME prefix_disk_test COMMAND prefix_disk_test)
+# host: an encoded prompt's images expanded (server/images.h) - the ids, the M-RoPE positions and delta against
+# transformers' get_rope_index (tests/server/qwen4_mrope_cases.json), the prefix cache's keys, the feature rows.
+add_executable(images_test server/images_test.cc)
+target_include_directories(images_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(images_test PRIVATE b70_server)
+add_test(NAME images_test COMMAND images_test ${CMAKE_SOURCE_DIR})
+# host: chat requests with images over HTTP on the mock engines and a fake vision side - the serial server and the
+# scheduler, the prefix cache on and off (restores past an unchanged image only), /tokenize, the refusals.
+add_executable(images_server_test server/images_server_test.cc)
+target_include_directories(images_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(images_server_test PRIVATE b70_server)
+add_test(NAME images_server_test COMMAND images_server_test)
+
 add_executable(prefix_server_test server/prefix_server_test.cc)
 target_include_directories(prefix_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_server_test PRIVATE b70_server)
@@ -710,7 +723,7 @@ if(B70_VERIFY_M8 AND B70_MTP)
       kernel_gemv_bf16_M${MM}_K5120_N128_C16_S16 kernel_prep_res_fold_M${MM}_K5120_SP0_G20
       kernel_prep_res_fold_M${MM}_K5120_SP4_G20 kernel_prep_norm_finish_M${MM}_K5120_G20_W20
       kernel_prep_silu_mul_M${MM} kernel_prep_gated_head_M${MM} kernel_embed_gather_M${MM}
-      kernel_argmax_stage1_M${MM} kernel_attn_prep_M${MM} kernel_attn_v2_M${MM}_T${ATTN_V2_TGT}
+      kernel_argmax_stage1_M${MM} kernel_attn_prep_M${MM}_MR kernel_attn_v2_M${MM}_T${ATTN_V2_TGT}
       kernel_gdn_step_slots_M${MM}_N8 kernel_gemv_bf16_M${MM}_K10240_N5120
       kernel_gemv_bf16_M${MM}_K5120_N14336 kernel_prep_norm_finish_M${MM}_K5120_G20_W20_X10240_P2
       kernel_prep_res_fold_M${MM}_K5120_SP0_G20_P2 kernel_prep_res_fold_M${MM}_K5120_SP1_G20_Z kernel_attn_prep_M${MM}_S1)
@@ -2233,7 +2246,7 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
     --layers --kv-cache
-    --prefill-backend)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -2371,6 +2384,20 @@ if(B70_KV8 AND COMMAND b70_kv8_twin)
   b70_kv8_twin(tp_decode)
 endif()
 
+# Qwen3.8-27B's images in runtime::Engine, one card / tp: M-RoPE positions and injected rows through the prompt pass
+# (cut inside, before and after the image) and the decode lists. SKIP 77 without a card (or two for tp).
+# Run: ctest -R qwen_media, or the binary with `<checkpoint> one tp [--mtp]`.
+add_executable(qwen_media_test runtime/qwen_media_test.cc)
+target_include_directories(qwen_media_test PRIVATE ${CMAKE_SOURCE_DIR}/src
+  ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
+target_link_libraries(qwen_media_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+add_dependencies(qwen_media_test ${B70_DECODE_LIST_KERNELS} ${B70_PREFILL_KERNELS} ${TP_TARGETS})
+add_test(NAME qwen_media_test COMMAND qwen_media_test ${B70_TEST_SNAPSHOT})
+set_tests_properties(qwen_media_test PROPERTIES LABELS "checkpoint;vision" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  SKIP_RETURN_CODE 77 TIMEOUT 3600)
+add_test(NAME qwen_media_mtp_test COMMAND qwen_media_test ${B70_TEST_SNAPSHOT} one tp --mtp)
+set_tests_properties(qwen_media_mtp_test PROPERTIES LABELS "checkpoint;vision;mtp" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # tensor-parallel prefill on both cards (both cards visible) - tp_prefill_test against one card's Engine::prefill
 # on card 0: T1 (Controls, the following decode steps' residual taps) bitwise between the cards, T2 judged by the
 # golden tie rule (ids), chunk invariance (1024 vs 2048) and replay bitwise; bf16 and (the _kv8 twin) int8 KV.
@@ -2797,7 +2824,7 @@ set_tests_properties(qwen4exp_ple_test PROPERTIES LABELS qwen4exp)
 # the memory plan - N per card, the split by bytes, the full model refused. Host only.
 add_executable(qwen4exp_plan_test runtime/qwen4exp_plan_test.cc)
 target_include_directories(qwen4exp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan)
+target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower)
 add_test(NAME qwen4exp_plan_test COMMAND qwen4exp_plan_test)
 set_tests_properties(qwen4exp_plan_test PROPERTIES LABELS qwen4exp)
 # the loader on the card - the synthetic checkpoint (with the MTP head) and our export at 18 layers
@@ -2858,7 +2885,7 @@ if(B70_Q4EXP)
     kernel_gemv_M1_K2560_N16384_S1_L0 kernel_gemv_bf16_M1_K2560_N128_C16_S16
     kernel_gdn_step_M1 kernel_prep_gated_head_M1_SIG kernel_gemv_M1_K6144_N2560_S8_L0
     kernel_gemv_M1_K2560_N13312_S2_L0 kernel_gemv_bf16_M1_K2560_N640_C16_S16
-    kernel_attn_prep_M1_Q24KV2 kernel_q4_qsa_M1_T512_W1024_I4H kernel_q4_qsa_attn_M1_T32
+    kernel_attn_prep_M1_Q24KV2_MR kernel_q4_qsa_M1_T512_W1024_MR_I4H kernel_q4_qsa_attn_M1_T32
     kernel_gemv_bf16_M1_K2560_N528_C16_S16 kernel_q4_route_M1_E512_T10_N528_L256
     kernel_q4_moe_M1_E512_T10_D2560_I640_SH4
     kernel_q4_moe_M1_E512_T10_D2560_I640_SH4_TBL kernel_q4_expert_check
@@ -2872,6 +2899,18 @@ if(B70_Q4EXP)
   target_link_libraries(qwen4exp_variant_names_test PRIVATE b70_qwen4exp_model)
   b70_target_kernel_dir(qwen4exp_variant_names_test)
   target_compile_definitions(qwen4exp_variant_names_test PRIVATE B70_SOURCE_DIR="${CMAKE_SOURCE_DIR}")   # the configs
+  # Flash-Next's M-RoPE twins (src/kernels/CMakeLists.txt: every `_MR` binary at its heads, the one card's 24 / 2 and a
+  # tp card's 12 / 1, and the q4_qsa twins the q4m set shares; the pool block's paged ones are in
+  # qwen4exp_pool_names_test)
+  get_property(_q4_kernel_targets DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
+  set(_q4_mr "")
+  foreach(_t IN LISTS _q4_kernel_targets)
+    if(_t MATCHES "^kernel_(attn_prep_M[0-9]+_Q(24KV2|12KV1)|pf_attn_prep_(q16|kv8)_Q(24KV2|12KV1)|\
+q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
+       AND NOT _t MATCHES "_PG[0-9]+$")
+      list(APPEND _q4_mr ${_t})
+    endif()
+  endforeach()
   # The shape sets' binaries (src/kernels/CMakeLists.txt's B70_Q4_SET_<set>: missing_<name> where no target builds
   # one) and the small-M block's (the sets' gemm_sm rows).
   set(_q4_set_args "")
@@ -2904,7 +2943,7 @@ if(B70_Q4EXP)
     endforeach()
   endforeach()
   add_test(NAME qwen4exp_variant_names_test COMMAND qwen4exp_variant_names_test ${B70_Q4EXP_DECODE_KERNELS}
-    ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS})
+    --mr ${_q4_mr} ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS})
   set_tests_properties(qwen4exp_variant_names_test PROPERTIES LABELS qwen4exp)
   # Host: the paged binaries the pool-form lists bind (kernels::qwen4exp::pool_variants) are exactly the pool block's.
   add_executable(qwen4exp_pool_names_test kernels/qwen4exp_pool_names_test.cc)
@@ -2951,7 +2990,8 @@ if(B70_Q4EXP)
     kernel_q4_hc_down_i8_M1_N336_KS32 kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_slab_i8_N336    # prefill forms (test 8)
-    kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W256_PF)   # test 9, --bench-qsa-i4: the bf16 reference forms
+    kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W256_PF   # test 9, --bench-qsa-i4: the bf16 reference forms
+    kernel_q4_qsa_M1_T512_W1024_I4H kernel_q4_qsa_M2048_T512_W256_PF_I4H)   # and the int4 forms without M-RoPE
   foreach(MM 1 2 3 4)   # --bench-hc8: lead 4's pair (the down _A, the up-mix _A; _R<M>C16 at M >= 2)
     # the bf16 mixer form no list binds: test 8's and the bench's comparison for the int8 one, test 7 / 8 (e)'s twins
     add_dependencies(qwen4exp_kernels_test kernel_q4_hc_up_mix_M${MM}_I_B kernel_q4_hc_up_mix_M${MM}_B
@@ -3034,7 +3074,7 @@ if(B70_Q4EXP)
     target_link_libraries(qwen4exp_tp_test PRIVATE b70_qwen4exp_prefill b70_l0)   # forcepf: prefills
     add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_DECODE_KERNELS} kernel_gemv_M1_K2560_N8192_S1_L0_KS4
       kernel_gemv_M1_K2560_N6656_S2_L0 kernel_gemv_M1_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M1_K2560_N124160
-      kernel_prep_gated_head_M1_GK8V24_SIG kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1
+      kernel_prep_gated_head_M1_GK8V24_SIG kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1_MR
       kernel_q4_qsa_attn_M1_T32_Q12KV1 kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L
       kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L
       kernel_tp_cross_M1_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M1_K2560_G20_S4_X_R1_sum_W64
@@ -3097,7 +3137,7 @@ if(B70_Q4EXP)
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_SHX kernel_pf_moe_q4gemm_K640_N2560_TBL
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_AIX kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_AIX
     kernel_pf_gated_head_SIG_OB kernel_q4_pf_bf16_slab_K2560_N640
-    kernel_pf_attn_prep_q16_Q24KV2 kernel_q4_qsa_M2048_T512_W256_PF_I4H kernel_pf_flash_attn_Q24KV2
+    kernel_pf_attn_prep_q16_Q24KV2_MR kernel_q4_qsa_M2048_T512_W256_MR_PF_I4H kernel_pf_flash_attn_Q24KV2
     kernel_q4_pf_sparse_attn_Q24KV2 kernel_pf_attn_Q24KV2
     kernel_pf_moe_router_K2560_N528 kernel_q4_route_M1_E512_T10_N528_L256 kernel_q4_pf_moe_E512_T10_D2560_I640_L256
     kernel_q4_ple_gather_M2048_BF16_PF
@@ -3107,7 +3147,7 @@ if(B70_Q4EXP)
     kernel_q4_hc_combine_norm_M4096_E kernel_q4_hc_combine_norm_M4096_S1 kernel_q4_hc_combine_norm_M4096_Y
     kernel_q4_hc_combine_norm_M4096_Y_MOE
     kernel_q4_hc_combine_norm_M4096_X kernel_q4_hc_combine_norm_M4096_Y_NN kernel_q4_hc_up_gemm_M4096_D512
-    kernel_q4_qsa_M4096_T512_W256_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
+    kernel_q4_qsa_M4096_T512_W256_MR_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
     kernel_q4_pf_ple_C4096 kernel_pf_dequant_slab_K2560_N16384_L0_BS kernel_pf_dequant_slab_K2560_N13312_L0_BS
     kernel_pf_gemm_T0_R kernel_pf_gemm_T0_B16_R kernel_pf_gemm_T0_HCFIN_R)
   # Host: the names the walk binds (kernels::qwen4exp::prefill_variants) are exactly this list.
@@ -3257,7 +3297,7 @@ set(_q4_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
 if(B70_Q4EXP AND B70_TP)
   set(B70_Q4EXP_TP_KERNELS kernel_gemv_M1_K2560_N8192_S1_L0_KS4 kernel_gemv_M1_K2560_N6656_S2_L0
     kernel_gemv_M1_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M1_K2560_N124160 kernel_prep_gated_head_M1_GK8V24_SIG
-    kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1 kernel_q4_qsa_attn_M1_T32_Q12KV1
+    kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1_MR kernel_q4_qsa_attn_M1_T32_Q12KV1
     kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L
     kernel_tp_cross_M1_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M1_K2560_G20_S4_X_R1_sum_W64
     kernel_tp_argmax_M1_N124160_U124160_B0 kernel_tp_argmax_M1_N124160_U123917_B124160)
@@ -3265,7 +3305,7 @@ if(B70_Q4EXP AND B70_TP)
     kernel_pf_int4_slab_K3072_N2560 kernel_pf_gdn_front_GK8V24_PL kernel_pf_gdn_conv_GK8V24_AB256
     kernel_pf_gated_head_GK8V24_SIG_OB kernel_pf_gdn_conv_GK8V24 kernel_pf_gdn_intra_GK8V24 kernel_pf_gdn_scan_GK8V24_OB kernel_pf_gdn_scan_GK8V24_OB_V16
     kernel_pf_gdn_front_GK8V24_PL_PB kernel_pf_gated_head_GK8V24_SIG_OB_PB
-    kernel_pf_attn_prep_q16_Q12KV1 kernel_pf_attn_Q12KV1 kernel_pf_flash_attn_Q12KV1 kernel_q4_pf_sparse_attn_Q12KV1
+    kernel_pf_attn_prep_q16_Q12KV1_MR kernel_pf_attn_Q12KV1 kernel_pf_flash_attn_Q12KV1 kernel_q4_pf_sparse_attn_Q12KV1
     kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX kernel_pf_moe_q4gemm_K2560_N640_SILU_TBL_SHX kernel_pf_moe_q4gemm_K320_N2560
     kernel_pf_moe_q4gemm_K320_N2560_TBL kernel_q4_pf_moe_combine_tp_E512_T10_D2560
     kernel_q4_hc_combine_norm_M2048_S2 kernel_q4_hc_combine_norm_M2048_S2_NN kernel_q4_hc_combine_norm_M1_B2
@@ -3580,7 +3620,7 @@ if(B70_Q4EXP AND B70_MTP)
   set(_q4moe_per_row "")
   set(B70_Q4EXP_MTP_KERNELS kernel_q4_pf_ple_C4 kernel_q4_mtp_M2048_SINGLE_PF
     kernel_q4_mtp_M4096_SINGLE_PF kernel_q4_pf_bf16_slab_K2560_N2560
-    kernel_pf_attn_prep_q16_Q24KV2_KVO
+    kernel_pf_attn_prep_q16_Q24KV2_KVO kernel_q4_qsa_M2048_T512_W256_PF_I4H kernel_q4_qsa_M4096_T512_W256_PF_I4H
     # the head's bf16 layer: its q||gate||k||v slab (the prefill pass); the draft step's M = 1 binaries
     kernel_q4_pf_bf16_slab_K2560_N13312 kernel_q4_hc_combine_norm_M1_S1 kernel_gemv_bf16_M1_K6144_N2560
     kernel_gemv_bf16_M1_K2560_N13312 kernel_attn_prep_M1_Q24KV2_S1 kernel_q4_moe_M1_E512_T10_D2560_I640_SHB)
@@ -3601,12 +3641,12 @@ if(B70_Q4EXP AND B70_MTP)
         kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K6144_N2560 kernel_gemv_bf16_M${MM}_K2560_N13312 kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16
         kernel_gemv_bf16_M${MM}_K2560_N640_C16_S16 kernel_gemv_bf16_M${MM}_K2560_N528_C16_S16
         kernel_gemv_bf16_M${MM}_K2560_N12800 kernel_gemv_bf16_M${MM}_K2560_N248320 kernel_gemv_i8w_M${MM}_K2560_N248320
-        kernel_embed_gather_M${MM}_D2560 kernel_prep_gated_head_M${MM}_SIG kernel_attn_prep_M${MM}_Q24KV2
+        kernel_embed_gather_M${MM}_D2560 kernel_prep_gated_head_M${MM}_SIG kernel_attn_prep_M${MM}_Q24KV2_MR
         kernel_attn_prep_M${MM}_Q24KV2_S1 kernel_q4_hc_combine_norm_M${MM}_E
         kernel_q4_hc_combine_norm_M${MM}_S8 kernel_q4_hc_combine_norm_M${MM}_Y kernel_q4_hc_combine_norm_M${MM}_Y_NN
         kernel_q4_hc_combine_norm_M${MM}_X kernel_q4_hc_up_mix_M${MM}_I_Q8_B kernel_q4_hc_up_mix_M${MM}_Q8_B
         kernel_q4_ple_gather_M${MM}_BF16 kernel_q4_ple_gather_M${MM}_BF16_ST kernel_q4_ple_gather_M${MM}_F32
-        kernel_q4_qsa_M${MM}_T512_W1024_I4H
+        kernel_q4_qsa_M${MM}_T512_W1024_MR_I4H
         kernel_q4_qsa_attn_M${MM}_T32 kernel_q4_route_M${MM}_E512_T10_N528_L256
         kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SH4_U kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SH4_TBL_U)
       # the per-row MoE at M rows: the union's reference (qwen4exp_moe_union_test), no list binds it; the combine's S 1
@@ -3668,7 +3708,7 @@ if(B70_Q4EXP AND B70_MTP)
   endforeach()
   if(B70_VERIFY_M8)   # the 16-row verify list (src/kernels/CMakeLists.txt's 16-row block, kernels::qwen4exp::wide_variants)
     set(B70_Q4EXP_WIDE_KERNELS kernel_embed_gather_M16_D2560 kernel_gdn_step_defer_M16_G1 kernel_prep_gated_head_M16_SIG
-      kernel_attn_prep_M16_Q24KV2 kernel_attn_prep_M16_Q24KV2_S1 kernel_q4_qsa_M16_T512_W1024_PF_I4H_LD640
+      kernel_attn_prep_M16_Q24KV2_MR kernel_attn_prep_M16_Q24KV2_S1 kernel_q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640
       kernel_q4_qsa_attn_M16_T32 kernel_q4_route_M16_E512_T10_N528_L256 kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_U_PL
       kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL_CPU
       kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_U_PLR kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PLR
@@ -3682,7 +3722,7 @@ if(B70_Q4EXP AND B70_MTP)
       kernel_gemm_sm_M16_K2560_N16384_S1_L0_mg_g256 kernel_gemm_sm_M16_K2560_N13312_S2_L0_mg
       kernel_gemm_sm_M16_K6144_N2560_S8_L0_mg kernel_gemm_sm_i8w_M16_K2560_N248320_wg)
     if(B70_KV8)
-      list(APPEND B70_Q4EXP_WIDE_KERNELS kernel_attn_prep_M16_Q24KV2_KV8 kernel_attn_prep_M16_Q24KV2_S1_KV8
+      list(APPEND B70_Q4EXP_WIDE_KERNELS kernel_attn_prep_M16_Q24KV2_MR_KV8 kernel_attn_prep_M16_Q24KV2_S1_KV8
         kernel_q4_qsa_attn_M16_T32_KV8)
     endif()
     add_dependencies(qwen4exp_mtp_test ${B70_Q4EXP_WIDE_KERNELS})
@@ -3878,7 +3918,7 @@ if(B70_Q4EXP AND B70_MTP)
       if(NOT MM EQUAL 1)
         list(APPEND B70_Q4EXP_TP_MTP_KERNELS kernel_gemv_M${MM}_K2560_N8192_S1_L0_KS4 kernel_gemv_M${MM}_K2560_N6656_S2_L0
           kernel_gemv_M${MM}_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M${MM}_K2560_N124160 kernel_prep_gated_head_M${MM}_GK8V24_SIG
-          kernel_attn_prep_M${MM}_Q12KV1 kernel_q4_qsa_attn_M${MM}_T32_Q12KV1
+          kernel_attn_prep_M${MM}_Q12KV1_MR kernel_q4_qsa_attn_M${MM}_T32_Q12KV1
           kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_L kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_L
           kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_L_U kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_L_U
           kernel_tp_cross_M${MM}_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M${MM}_K2560_G20_S4_X_R1_sum_W64
@@ -3924,14 +3964,14 @@ if(B70_Q4EXP AND B70_MTP)
     if(B70_VERIFY_M8 AND DEFINED B70_Q4EXP_WIDE_KERNELS)
       set(_q4tpw kernel_gemm_sm_M16_K2560_N8192_S1_L0_mg_g256 kernel_gemm_sm_M16_K2560_N6656_S2_L0_mg_g256
         kernel_gemm_sm_M16_K3072_N2560_S1_L0_wg_mg_tp kernel_gemv_i8w_M16_K2560_N124160 kernel_gdn_step_defer_M16_GK8V24_G1
-        kernel_prep_gated_head_M16_GK8V24_SIG kernel_attn_prep_M16_Q12KV1 kernel_q4_qsa_attn_M16_T32_Q12KV1
+        kernel_prep_gated_head_M16_GK8V24_SIG kernel_attn_prep_M16_Q12KV1_MR kernel_q4_qsa_attn_M16_T32_Q12KV1
         kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL
         kernel_tp_argmax_M16_N124160_U124160_B0 kernel_tp_argmax_M16_N124160_U123917_B124160)
       foreach(R 0 1)
         list(APPEND _q4tpw kernel_tp_cross_M16_K2560_G20_S1_X_R${R}_sum_W32 kernel_tp_cross_M16_K5120_G40_S1_X_R${R}_sum)
       endforeach()
       if(B70_KV8)
-        list(APPEND _q4tpw kernel_attn_prep_M16_Q12KV1_KV8 kernel_q4_qsa_attn_M16_T32_Q12KV1_KV8)
+        list(APPEND _q4tpw kernel_attn_prep_M16_Q12KV1_MR_KV8 kernel_q4_qsa_attn_M16_T32_Q12KV1_KV8)
       endif()
       add_dependencies(qwen4exp_tp_mtp_test ${_q4tpw} ${B70_Q4EXP_WIDE_KERNELS})
       # the 8-row verify lists under tp (the head's engine captures them): W1-W5, bf16 and int8 KV
@@ -3987,7 +4027,48 @@ if(TARGET b70-serve)
     EXPECT "runs at most 8 requests at once on two cards")
   b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${_q4_cfg} --max-num-seqs 5 --parallel 1
     EXPECT "runs at most 4 requests at once on one card")
+  # --vision: a named checkpoint that resolves (tests/model/qwen4-moe: Qwen4-35B-A3B's model_type stub)
+  b70_serve_reject(cli_reject_serve_qwen4_moe_vision_missing ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
+  # Flash-Next takes the same flags: a named checkpoint that does not resolve, and one without a tower (the stub)
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_missing ${_q4_cfg} --layers 4 --parallel 1
+    --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_no_tower ${_q4_cfg} --layers 4 --parallel 1 --vision ${_q4_cfg}
+    EXPECT "holds no vision tower (model.visual.*)")
+  # off by default: --vision on asks for the served checkpoint's own tower, and --vision-max-pixels needs a tower on
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_on_no_tower ${_q4_cfg} --layers 4 --parallel 1 --vision on
+    EXPECT "holds no vision tower (model.visual.*)")
+  b70_serve_reject(cli_reject_serve_vision_max_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off")
+  # --vision-min-pixels: the tower off, a value that is no size, above the largest image, and Inkling 2 Mini's processor
+  # that never rescales (tests/model/inkling2: its model_type stub)
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision-min-pixels 524288
+    EXPECT "--vision-min-pixels sets the vision tower's smallest image, and the tower is off: add --vision on")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_zero ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --vision-min-pixels 0 EXPECT "--vision-min-pixels 0 is no image size")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_above_max ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --vision-min-pixels 4194305
+    EXPECT "--vision-min-pixels 4194305 is above --vision-max-pixels 4194304, the largest image")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_above_given_max ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe
+    --spec off --parallel 1 --vision on --vision-max-pixels 1000000 --vision-min-pixels 2000000
+    EXPECT "--vision-min-pixels 2000000 is above --vision-max-pixels 1000000")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --vision-min-pixels 524288 EXPECT "--vision-min-pixels: Inkling 2 Mini's image processor cuts 40 x 40 pixel tiles")
+  # Inkling 2 Mini's own: --vision on with no tower in the checkpoint (the stub), --vision-max-pixels with the tower off
+  b70_serve_reject(cli_reject_serve_vision_no_tower_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2 --vision on
+    EXPECT "holds no vision tower (model.visual.backbone.*)")
+  b70_serve_reject(cli_reject_serve_vision_max_pixels_off_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off: add --vision on")
   set_tests_properties(
+    cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero cli_reject_serve_vision_min_pixels_above_max
+    cli_reject_serve_vision_min_pixels_above_given_max cli_reject_serve_vision_min_pixels_inkling
+    cli_reject_serve_vision_no_tower_inkling cli_reject_serve_vision_max_pixels_off_inkling
+    PROPERTIES LABELS qwen4exp)
+  set_tests_properties(
+    cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
+    cli_reject_serve_qwen4exp_vision_on_no_tower cli_reject_serve_vision_max_pixels_off
+    cli_reject_serve_qwen4_moe_vision_missing
     cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one
     cli_reject_serve_qwen4exp_tokenizer
     cli_reject_serve_layers_other PROPERTIES LABELS qwen4exp)
@@ -4461,6 +4542,25 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
     RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   set_tests_properties(qwen4_moe_dflash_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash" SKIP_RETURN_CODE 77
     TIMEOUT 1800)
+  # Qwen4-35B-A3B's images in the engine (runtime::PromptMedia): M-RoPE positions in every prep and rows injected over
+  # the image pad ids, one card / tp; a text prompt with identity media is bitwise the plain run's. SKIP 77 without the
+  # export, a card (or two for tp). Run: ctest -R qwen4exp_media, or the binary with `one tp --layers N`.
+  add_executable(qwen4exp_media_test runtime/qwen4exp_media_test.cc)
+  b70_target_kernel_dir(qwen4exp_media_test)
+  target_include_directories(qwen4exp_media_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(qwen4exp_media_test PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_l0)
+  target_compile_options(qwen4exp_media_test PRIVATE -freflection)
+  add_test(NAME qwen4exp_media_test COMMAND qwen4exp_media_test "${B70_QWEN4_MOE_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
+  set_tests_properties(qwen4exp_media_test PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # Qwen3.8-Flash-Next's: its export (B70_Q4EXP_SNAPSHOT), the whole model on tp (a load of about 80 s), and 18 layers
+  # on one card and tp with the int8 KV cache and the int8 prompt pass (the _KV8 and _I8S twins).
+  add_test(NAME qwen4exp_media_flash_next_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp)
+  add_test(NAME qwen4exp_media_flash_next_layers_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids one tp kv8 l0-int8 --layers 18)
+  set_tests_properties(qwen4exp_media_flash_next_test qwen4exp_media_flash_next_layers_test
+    PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # the same on two cards (tp), and two requests a drafter session each (one card, tp: each bitwise itself
   # alone in ids and drafts, tests/runtime/qwen4exp_dflash_seqs_test.cc)
   if(B70_TP)
@@ -4720,7 +4820,7 @@ endif()
 # replica, tp) and drafter at --max-len auto and 1,048,576; the refusals of N and of what does not fit.
 add_executable(inkling2_pool_plan_test runtime/inkling2_pool_plan_test.cc)
 target_include_directories(inkling2_pool_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(inkling2_pool_plan_test PRIVATE b70_inkling2_plan b70_runtime)
+target_link_libraries(inkling2_pool_plan_test PRIVATE b70_inkling2_plan b70_runtime b70_vision b70_vision_tower)
 if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
   add_test(NAME inkling2_pool_plan_test COMMAND inkling2_pool_plan_test "${B70_INKLING_SNAPSHOT}" "${B70_INKLING_DFLASH2}")
   set_tests_properties(inkling2_pool_plan_test PROPERTIES LABELS inkling)
@@ -4911,6 +5011,28 @@ if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
            "${B70_ORACLE}/inkling/golden/code.ids" "${B70_ORACLE}/inkling/golden/chat.ids"
            "dflash=${B70_INKLING_DFLASH2}")
   set_tests_properties(inkling2_dflash_accept_test PROPERTIES LABELS inkling SKIP_RETURN_CODE 77)
+endif()
+
+# card (two for tp; skipped, 77, without): Inkling's images - a request's embedding rows over the image tokens of the
+# prompt pass, on one card and tp: identity rows, cuts through the image, the rows used, the drafter, nothing held
+# over.
+add_executable(inkling2_media_test runtime/inkling2_media_test.cc)
+target_include_directories(inkling2_media_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling2_media_test PRIVATE b70_inkling2_runtime)
+foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
+  add_dependencies(inkling2_media_test kernel_${name})
+endforeach()
+if(B70_INKLING_SNAPSHOT)
+  add_test(NAME inkling2_media_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}")
+  add_test(NAME inkling2_media_kv8_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}" kv8)
+  add_test(NAME inkling2_media_int8_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}" int8)
+  set_tests_properties(inkling2_media_test inkling2_media_kv8_test inkling2_media_int8_test
+                       PROPERTIES LABELS "inkling;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  if(B70_INKLING_DFLASH2)   # the DFlash 2 drafter in DSpark's place
+    add_test(NAME inkling2_dflash_media_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}"
+             "dflash=${B70_INKLING_DFLASH2}")
+    set_tests_properties(inkling2_dflash_media_test PROPERTIES LABELS "inkling;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  endif()
 endif()
 
 # card 0: several requests on one card's KV page pool (the engine's pool form; the drafter off) - a request alone is
@@ -5172,6 +5294,87 @@ set_tests_properties(cpu_expert_q4_test PROPERTIES LABELS cpu TIMEOUT 600)
 # its table on canned responses. Host only.
 add_test(NAME served_bench_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/bench/test_served_bench.py)
 add_test(NAME readme_cells_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/docs/test_readme_cells.py)
+# host: image decoding and preprocessing for the vision tower (src/vision) against transformers' Qwen2VLImageProcessor,
+# from the fixtures tools/oracle/qwen4_image_fixtures.py wrote: smart_resize sweep, every fixture bit-exact (JPEG decode
+# within a few levels), digest, data URLs, refusals, truncated and garbled inputs.
+add_executable(image_test vision/image_test.cc)
+target_include_directories(image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(image_test PRIVATE b70_vision)
+add_test(NAME image_test COMMAND image_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+# host: cli::VisionSide's image size limits (--vision-min-pixels, --vision-max-pixels)
+add_executable(vision_side_test cli/vision_side_test.cc)
+target_include_directories(vision_side_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_side_test PRIVATE b70_vision b70_vision_tower b70_server b70_l0)
+add_test(NAME vision_side_test COMMAND vision_side_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+# host: Inkling 2 Mini's image preprocessing (src/vision/inkling_image.h) against transformers' Inkling2ImageProcessor, from
+# the fixtures tools/oracle/inkling2_image_fixtures.py wrote (its inputs are image_test's, plus Inkling's own pictures).
+add_executable(inkling_image_test vision/inkling_image_test.cc)
+target_include_directories(inkling_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_image_test PRIVATE b70_vision)
+add_test(NAME inkling_image_test COMMAND inkling_image_test ${CMAKE_SOURCE_DIR}/tests/vision/inkling_fixtures
+         ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+# ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
+# The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
+# $B70_DATA/oracle-out/qwen4-vision (tools/oracle/qwen4_vision_ref.py writes them) and the export's snapshot. SKIP 77
+# without a card, the snapshot (B70_QWEN4_MOE_SNAPSHOT) or the cases.
+set(B70_QWEN4_MOE_SNAPSHOT "" CACHE STRING "Our Qwen4-35B-A3B W4A16 g64 export (its PLE file beside it)")
+add_executable(qwen4_vision_test runtime/qwen4_vision_test.cc)
+target_include_directories(qwen4_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen4_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(qwen4_vision_test)
+add_dependencies(qwen4_vision_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4
+  kernel_pf_gemm_small_A4_B2_S4)
+add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test "${B70_QWEN4_MOE_SNAPSHOT}" ${B70_ORACLE}/qwen4-vision)
+set_tests_properties(qwen4_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# vis_flash_attn against vis_attn on seeded random q, k, v at several frame sizes, and the device time of both; the same
+# for Inkling's head size (vis_flash_attn_hd64 against vis_attn_hd64). No model data: it needs a card (SKIP 77 without).
+add_executable(vis_flash_attn_test runtime/vis_flash_attn_test.cc)
+target_include_directories(vis_flash_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vis_flash_attn_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(vis_flash_attn_test)
+add_dependencies(vis_flash_attn_test kernel_vis_attn kernel_vis_flash_attn kernel_vis_attn_hd64
+  kernel_vis_flash_attn_hd64)
+add_test(NAME vis_flash_attn_test COMMAND vis_flash_attn_test)
+set_tests_properties(vis_flash_attn_test PROPERTIES LABELS vision SKIP_RETURN_CODE 77 TIMEOUT 600)
+# the sizes and the description, host only
+add_executable(qwen4_vision_plan_test runtime/qwen4_vision_plan_test.cc)
+target_include_directories(qwen4_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen4_vision_plan_test PRIVATE b70_vision_tower b70_l0)
+add_test(NAME qwen4_vision_plan_test COMMAND qwen4_vision_plan_test)
+set_tests_properties(qwen4_vision_plan_test PROPERTIES LABELS vision)
+# the tower's VRAM in Qwen3.8's plans - one card, its slots, replica, tp - host only
+add_executable(qwen_vision_plan_test runtime/qwen_vision_plan_test.cc)
+target_include_directories(qwen_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen_vision_plan_test PRIVATE b70_plan b70_vision_tower b70_l0 b70_dflash_plan b70_dflash_loader
+  b70_model)
+add_test(NAME qwen_vision_plan_test COMMAND qwen_vision_plan_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json)
+set_tests_properties(qwen_vision_plan_test PROPERTIES LABELS vision)
+# ==== Qwen4-35B-A3B's vision tower ==== (end) ====
+
+# ==== Inkling 2 Mini's vision tower (label vision) ==== (begin) ====
+# The tower on the card against transformers' Inkling2VisionModel on the CPU: the oracle's cases under
+# $B70_DATA/oracle-out/inkling2-vision (tools/oracle/inkling2_vision_ref.py writes them) and the Inkling 2 Mini
+# snapshot.
+# SKIP 77 without a card, the snapshot (B70_INKLING_SNAPSHOT) or the cases.
+add_executable(inkling_vision_test runtime/inkling_vision_test.cc)
+target_include_directories(inkling_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(inkling_vision_test)
+add_dependencies(inkling_vision_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4
+  kernel_pf_gemm_small_A4_B2_S4)
+add_test(NAME inkling_vision_test COMMAND inkling_vision_test "${B70_INKLING_SNAPSHOT}" ${B70_ORACLE}/inkling2-vision)
+set_tests_properties(inkling_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# the sizes and the description, host only
+add_executable(inkling_vision_plan_test runtime/inkling_vision_plan_test.cc)
+target_include_directories(inkling_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_vision_plan_test PRIVATE b70_vision_tower b70_vision b70_l0)
+add_test(NAME inkling_vision_plan_test COMMAND inkling_vision_plan_test)
+set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
+# ==== Inkling 2 Mini's vision tower ==== (end) ====
 
 # Host tests: the tests that pass on a machine with no GPU and no B70_DATA, from a build with B70_DEVICE_KERNELS=OFF
 # (no device binary exists there). They carry the `host` label, and the `host_tests` target builds what they run:
@@ -5229,7 +5432,16 @@ set(B70_HOST_TESTS
   tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
   vram_bars_test
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
-  qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test)
+  qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
+  image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
+  qwen_vision_plan_test vision_side_test cli_reject_serve_qwen4_moe_vision_missing
+  cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
+  cli_reject_serve_qwen4exp_vision_on_no_tower
+  cli_reject_serve_vision_max_pixels_off cli_reject_serve_vision_max_pixels_off_inkling
+  cli_reject_serve_vision_min_pixels_above_given_max
+  cli_reject_serve_vision_min_pixels_above_max cli_reject_serve_vision_min_pixels_inkling
+  cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero
+  cli_reject_serve_vision_no_tower_inkling)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)
   get_test_property(${t} LABELS labels)

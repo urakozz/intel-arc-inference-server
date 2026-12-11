@@ -272,6 +272,33 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 #define ROT_HALF 32
 #define ROT_DIM 64
 
+// -DMROPE (the Qwen family's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift - with
+// BATCH_ROWS, at p + the row's own word BROW_SHIFT of the row table; the prefill form (PF = 1, MROPE_ROWS) reads each
+// frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`:
+// the source below is token for token what it was, but for the pair of parentheses ROPE_P leaves around pm in the
+// BATCH_ROWS builds.
+#ifdef MROPE
+#include "mrope.h"
+#if defined(MROPE_ROWS) != PF
+#error "kv8 prep: MROPE_ROWS is the prefill form's (PF = 1) and nothing else's"
+#endif
+#ifdef BATCH_ROWS
+#ifndef BROW_SHIFT
+#error "kv8 prep BATCH_ROWS with MROPE: BROW_SHIFT (the row table's shift word) must be defined"
+#endif
+#define ROPE_P(p) ((p) + rows[m * BROW_WORDS + BROW_SHIFT])
+#else
+#define ROPE_P(p) ((p) + ctrl[CTRL_SHIFT])
+#endif
+#else
+#define ROPE_P(p) (p)
+#endif
+#ifdef MROPE_ROWS
+#define RCS(ii) (rope + (size_t)rpos[(pos % MROPE_BLK + m) * 3 + mrope_axis(ii)] * 2 * ROT_HALF)
+#else
+#define RCS(ii) cs
+#endif
+
 inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 #if PF
   return p[(size_t)m * QKV_N + col];
@@ -330,6 +357,9 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #ifdef KV_PAGED
                             , __global const uint* restrict pages
 #endif
+#ifdef MROPE_ROWS
+                            , __global const uint* restrict rpos
+#endif
                             ) {
 #ifdef KV_ONLY
   const uint wg = Q_HEADS + get_group_id(0);
@@ -373,19 +403,20 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
   nrm[i] = bf16f(rne_bf16(xf * rstd * nw[i]));
   barrier(CLK_LOCAL_MEM_FENCE);
 
-#ifndef BATCH_ROWS
-  __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
+#if defined(MROPE_ROWS)
+#elif !defined(BATCH_ROWS)
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pos + m) * 2 * ROT_HALF;
 #else
-  __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif
   float outv;
   if (i < ROT_HALF) {
-    const float c = cs[i], s = cs[ROT_HALF + i];
+    const float c = RCS(i)[i], s = RCS(i)[ROT_HALF + i];
     const float t = nrm[i + ROT_HALF] * s;
     outv = fma(nrm[i], c, -t);
   } else if (i < ROT_DIM) {
     const uint ii = i - ROT_HALF;
-    const float c = cs[ii], s = cs[ROT_HALF + ii];
+    const float c = RCS(ii)[ii], s = RCS(ii)[ROT_HALF + ii];
     const float t = nrm[ii] * s;
     outv = fma(nrm[i], c, t);
   } else {

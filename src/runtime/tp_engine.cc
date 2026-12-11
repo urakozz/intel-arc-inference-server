@@ -9,6 +9,7 @@
 
 #include "l0/error.h"
 #include "model/qwen35.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/tp_engine_card.h"
 #include "runtime/tp_gather.h"
 #include "runtime/verify_attn.h"
@@ -429,6 +430,7 @@ void TpEngine::zero_slot() {
     SlotCard& x = s.card[r];
     const size_t state = c.persist.gdn_state.size();
     std::memset(x.ctl, 0, sizeof(Control));   // host memory (slot 0's copy) or shared
+    x.ctl->rope_shift = s.media ? s.media->shift : 0;   // the request's images outlive a reset
     c.imm.fill(x.state0, 0u, state);
     c.imm.fill(x.ring, 0u, c.persist.conv_ring.size());
     if (mtp_) {
@@ -623,6 +625,8 @@ void TpEngine::reset() {
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     cd(r).persist.zero(cd(r).imm);
     cd(r).zero();   // the crossing and the drafter's slots
+    // after zero(): slot 0's Control is the card's host copy, which zero() clears
+    sc(r).ctl->rope_shift = media() ? media()->shift : 0;   // the request's images outlive a reset
     if (cd(r).mtp) cd(r).mtp->zero(cd(r).imm);   // the head's KV, slots, hidden rows and Control
     if (drafter_) drafter_->card(r).reset(cd(r).imm);   // a cold drafter half
   }
@@ -771,7 +775,16 @@ void TpEngine::set_token(uint32_t id) {
 
 uint32_t TpEngine::pending() const { return sc(0).ctl->cur_token[0]; }
 
+void TpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m) qwen4exp::check_media(*m, cd(0).model.desc->hidden);
+  seq().media = std::move(m);
+  for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->rope_shift = media() ? media()->shift : 0;
+}
+
 void TpEngine::ingest(const std::vector<uint32_t>& ids) {
+  if (!qwen4exp::media_decodable(media(), sc(0).ctl->pos, sc(0).ctl->pos + uint32_t(ids.size()),
+                                 cd(0).model.desc->hidden))
+    throw std::logic_error("runtime::TpEngine::ingest: this request's image tokens go through prefill()");
   flush_projection();
   for (uint32_t id : ids) {
     for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->n_active = 1;
@@ -894,7 +907,10 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
       if (!settle(r))
         throw std::runtime_error("runtime::TpEngine::load_state: card " + std::to_string(r) +
                                  "'s failed step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
-    for (uint32_t r = 0; r < model::kTpSize; ++r) cd(r).zero(slots() == 1);
+    for (uint32_t r = 0; r < model::kTpSize; ++r) {
+      cd(r).zero(slots() == 1);   // one slot: its Control is the card's host copy, cleared here
+      sc(r).ctl->rope_shift = media() ? media()->shift : 0;   // the request's images outlive a restore
+    }
     broken_ = false;
     drop_ = -1;
   }
@@ -1335,6 +1351,7 @@ void TpEngine::verify_rows(const std::vector<Run>& runs) {
     const uint32_t live = c0.gdn_live;
     x.src = gdn_index(r.slot, live);
     x.pend = defer ? c0.gdn_pend : 0;
+    x.shift = seqs_[r.slot].media ? seqs_[r.slot].media->shift : 0;   // the rows rope at pos + the request's shift
     for (uint32_t j = 0; j <= r.k; ++j) x.dst.push_back(defer ? x.src : gdn_index(r.slot, (live + j) % s.states));
     rr.push_back(x);
   }

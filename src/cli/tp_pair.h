@@ -19,13 +19,24 @@
 #include "loader/loader.h"
 #include "model/qwen35.h"
 #include "runtime/dflash/tp_dflash_drafter.h"
+#include "runtime/memory_plan.h"   // runtime::less_vision
 #include "runtime/tp_engine.h"
 #include "runtime/tp_plan.h"
 #include "runtime/vram_bars.h"
 
 namespace cli {
 
+// --vision on the Qwen3.8 serve path: the checkpoint whose tower and image processor run (empty: no images),
+// the largest and the smallest image, and the tower's bytes on card 0 (cli::VisionSide::planned_bytes) - kept off
+// card 0 by every plan.
+struct QwenVision {
+  std::string dir;
+  uint32_t max_pixels = 0, min_pixels = 0;   // 0: the checkpoint's own smallest image
+  size_t bytes = 0;
+};
+
 struct TpServe {
+  QwenVision vision;   // the tower on the pair's first card (bytes 0: none there)
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
   std::string snapshot_dir;
   cli::MaxLenArg max_len_arg;
@@ -78,7 +89,9 @@ struct TpPair {
     card = cards[0].desc;
     const std::array<size_t, 2> weights{cards[0].report.total() - cards[0].report.rope_bytes,
                                         cards[1].report.total() - cards[1].report.rope_bytes};
-    const std::array<size_t, 2> dev{d0.memory_bytes(), d1.memory_bytes()};
+    // d0 may also run the vision tower: the plans below fit what it leaves
+    const std::array<size_t, 2> card_bytes{d0.memory_bytes(), d1.memory_bytes()};
+    const std::array<size_t, 2> dev = runtime::less_vision(card_bytes, a.vision.bytes);
     // the drafter's halves beside the cards' slices, planned with them.
     std::unique_ptr<cli::dflash::TpLoaded> halves;
     if (a.dflash.on) {
@@ -125,8 +138,10 @@ struct TpPair {
       std::print(stderr,
                  "max_len: auto -> {:d} (the largest multiple of {:d} that fits BOTH cards, {:.3f} and {:.3f} GB, with "
                  "a {:.3f} GB reserve each; trained context {:d})\n",
-                 len, runtime::kMaxLenQuantum, dev[0] / 1e9, dev[1] / 1e9, a.mem_reserve / 1e9,
+                 len, runtime::kMaxLenQuantum, card_bytes[0] / 1e9, card_bytes[1] / 1e9, a.mem_reserve / 1e9,
                  cards[0].trained_max_len);
+      if (a.vision.bytes != 0)
+        std::print(stderr, "max_len: card 0 keeps {:.3f} GB more for the vision tower\n", a.vision.bytes / 1e9);
       for (uint32_t r = 0; r < 2; ++r) loader::set_max_len(r == 0 ? d0 : d1, cards[r], len);
     } else {
       for (uint32_t r = 0; r < 2; ++r) {
@@ -145,7 +160,7 @@ struct TpPair {
               ? runtime::tp_plan_pool(*card, crossing, pool, weights[r], a.kv_cache, path, head, drafter_plan)
               : runtime::tp_card_plan(*card, crossing, len, weights[r], a.kv_cache, path, head, drafter_plan);
       std::print(stderr, "{}", runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
-                                                    a.mem_reserve, dev[r]},
+                                                    a.mem_reserve + (r == 0 ? a.vision.bytes : 0), card_bytes[r]},
                                                    r, 2, runtime::vram_utf8()));
       spare[r] = p.total() + a.mem_reserve < dev[r] ? dev[r] - p.total() - a.mem_reserve : 0;
     }

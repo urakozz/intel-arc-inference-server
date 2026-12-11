@@ -91,6 +91,9 @@ We run our own int4 quantisations (AutoRound, group 64, GPTQ format); Inkling 2 
 Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
 `--n-gram-location ram`).
 
+Every model above reads images in chat requests with `--vision on` (its vision tower on card 0; see
+[images](docs/17-running-models.md#images) and [Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini)).
+
 ---
 
 ## Install

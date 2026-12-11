@@ -11,6 +11,7 @@
 #include "server/adaptive_k.h"
 #include "server/chat_format.h"
 #include "server/deps.h"
+#include "server/images.h"
 #include "server/loop_guard.h"
 #include "server/openai.h"
 #include "server/prefix_cache.h"
@@ -128,6 +129,10 @@ struct Options {
   // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
   // engine's own.
   uint32_t prefill_chunk = 0;
+  // the vision side (server/images.h) where b70-serve loads the model's vision tower (unless
+  // --vision off): a chat request's image parts are encoded and the engine given their rows and positions
+  // (EngineIface::set_media). Null: image parts are refused.
+  std::shared_ptr<VisionIface> vision;
   // B70_LOOP_GUARD (on unless it says off): a chat request whose ids cycle verbatim (server/loop_guard.h) has its reasoning ended, or in the answer
   // is stopped with "length". Not for a request with ignore_eos (a fixed-length run, where the model may write new
   // turns). false: nothing is checked.
@@ -201,8 +206,13 @@ class Server {
                    const std::function<void(const Delta&)>& emit,
                    const std::function<bool()>& gone);
   // The request's prompt text; a format that builds it in pieces (Qwen4) also returns them in `pieces` (else empty: the
-  // text is encoded whole).
-  std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces);
+  // text is encoded whole), and its image parts' URLs in `images` in the order of their pads. Image parts are refused
+  // (BadRequest) without a vision side.
+  std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images);
+  // The encoded prompt with its images encoded and expanded (server/images.h): without images, `ids` as they are, no
+  // keys and no media. An image the vision side refuses is the request's 400, naming it; so is the image that leaves
+  // the prompt no room in `max_len` for a generated token (the images after it are not encoded).
+  ImagePrompt with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images, uint32_t max_len);
   // the scheduler path - submit (throws BadRequest, or Busy when the queue is full), then wait for the
   // request's deltas; `emit` returns false, or `gone` (polled while nothing arrives) true, when the client is gone (the
   // request is then cancelled).
