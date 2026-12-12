@@ -135,8 +135,16 @@ def excluded_by_config(name, qc):
 def check_dflash(d, src_dir, ts, group, fails):
     """--dflash: packed = the drafter's linears exactly, the rest the source's bytes, recipe recorded."""
     src = index_dir(src_dir)
+    with open(os.path.join(src_dir, "config.json")) as f:
+        dspine = (json.load(f).get("architectures") or [""])[0] == "DSpineDraftModel"
+    # DSpine: the code bridge ships as the source's bytes (not packed); its codebook, zero terminal projection and
+    # version scalars are not shipped (finalize.py's DSPINE_DROPPED)
+    dropped = {"selected_prefix_bridge.codebook", "selected_prefix_bridge.out.weight", "draft_block_causal_version",
+               "last_write_refine_version", "selected_prefix_bridge.independent_write_version",
+               "selected_prefix_bridge.terminal_disabled_version"} if dspine else set()
     linears = sorted(k[: -len(".weight")] for k, (t, _, _) in src.items()
-                     if k.endswith(".weight") and len(t["shape"]) == 2)
+                     if k.endswith(".weight") and len(t["shape"]) == 2
+                     and not (dspine and k.startswith("selected_prefix_bridge.")))
     packed = sorted(k[: -len(".qweight")] for k in ts if k.endswith(".qweight"))
     for p in sorted(set(linears) - set(packed)):
         fails.append(f"dflash: linear {p} is not packed")
@@ -144,7 +152,7 @@ def check_dflash(d, src_dir, ts, group, fails):
         fails.append(f"dflash: {p} is packed but is not a 2-D .weight of the source")
     kept = []
     for k, (t, f, start) in sorted(src.items()):
-        if k[: -len(".weight")] in linears and k.endswith(".weight"):
+        if k[: -len(".weight")] in linears and k.endswith(".weight") or k in dropped:
             continue
         if k not in ts:
             fails.append(f"dflash: source tensor {k} is not shipped")
@@ -190,9 +198,10 @@ def check_dflash(d, src_dir, ts, group, fails):
         for key in ("iters", "nsamples", "seed"):
             if not isinstance(s.get(key), int):
                 fails.append(f"dflash: recipe settings.{key} missing")
-        if c.get("block_size") != dc.get("block_size") or c.get("target_layer_ids") != dc.get("target_layer_ids"):
+        block = dc.get("block_size", scfg.get("block_size"))   # DSpine: at the config's top level
+        if c.get("block_size") != block or c.get("target_layer_ids") != dc.get("target_layer_ids"):
             fails.append(f"dflash: recipe block size / tap layers {c.get('block_size')} {c.get('target_layer_ids')} "
-                         f"are not the dflash_config's {dc.get('block_size')} {dc.get('target_layer_ids')}")
+                         f"are not the config's {block} {dc.get('target_layer_ids')}")
         held = [n for n in c.get("requests") or [] if n.startswith("opencode-session-2/")]
         if held or not c.get("requests"):
             fails.append(f"dflash: recipe calibration requests {'include held-out ' + str(held[:3]) if held else 'missing'}")

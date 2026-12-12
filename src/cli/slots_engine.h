@@ -869,9 +869,9 @@ class SlotsEngineT : public server::BatchEngineIface {
         const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, rows[i].slot);
         double s = 1.0;
         for (uint32_t j = 0; j < want[i]; ++j) {
-          p[i][j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK,
+          p[i][j] = float(server::dflash_q(o.cand_row(j), o.scores_row(j), runtime::dflash::DFlashDraftOut::kTopK,
                                            temps[i] > 0 ? temps[i] : 1.0f)
-                              .prob(o.ids[j]));
+                              .prob(o.id(j)));
           kept[i].push_back(s *= calib_->rate(j, p[i][j]));
         }
       }
@@ -909,7 +909,7 @@ class SlotsEngineT : public server::BatchEngineIface {
           const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, r.slot);
           server::SparseQ q[E::kMaxRows];
           for (uint32_t j = 0; j < k; ++j)
-            q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, temps[i]);
+            q[j] = server::dflash_q(o.cand_row(j), o.scores_row(j), runtime::dflash::DFlashDraftOut::kTopK, temps[i]);
           acc = top ? server::accept_sparse(*top, q, drafts[i].data(), k, vocab_used_, *r.sampling, Traits::rng(a))
                     : server::accept_sparse(p_host, q, drafts[i].data(), k, vocab_used_, V, *r.sampling,
                                             Traits::rng(a), history);

@@ -1,6 +1,7 @@
 // the --mtp auto policy (server::AdaptiveK) on synthetic acceptance sequences,
 // host only: the cost model, the cost table's parser, K up on high acceptance, down to
 // 0 / 1 on low, the K = 0 probe, hysteresis against flapping, determinism.
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 #include <print>
@@ -509,7 +510,57 @@ void test_live_cost_rows() {
   std::print("live row costs: prior, wide seed, averaged, StepK reads the live table\n");
 }
 
+// A drafter's block of 16 (DSpine): its table covers K 1..15 (the 8-row lists' rows, then the one 16-row list's), a
+// LiveCost takes it as a 16-row prior and hands it back whole; at high acceptance the policy drafts 15, at low it
+// stays inside the 8-row lists. A K <= 7 table still pads to 8 rows, not 16.
+void test_dspine_block16() {
+  const MtpCost c = MtpCost::dspine();
+  CHECK_EQ(c.verify.size(), size_t(16));
+  CHECK_EQ(c.draft.size(), size_t(15));
+  CHECK_EQ(c.max_k(), 15u);
+  for (uint32_t m = 9; m <= 16; ++m) CHECK_EQ(c.verify[m - 1], MtpCost::kDSpineVerify16);
+  for (uint32_t k = 1; k <= 15; ++k) CHECK_EQ(c.draft[k - 1], k <= 7 ? MtpCost::kDSpineDraft8 : MtpCost::kDSpineDraft);
+  const MtpCost d = MtpCost::dflash(true, 2, true);
+  CHECK_EQ(c.padded().verify.size(), size_t(16));
+  CHECK_EQ(d.padded().verify.size(), size_t(8));
+  CHECK_EQ(MtpCost::int8_head().padded().verify.size(), size_t(8));
+  LiveCost live({{LiveCost::kFirstDepth, c.padded()}});
+  const MtpCost back = live.at(4096);
+  CHECK_EQ(back.verify.size(), size_t(16));
+  CHECK_EQ(back.max_k(), 15u);
+  CHECK_EQ(back.verify[15], MtpCost::kDSpineVerify16);
+  bool threw = false;
+  try {
+    MtpCost odd = c;
+    odd.verify.pop_back();
+    LiveCost bad({{4096, odd}});
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw);
+  // every draft kept (2), every round's first in two rejected (0), or a prose request's: one or two kept a round,
+  // alternately, the next rejected (acceptance 0.6) (1)
+  const auto chosen = [&](int kept) {
+    AdaptiveKOptions o;
+    o.max_k = 15;
+    o.live = [&](uint32_t pos) { return live.at(pos); };
+    o.cost = c;
+    AdaptiveK k(o);
+    for (uint32_t i = 0; i < 64; ++i) {
+      const uint32_t K = k.next(4096);
+      k.observe(K, kept == 2 ? K : kept == 0 ? std::min(K, 1u) * (i % 2) : std::min(K, 1u + i % 2));
+    }
+    return k.current();
+  };
+  CHECK_EQ(chosen(2), 15u);
+  CHECK(chosen(0) <= 7u);
+  CHECK(chosen(1) <= 7u);   // the 8-row lists pay: K 7's 2.46 ids at 1.25 plain steps, K 15's 2.50 at 1.41
+  std::print("a block of 16: K 1..15 priced (8-row lists, then the 16-row list), the live prior of 16 rows, the policy "
+             "to 15 at high acceptance and inside the 8-row lists at low and at a prose request's 0.6\n");
+}
+
 int main() {
+  test_dspine_block16();
   test_deal_by_cost();
   test_model();
   test_dflash_measured_cost();

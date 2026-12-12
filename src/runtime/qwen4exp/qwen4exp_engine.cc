@@ -1369,6 +1369,43 @@ void Qwen4ExpEngine::verify_wide(uint32_t M, CapturedStep* given) {
   st().ctl->gdn_pend &= ~0xFFu;   // the list replayed the committed rows
 }
 
+std::vector<uint16_t> Qwen4ExpEngine::verify_h(uint32_t k) {
+  require_spec("verify_h");
+  flush_projection();
+  if (k > kMaxDraft || (pos() == 0 && q().mtp)) throw std::out_of_range("verify_h: k " + std::to_string(k));
+  const model::Qwen4ExpDesc& d = model_.desc;
+  const uint32_t M = k + 1;
+  l0::Mem tap(st().ctx, l0::MemKind::Device, size_t(kHTapCombines) * M * d.hc_n() * 2);
+  ListSpec ls;
+  ls.kind = ListKind::Verify;
+  ls.M = M;
+  ls.opt = cap_;
+  ls.h_tap = tap.ptr();
+  if (drafter_) {
+    ls.df_taps = drafter_->taps().ptr();
+    ls.df_layers = &drafter_->tap_layers();
+  }
+  CapturedStep list = build(st().ctx, model_, model_.parts[0], st().buffers, nullptr, nullptr, ls,
+                            q().mtp ? &q().mtp_bind : nullptr);
+  const uint32_t p = pos();
+  st().ctl->n_active = M;
+  if (q().mtp) {
+    Control* h = hctl();
+    h->pos = p - 1;
+    h->n_active = M;
+    for (uint32_t r = 0; r < M; ++r) h->cur_token[r] = st().ctl->cur_token[r];
+  }
+  q().verify_pos = p;
+  q().verify_k = k;
+  q().last_verify_m = M;
+  q().rings = false;
+  submit(list);
+  st().ctl->gdn_pend &= ~0xFFu;
+  std::vector<uint16_t> v(tap.size() / 2);
+  st().imm.copy(v.data(), tap.ptr(), tap.size());
+  return v;
+}
+
 std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_wide(uint32_t replays, uint32_t M) {
   const bool wf = M > kVerifyRows;   // a wide-form list: the 16-row one or an 8-row one
   if (wf)

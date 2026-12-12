@@ -20,10 +20,10 @@
 // same-named binary of that directory (another tree's) on every output byte, then timed interleaved with it (lists of
 // 20 launches, a warm-up, 3 rounds; the median in us a launch).
 // qwen4exp_kv8_test --decode-against <kernel dir>: the decode reader (q4_qsa_attn_M<M>_T32<heads>[_KV8] + its reduce),
-// int8 and bf16 cache, at Qwen3.8-Flash-Next's and Qwen4-35B-A3B's heads, one card and a tp card, M 1 / 8 / 16 (the
-// forms built in both trees), each row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named binary of
-// that directory on the partials and the output, then timed interleaved with it (lists of 50 launches, a warm-up, 3
-// rounds; the median in us a launch).
+// int8 and bf16 cache, at Qwen3.8-Flash-Next's and Qwen4-35B-A3B's heads, one card and a tp card, M 1 / 2 / 4 / 8 /
+// 16 (the forms built in both trees), each row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named
+// binary of that directory on the partials and the output, then timed interleaved with it (lists of 50 launches, a
+// warm-up, 3 rounds; the median in us a launch).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -574,11 +574,11 @@ int decode_against(Dev& dv, const std::string& dir) {
   std::vector<Form> forms;
   for (const bool i8 : {true, false})
     for (const qk::Q4Shapes* sh : {&qk::kFlashNext, &qk::kQwen4Moe})
-      for (const uint32_t m : {1u, 8u, 16u})
+      for (const uint32_t m : {1u, 2u, 4u, 8u, 16u})
         for (const bool tp : {false, true}) forms.push_back(Form{sh, m, tp, i8});
   for (const Form& f : forms) {
     const std::string v0 = f.tp ? qk::tp_qsa_attn_variant(f.m, *f.sh) : qk::qsa_attn_variant(f.m, *f.sh);
-    const std::string v = f.i8 ? qk::kv8_variant(v0) : v0;
+    const std::string v = f.i8 ? qk::list_kv8_variant(v0) : v0;
     if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
       std::printf("%s: not built here or there, skipped\n", v.c_str());
       continue;

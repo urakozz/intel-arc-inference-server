@@ -32,6 +32,16 @@
 // movement; K^T through the transposed 32-bit 2D read, V through the VNNI-transform read; the fp32
 // online softmax; P as the P·V operand (two bf16 halves, KOL_PV_HL); q read from the prep's fp32 rows once (a row
 // past C reads row C - 1: finite, never written); the scale 1 / sqrt(128).
+// LFM3 (LFM3's text model, d1-Omni-2B; undefined on every other command line): one pass's own K / V rows, no ring
+// (key k at row k), pos 0, the 8-row form. A sliding layer (WINDOW 256) is causal in its window; a full layer runs
+// d1's `set` mask over the packed rows `[state][q1]..[qn]`: a state row (row < S) sees every row, every row sees the
+// state, a question row sees its own question's rows `qspan[row]` = {first, end} - both ways, nothing causal. A
+// state row's walk takes every key tile; a question row block takes the state's tiles, then the tiles from its
+// first row's question start to its last row's question end. Epilogue: rne(rne(O / l) x g), g the row's head gate
+// (kol_prep.cl LFM3's gate_out [C][Q_HEADS], a bf16 value).
+#ifndef LFM3
+#define LFM3 0
+#endif
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 // KV8 (`--kv-cache int8`; undefined on every other command line): Inkling's FULL layer over the int8 cache
@@ -65,11 +75,14 @@
 #error "kol_pf_attn: EXP2, WINDOW and RING must be defined (WINDOW 0 / RING 0: a full layer)"
 #endif
 #define SLIDING (WINDOW > 0)
-#if SLIDING && (RING == 0 || (RING & (RING - 1)) != 0 || RING % KT != 0 || RING < 2048 + WINDOW - 1)
+#if SLIDING && !LFM3 && (RING == 0 || (RING & (RING - 1)) != 0 || RING % KT != 0 || RING < 2048 + WINDOW - 1)
 #error "kol_pf_attn: the ring is a power of two of whole KT tiles holding a chunk and its window"
 #endif
 #if !SLIDING && RING != 0
 #error "kol_pf_attn: a full layer has no ring (RING 0)"
+#endif
+#if LFM3 && (RING != 0 || PAIR || INK_PREFILL || KV8 || SPLIT)
+#error "kol_pf_attn LFM3: the 8-row form over the pass's own rows (no ring, PAIR, INK_PREFILL, KV8 or SPLIT)"
 #endif
 #if KV8 && (SLIDING || !INK_PREFILL)
 #error "kol_pf_attn KV8: Inkling's full layers (INK_PREFILL, WINDOW 0, the default path)"
@@ -595,6 +608,9 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
                                 uint C, __global const float* restrict relative,
                                 __global const float* restrict table, __global const float* restrict sinks,
                                 __global const float* restrict gate) {
+#elif LFM3
+                                uint C, uint S, __global const uint* restrict qspan,
+                                __global const float* restrict gate) {
 #else
                                 uint C) {
 #endif
@@ -605,7 +621,11 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   if (r0 >= C) return;                                                  // no barriers below
   const uint depth = pos + C;
   const uint p0 = pos + r0;                                             // the group's first position
-#if SLIDING
+#if SLIDING && LFM3
+  const int rows_h = (int)depth;                                        // the pass's own rows, no ring
+  const uint tstart = p0 > (uint)(WINDOW - 1) ? (p0 - (uint)(WINDOW - 1)) / KT * KT : 0u;
+#define KROW(t) (t)
+#elif SLIDING
   const int rows_h = RING;                                              // the ring's rows
   const uint tstart = p0 > (uint)(WINDOW - 1) ? (p0 - (uint)(WINDOW - 1)) / KT * KT : 0u;
 #define KROW(t) ((t) & (uint)(RING - 1))
@@ -646,7 +666,22 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #else
   float8 m = (float8)(-INFINITY), lsum = (float8)(0.0f);
 #endif
+#if LFM3 && !SLIDING
+  // the set mask's walk: [0, s_end) then [t_skip, t_end); a state row block walks every tile
+  uint qs[8], qe[8];
+#pragma unroll
+  for (uint r = 0; r < 8; ++r) {
+    const uint row = min(r0 + r, C - 1u);
+    qs[r] = qspan[2 * row];
+    qe[r] = qspan[2 * row + 1];
+  }
+  const bool state_block = r0 < S;
+  const uint s_end = state_block ? depth : (S + KT - 1u) / KT * KT;
+  const uint t_skip = state_block ? s_end : max(s_end, qs[0] / KT * KT);
+  const uint t_end = state_block ? depth : qe[7];
+#else
   const uint last = min(depth, p0 + 8u);                // keys this SG's rows can see
+#endif
 
   // The score tile at absolute key t0: S = Q K^T over KT keys, scored (score_of) and masked. Component
   // r = row r0 + r; lane = key t0 + 16 b + lane; the 2D read at ring row KROW(t0) + 16 b.
@@ -733,7 +768,9 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
     KOL_MASK(0) KOL_MASK(1) KOL_MASK(2) KOL_MASK(3) KOL_MASK(4) KOL_MASK(5) KOL_MASK(6) KOL_MASK(7)         \
   }
 #endif
-#if SLIDING
+#if LFM3 && !SLIDING
+#define KOL_VISIBLE(r) (key < depth && (p0 + r < S || key < S || (key >= qs[r] && key < qe[r])))
+#elif SLIDING
 #define KOL_VISIBLE(r) (key <= p0 + r && key < depth && key + (uint)WINDOW > p0 + r)
 #else
 #define KOL_VISIBLE(r) (key <= p0 + r && key < depth)
@@ -868,7 +905,11 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   // to 0.962 of f32 by layer 24 (decode 0.994), the routing 8762 sets off f32 against the bf16 golden's 7981
   // (kolibri_golden_prefill_test, 2026-11-01); hi + lo: 7963 (7792 with the halves' P·V in two passes - the
   // count's own noise), the code prompt's layer-24 median 0.995. Cost: pp32768 2304 against 2380 t/s (-3 %).
+#if LFM3 && !SLIDING
+  for (uint t0 = 0; t0 < t_end; t0 = (t0 + KT >= s_end && t0 + KT < t_skip) ? t_skip : t0 + KT) {
+#else
   for (uint t0 = tstart; t0 < last; t0 += KT) {
+#endif
     KOL_SCORES(t0)
     KOL_ROWMAX()
     const float8 corr = EXPF(m - msafe);         // m = -INF before a row's first key: EXPF(-INF) = 0
@@ -957,6 +998,9 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #if INK_PREFILL
       const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * dd + l;
       out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+#elif LFM3
+      out[((size_t)row * Q_HEADS + h) * HD + 16u * dd + l] =
+          rne_bf16(bf16f(rne_bf16(wv[r])) * gate[(size_t)row * Q_HEADS + h]);
 #else
       out[((size_t)row * Q_HEADS + h) * HD + 16u * dd + l] = rne_bf16(wv[r]);
 #endif

@@ -50,7 +50,9 @@ usage: step_budget.py --prompt <bench.log> --model qwen4-35b-a3b [--tp] [--int8]
 at --gbs and measured ms. The widths come from the variant names: gemm_sm LAYOUT 1 int4 g64 (K N / 2 + an f16 scale a
 64-k group), LAYOUT 3 the 2-bit candidate head (288-byte tiles a 16 x 64 block), the rows in and fp32 out; the
 candidates' top 64 reads the rows' logits; the rescore reads each candidate's int8 column in whole 256-byte
-[16 k][16 n] tiles (K x 16 bytes a candidate); the attention its window's bf16 K and V (R positions).
+[16 k][16 n] tiles (K x 16 bytes a candidate); the attention its window's bf16 K and V (R positions); DSpine's bridge
+linears (gemv_bf16) their bf16 weights; a tp card's all-reduces (tp_send / tp_sum) --cross-us a crossing plus its rows'
+fp32 sums at --link-gbs. Qwen3.8-27B's tp drafter: tp_dflash_test <model> <drafter> cost <depth> with B70_TP_LAUNCHES.
 
 usage: step_budget.py --draft <rounds.out> [--gbs 600]
 """
@@ -148,6 +150,8 @@ def launch_bytes(entry, v, rows, tp, experts):
         return "attention core", LIST * kv * HEAD_DIM * 2 * 2 + M * q * HEAD_DIM * 2 * 2
     if entry in ("attn_prep", "attn_reduce_v2"):
         return "attention core", M * num(r"Q(\d+)", v, 24) * HEAD_DIM * 2 * 2
+    if entry == "attn_verify_slice_merge":   # a tp card's split walk: the partial and two slices read, the partial written
+        return "attention core", 4 * num(r"_T(\d+)", v, 8) * M * num(r"Q(\d+)", v, 24) * (HEAD_DIM + 2) * 4
     if entry in ("tp_send", "tp_res_fold"):
         return "tp exchange", M * HIDDEN * 4 * 3
     if entry in ("prep_res_fold", "prep_norm_finish"):
@@ -531,9 +535,11 @@ def draft_bytes(entry, v):
     if entry in ("df_candidate_select1", "df_candidate_select2"):
         n, c = num(r"_N(\d+)", v), num(r"_K(\d+)", v, 64)
         return "top-64", M * n * 4 if entry.endswith("1") else M * ((n + 4095) // 4096) * c * 8 + M * c * 4
-    if entry in ("df_rerank", "df_rerank_merge", "df_select"):
+    if entry in ("df_rerank", "df_rerank_top", "df_rerank_merge", "df_select"):
         if entry == "df_rerank":
             return "rescore, top-16, selector", M * num(r"_C(\d+)", v, 64) * (num(r"_K(\d+)", v) * 16 + 4)
+        if entry == "df_rerank_top":
+            return "rescore, top-16, selector", M * num(r"_C(\d+)", v, 64) * 8 + M * 16 * 8
         return "rescore, top-16, selector", M * 16 * 8 * 2
     if entry in ("df_attn_part", "df_attn_reduce"):
         q, kv, d, r = num(r"Q(\d+)", v), num(r"KV(\d+)", v), num(r"_D(\d+)", v), num(r"_R(\d+)", v)
@@ -542,6 +548,11 @@ def draft_bytes(entry, v):
         return "attention + reduce", M * q * d * 4 * 2
     if entry == "df_norm":
         return "norms", M * H * (4 + 4 + 2)
+    if entry == "gemv_bf16":   # DSpine's code bridge (a ROWG build's M is its group's rows; the weights read once)
+        k, n = num(r"_K(\d+)", v), num(r"_N(\d+)", v)
+        return "bridge linears (bf16)", k * n * 2 + M * k * 2 + M * n * 4
+    if entry in ("tp_send", "tp_sum"):   # a tp card's all-reduce: its rows' fp32 sums over the link (tp_send's bytes)
+        return "tp all-reduces", M * num(r"_K(\d+)", v) * 4 if entry == "tp_send" else 0
     I = num(r"_I(\d+)", v, 3 * H)
     if entry == "df_silu_mul":
         return "conv, q/k prep, SiLU, embed", M * I * 2 * 4 + M * I * 2
@@ -564,7 +575,7 @@ def draft(a):
         if m:
             walls[m.group(1)] = float(m.group(2))
     order = ["candidate pass (2-bit head)", "top-64", "rescore, top-16, selector", "attention + reduce",
-             "layer linears", "norms", "conv, q/k prep, SiLU, embed"]
+             "layer linears", "bridge linears (bf16)", "tp all-reduces", "norms", "conv, q/k prep, SiLU, embed"]
     print(f"{a.profile}: the drafter's lists, floor at {a.gbs:g} GB/s")
     print("| list | group | launches | MB | floor ms | measured ms | floor / measured |")
     print("|---|---|---|---|---|---|---|")
@@ -580,6 +591,8 @@ def draft(a):
             if g not in us:
                 continue
             floor = by[g] / (a.gbs * 1e6)
+            if g == "tp all-reduces":   # a crossing's fixed cost each (the send's launches), the bytes at the link's rate
+                floor = sum(1 for _, _, e, _ in ls if e == "tp_send") * a.cross_us / 1000 + by[g] / (a.link_gbs * 1e6)
             fl_sum += floor
             print(f"| {name} | {g} | {n[g]} | {by[g] / 1e6:.1f} | {floor:.3f} | {us[g] / 1000:.3f} | "
                   f"{floor / (us[g] / 1000) * 100:.0f} % |")

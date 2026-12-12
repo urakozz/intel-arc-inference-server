@@ -15,7 +15,9 @@
 // lists and the row lists two groups of requests) a step of all N requests, each its own prompt, at K 3 against each
 // alone the same way; then three of them with the middle one at the deepest K (8 rows, the other two 4) against each
 // alone at its K.
-//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N]
+// Request 0's rounds alone keep at least floor=PCT % of their drafts (greedy ids stay right whatever the drafter
+// drafts, so only its acceptance shows a broken one).
+//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [floor=PCT]
 // The real checkpoint and drafter (the drafter taps target layers 5..45, so no synthetic checkpoint carries it), planned
 // and loaded as b70-serve does (cli::qwen4exp::settle with the drafter, max_len 16384, --host-experts gpu). One card
 // runs Qwen4ExpEngine (Flash-Next does not fit one card, Qwen4-35B-A3B does). SKIP 77 without
@@ -154,7 +156,8 @@ int compare(const Run* rows, const Run* alone_k, uint32_t requests, uint32_t k) 
 }
 
 template <class E>
-int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, loader::DraftFormat f, const Ids& base) {
+int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, loader::DraftFormat f, const Ids& base,
+        double floor) {
   int bad = 0;
   const size_t more = d.buffers().bytes() - d.buffers().sz.total();
   const size_t plan = rq::dflash_seqs_bytes(dd, e.model().desc.hidden, e.model().desc.vocab, e.max_len(), f, e.seqs());
@@ -231,7 +234,15 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
   reset_both();
   e.select(0);
   for (uint32_t r = 0; r < 2; ++r) {
-    std::printf("dflash seqs: request %u (%zu ids, %zu drafts alone)\n", r, alone[r].ids.size(), alone[r].drafts.size());
+    // the drafts kept: every round adds its kept drafts and one id more, after the pending id
+    const double kept = 100.0 * double(alone[r].ids.size() - 1 - kRounds) / double(alone[r].drafts.size());
+    std::printf("dflash seqs: request %u (%zu ids, %zu drafts alone, %.1f%% kept)\n", r, alone[r].ids.size(),
+                alone[r].drafts.size(), kept);
+    if (r == 0 && kept < floor) {
+      std::fprintf(stderr, "dflash seqs: request 0 keeps %.1f%% of its drafts, under the floor of %.1f%%\n", kept,
+                   floor);
+      ++bad;
+    }
     for (const auto& [what, x] : {std::pair{"interleaved with the other", &both[r]},
                                   std::pair{"in flight beside the other", &flight[r]}}) {
       const char* w = differs(*x, alone[r]);
@@ -404,7 +415,8 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
 
 int main(int argc, char** argv) {
   if (argc < 5) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N]\n",
+    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [kv8] "
+                 "[floor=PCT]\n",
                  argv[0]);
     return 2;
   }
@@ -433,10 +445,15 @@ int main(int argc, char** argv) {
   a.seqs = 2;
   a.max_len = cli::MaxLenArg{false, 16384};
   a.host_experts = rq::CpuExperts::Mode::Off;
+  double floor = 0;
   for (int i = 5; i < argc; ++i) {
     const std::string x = argv[i];
     if (x.rfind("seqs:", 0) == 0)
       a.seqs = uint32_t(std::atoi(x.c_str() + 5));
+    else if (x.rfind("floor=", 0) == 0)
+      floor = std::atof(x.c_str() + 6);
+    else if (x == "kv8")
+      a.kv8 = true;
     else
       a.weights_cache = x;
   }
@@ -478,7 +495,7 @@ int main(int argc, char** argv) {
       CHECK(e.rows_built());
     }
     e.prepare_prefill();
-    return run(e, drafter.d, ck->desc(), f, base) ? 1 : 0;
+    return run(e, drafter.d, ck->desc(), f, base, floor) ? 1 : 0;
   }
   runtime::PipelineOptions opt;
   rq::Qwen4ExpEngine e(*c0, std::move(model), s.max_len, false, opt, {}, a.host_experts, &drafter.d);
@@ -486,5 +503,5 @@ int main(int argc, char** argv) {
   e.build_rows();   // b70-serve's several requests on one card
   CHECK(e.rows_built());
   e.prepare_prefill();
-  return run(e, drafter.d, ck->desc(), f, base) ? 1 : 0;
+  return run(e, drafter.d, ck->desc(), f, base, floor) ? 1 : 0;
 }

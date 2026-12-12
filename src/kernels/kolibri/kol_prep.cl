@@ -20,13 +20,25 @@
 // next norm.
 //
 // **No sub-group function anywhere in this file.**
+//
+// LFM3 (LFM3's text model, d1-Omni-2B; undefined on every other command line): KOL_EPS 1e-5 from the command line,
+// and kol_attn_prep in LFM3's form - q||k||v||gate (the per-head output gate's Q_HEADS columns after v) at row pitch
+// QKV_LD, RoPE in every attention layer from the layer kind's table (the full layers' zero-tail partial table: its
+// unrotated dims read cos 1, sin 0), `q·cos + rot(q)·sin` in fp32 with ONE rounding (no contraction: the products
+// rounded to fp32, then added), the keys at row pos + m (the pass's own buffer, no ring), and each row's head gate
+// rne(sigmoid(rne(x))) into `gate_out` [M][Q_HEADS].
+#ifdef LFM3
+#pragma OPENCL FP_CONTRACT OFF
+#endif
 #ifndef M
 #define M 1
 #endif
 #ifndef K
 #define K 2560              /* hidden */
 #endif
+#ifndef KOL_EPS
 #define KOL_EPS 1e-6f
+#endif
 
 #include "bf16.h"
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
@@ -131,23 +143,35 @@ __kernel void kol_post_add(__global const float* restrict sumsq_a, __global cons
 #if !defined(Q_HEADS) || !defined(KV_HEADS) || !defined(HD) || !defined(SLIDING) || !defined(RING)
 #error "kol_attn_prep: Q_HEADS, KV_HEADS, HD, SLIDING and RING must be defined"
 #endif
-#if QKV_N != (Q_HEADS + 2 * KV_HEADS) * HD
+#ifdef LFM3
+#if QKV_N != (Q_HEADS + 2 * KV_HEADS) * HD + Q_HEADS || !defined(QKV_LD) || QKV_S != 1 || SLIDING || RING
+#error "kol_attn_prep LFM3: q||k||v||gate, (Q_HEADS + 2 KV_HEADS) x HD + Q_HEADS wide at pitch QKV_LD, S 1, no ring"
+#endif
+#elif QKV_N != (Q_HEADS + 2 * KV_HEADS) * HD
 #error "kol_attn_prep: q||k||v is (Q_HEADS + 2 KV_HEADS) x HD wide"
 #endif
 #if SLIDING && (RING == 0 || (RING & (RING - 1)) != 0)
 #error "kol_attn_prep: the sliding ring is a power of two"
 #endif
 #define HALF (HD / 2)
+#ifdef LFM3
+inline float qkv_sum(__global const float* restrict p, uint m, size_t col) { return p[(size_t)m * QKV_LD + col]; }
+#else
 inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
   float v = 0.0f;
   for (uint s = 0; s < QKV_S; ++s) v += p[((size_t)s * M + m) * QKV_N + col];
   return v;
 }
+#endif
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const float* restrict partials,
                             __global const float* restrict qkn, __global const float* restrict rope,
                             __global float* restrict attn_q, __global ushort* restrict kv_k,
+#ifdef LFM3
+                            __global ushort* restrict kv_v, __global float* restrict gate_out) {
+#else
                             __global ushort* restrict kv_v) {
+#endif
   const uint wg = get_group_id(0);
   const uint m = get_group_id(1);
   const uint d = get_local_id(0);
@@ -173,6 +197,12 @@ __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const f
     kv_v[(row * KV_HEADS + h) * HD + d] = rne_bf16(xb);
     return;
   }
+#ifdef LFM3
+  if (kind == 0 && d == 0) {   // the head's gate: rne(sigmoid(rne(x))) of its column after v
+    const float g = rf(qkv_sum(partials, m, (size_t)(Q_HEADS + 2 * KV_HEADS) * HD + h));
+    gate_out[(size_t)m * Q_HEADS + h] = rf(1.0f / (1.0f + exp(-g)));
+  }
+#endif
   red[d] = fma(xb, xb, 0.0f);
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = HD / 2; stride > 0; stride >>= 1) {
@@ -181,7 +211,16 @@ __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const f
   }
   const float rstd = 1.0f / sqrt(red[0] / (float)HD + KOL_EPS);
   const float y = bf16f(kol_norm_elem(xb, rstd, qkn[(kind == 0 ? 0 : HD) + d]));
-#if SLIDING
+#ifdef LFM3
+  xs[d] = y;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const __global float* restrict cs = rope + (size_t)p * 2 * HALF;
+  const uint ii = d % HALF;
+  const float c = cs[ii], sn = cs[HALF + ii];
+  const float rot = d < HALF ? -xs[d + HALF] : xs[d - HALF];
+  const float yc = y * c, rs = rot * sn;
+  const ushort out = rne_bf16(yc + rs);
+#elif SLIDING
   xs[d] = y;
   barrier(CLK_LOCAL_MEM_FENCE);
   const __global float* restrict cs = rope + (size_t)p * 2 * HALF;

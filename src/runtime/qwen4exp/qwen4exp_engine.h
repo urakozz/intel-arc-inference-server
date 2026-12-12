@@ -451,6 +451,9 @@ class Qwen4ExpEngine {
   // launch's label and mean device us; a wide-form list with the CPU route where it is on, then (a wide-form list)
   // "host wall ms" (its mean wall time in us) and last "d0 span" (the first launch's start to the last one's end, us).
   std::vector<std::pair<std::string, double>> profile_wide(uint32_t replays, uint32_t M = kWideRows);
+  // Diagnosis only (one card, k <= kMaxDraft): verify(k) through a list built for the call that also copies H after
+  // every combine (ListSpec::h_tap) - bf16 [kHTapCombines][k + 1][hc_n]. The engine is then as after verify(k).
+  std::vector<uint16_t> verify_h(uint32_t k);
   // The last verify's (or plain step's) logits rows [0, rows) - fp32 [rows][vocab] - and draft step i's head row.
   void read_logits_into(float* host, uint32_t rows);
   void read_draft_logits_into(float* host, uint32_t i);

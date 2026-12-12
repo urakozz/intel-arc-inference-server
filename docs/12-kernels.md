@@ -522,6 +522,16 @@ bit-identical, and `prep_test` asserts it. The one thing that changes is the glo
 a fixed ascending-`g` fold), which can move `x` in the last bf16 ulp; the golden gate accepted it. Determinism is
 unaffected, since G is fixed at compile time and there is no atomic.
 
+Stage B folded into the next linear: on Qwen3.8's one-card plain step (one row) the 16 full-attention layers' input
+norms launch no `prep_norm_finish`. q‖k‖v binds its `gemm_sm` build with `NORM_X` (`_nx20`), which reads `resid`,
+the G sums and `norm_w`, takes rstd as stage B does and loads x as `rne_bf16(f32(resid) · rstd · norm_w)`: stage B's
+chain, so the DPAS operands are bitwise stage B's x and so is every output (`tests/kernels/gemm_sm_norm_test.cc`).
+A site: 65.2 us as finish + linear, 64.4 us as the one build. Every other site keeps stage B, because there the build
+loses: each work-group normalizes x again, an ALU cost that grows with the rows. qkv‖z with `_xo` (also writing x for
+a‖b) 79.7 -> 94.7 us at one row and 84.6 -> 388.8 at 16; gate‖up with `_silu` (`prep_silu_mul`'s chain as the 2x8
+work-group's epilogue) 168.0 -> 177.1 at one row; q‖k‖v itself 68.7 -> 74.4 at 8 rows; a tp card's rows lose 1.7 to
+4.3 us at one row. The `_xo` and `_silu` forms stay in `gemm_sm.cl`, unbuilt.
+
 Variants: `S_PREV` (the previous GEMV's split-K width, so the fold reads the right number of slices; layer 0's
 first norm is `S_PREV = 0`), `X_STRIDE` and `ZERO_RESID` for the MTP head, and `M`
 
@@ -1093,6 +1103,12 @@ The 5..8-row lines (both KV forms) use the `SOLO` split: the plain one (one sub-
 dims) spilled 6.6 to 10.6 KB of registers at 256 GRF. `SOLO` has no spill and is bitwise the same
 (`attn_verify_bitwise_test`); at 8 rows and 8 key blocks it ran 1.47 / 1.15 / 0.94 / 0.87x the plain line's time at 1k /
 4k / 32k / 128k keys (bf16, 16 attention layers).
+
+A tensor-parallel card holds 2 of the 4 kv heads, so its 8-row line at 8 key blocks is 16 work-groups for 32 Xe
+cores. There each block's 4 key slices run over two work-groups (`SLICE_WG 2`, the `_SW2` binaries): each walks
+its two slices' tiles exactly as before, the first merges its slices into the partial, the second writes its slices'
+own states after the partials, and `attn_verify_slice_merge` adds them in slice order with the walk's merge, so every
+partial word is the one-work-group kernel's (`attn_slice_wg_test`, which also times the two with `--bench`).
 
 The 16-row line, for prompt lookup's wide verify, takes the same split at one key slice. Each row block's two
 sub-groups compute one key atom of the scores each and swap them through SLM (`PAIR`); 8 more sub-groups make 32

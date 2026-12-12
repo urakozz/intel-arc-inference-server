@@ -40,7 +40,7 @@ inline constexpr std::array<std::pair<unsigned, unsigned>, 4> kDraftBf16Linears{
 }};
 
 inline std::string int8(unsigned m, unsigned k, unsigned n) {
-  return int8_linear_variant(m == 1 ? LinearKind::Gemv : LinearKind::SmallM, m, k, n);
+  return int8_linear_variant(LinearKind::SmallM, m, k, n);   // one row: gemm_sm where its row is built at M 1
 }
 // o_proj at one row on gemm_sm's in-work-group K split (36 column work-groups alone read at ~290 GB/s), the output
 // convolution and partial sum in its epilogue (gemm_sm.cl INK_ATTN_POST): 256 work-items, grid N / 32.

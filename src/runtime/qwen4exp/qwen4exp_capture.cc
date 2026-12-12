@@ -507,6 +507,9 @@ class Walk {
     k.arg_ptr(4, w ? static_cast<const void*>(w) : b_->partials.ptr());   // _NN reads no weight
     k.arg_ptr(5, b_->xn.ptr());
     launch(k, d_.hc, M_);
+    if (spec_.h_tap && h_taps_ < kHTapCombines)
+      step_.list.copy(static_cast<uint8_t*>(spec_.h_tap) + size_t(h_taps_++) * M_ * d_.hc_n() * 2, b_->H.ptr(),
+                      size_t(M_) * d_.hc_n() * 2);
     tapped(src);
   }
   // after a combine: the tap of the layer whose output it materialised
@@ -593,11 +596,15 @@ class Walk {
   }
   // which kernel the int4 / int8 linears bind (runtime/gemv_kind.h): gemm_sm at M >= 2 unless forced.
   // Tensor parallel binds gemv at every M (a verify row is the M = 1 step's) - but the 16-row list's card shapes with a
-  // gemm_sm row (small_m).
+  // gemm_sm row (small_m). One card's plain step and verify(0) bind the row lists' gemm_sm wherever the shape is built
+  // at M = 1 (kernels::pool_plain_tuning), gemv elsewhere: a row's bits do not depend on the list that computes it
+  // (gemv_i8w's head at one row parted every logits row of the plain step from the 2..8-row lists').
   kernels::LinearKind lkind() const {
     if (wide() && !tp_) return kernels::LinearKind::SmallM;   // one card's 16-row list has no gemv rows
     if (spec_.kind == ListKind::Draft) return kernels::LinearKind::Gemv;   // a draft row is the M = 1 GEMV's
-    return tp_ ? kernels::LinearKind::Gemv : linear_kind(M_, spec_.opt);
+    if (tp_) return kernels::LinearKind::Gemv;
+    return M_ == 1 && spec_.opt.force_linear == LinearForce::Auto ? kernels::LinearKind::SmallM
+                                                                   : linear_kind(M_, spec_.opt);
   }
   uint32_t count_qsa_here() const {
     uint32_t n = 0;
@@ -609,7 +616,8 @@ class Walk {
   // The gemm_sm row of a shape this list binds, or null (gemv / gemv_i8w).
   const kernels::SmallMTuning* small_m(uint32_t K, uint32_t N, uint32_t S, uint32_t layout) const {
     if (wide() && card()) return kernels::small_m_tuning(K, N, S, layout);   // qkv||z, q||gate||k||v, out (kSmWide16)
-    return lkind() == kernels::LinearKind::SmallM ? kernels::small_m_tuning(K, N, S, layout) : nullptr;
+    if (lkind() != kernels::LinearKind::SmallM) return nullptr;
+    return M_ == 1 ? kernels::pool_plain_tuning(K, N, S, layout) : kernels::small_m_tuning(K, N, S, layout);
   }
   // A dense linear into `out`: gemv(w, scales, x, out) grid (N / 64, S) for int4 layout 0 - at M >= 2 gemm_sm (spec
   // gemv's arguments and [S][M][N] output at the shape's S, the consumer's fold unchanged) -, gemv_bf16
@@ -623,7 +631,7 @@ class Walk {
       require(s.layout == 0 && w.scales, "a Qwen3.8-Flash-Next int4 linear is GPTQ layout 0 with its own scales");
       require(out.size() >= size_t(s.S) * M_ * s.N * 4, "the GEMV's output is smaller than [S][M][N]");
       const kernels::SmallMTuning* t = small_m(s.K, s.N, s.S, s.layout);
-      require(lkind() == kernels::LinearKind::Gemv || t,
+      require(lkind() == kernels::LinearKind::Gemv || M_ == 1 || t,
               "no gemm_sm row for the int4 linear " + std::to_string(s.K) + " x " + std::to_string(s.N) +
                   " (kernels::kSmallMTuning)");
       // (the 16-row list's send-folded one slice: its tp_sum reads that)
@@ -816,9 +824,8 @@ class Walk {
     require(L.gdn_qkvz && L.gdn_ab && L.gdn_out && L.gdn_small, "GDN layer " + std::to_string(l) + " is not loaded");
     require(L.gdn_qkvz->shape.N == c_.qkvz_n() && L.gdn_qkvz->shape.S == 1, "qkv||z is not the card's at S 1");
     linear(*L.gdn_qkvz, b_->x.ptr(), b_->partials);
-    const uint32_t abs = linear(*L.gdn_ab, b_->x.ptr(), b_->ab);
+    ab_linear(*L.gdn_ab);
     if (rows()) {   // each run's step over its rows of qkv||z (S 1) and a||b, its gdn_o rows
-      require(abs == 1, "a||b is one slice");
       bool narrow = true;   // every run at kVerifyRows rows: one launch for all (gdn_runs)
       for (const RowRun& r : spec_.runs) narrow = narrow && r.rows == kVerifyRows;
       if (narrow) {
@@ -847,6 +854,28 @@ class Walk {
     slices_ = linear(*L.gdn_out, b_->attn_out.ptr(), b_->partials, tp_ ? tp_->link : nullptr);
     src_ = HcSrc::Slices;
     if (tp_) cross(b_->partials.ptr());
+  }
+
+  // a||b: gemv_bf16 into `ab` (one slice). gdn_step reads only its first 2 x v-heads columns of the padded row, so the
+  // launch covers their 16-column tiles alone (the other work-groups computed the padding's zeros); one card's even
+  // 4..8-row lists and every 16-row list run the rows as row groups (kernels::qwen4exp::ab_m_variant) - every value
+  // the M-row build's.
+  void ab_linear(const loader::DeviceWeight& w) {
+    const model::GemvShape& s = w.shape;
+    require(w.kind == model::WeightKind::Bf16 && b_->ab.size() >= size_t(M_) * s.N * 4,
+            "a||b is a bf16 GEMV whose [M][N] output fits the a||b buffer");
+    const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(s.N);
+    const uint32_t tiles = (2 * c_.gdn_v_heads + t.cols - 1) / t.cols;
+    require(tiles * t.cols <= s.N, "a||b's a and b columns are past its padded row");
+    const bool rg = M_ == kWideRows || (!tp_ && s.N == kq::kAbN && kq::ab_rowg(M_));
+    l0::Kernel& k = kernel(kq::bf16_m_variant(rg ? kWideRows : M_, s.K, s.N), "gemv_bf16", t.cols * t.ksplit);
+    k.arg_ptr(0, w.mem.ptr());
+    k.arg_ptr(1, b_->x.ptr());
+    k.arg_ptr(2, b_->ab.ptr());
+    if (rg)
+      launch(k, M_ / kq::bf16_rowg_rows(s.N), tiles);
+    else
+      launch(k, tiles);
   }
 
   // gdn_step(ctrl, qkvz_partials, ab_out, gdn_small, conv_ring, state, gdn_o [, pend]), grid (48 heads, 4 chunks).
@@ -1087,7 +1116,7 @@ class Walk {
   // The attention over each row's list (q4_qsa_attn + q4_qsa_reduce) -> attn_out.
   void qsa_attend(const QsaTarget& t, const void* listp) {
     const std::string av0 = card() ? kq::tp_qsa_attn_variant(M_, sh()) : kq::qsa_attn_variant(M_, sh());
-    const std::string av = pg(t, d_.kv8 ? kq::kv8_variant(av0) : av0);   // q4_qsa_reduce reads no KV
+    const std::string av = pg(t, d_.kv8 ? kq::list_kv8_variant(av0) : av0);   // q4_qsa_reduce reads no KV
     {
       // q4_qsa_attn(ctrl, attn_q, kv_k, kv_v, list, part[, k_scale, v_scale]), grid (2 kv heads, TGT, M)
       l0::Kernel& k = kernel(av, "q4_qsa_attn", kq::kAttnWg);
@@ -1165,8 +1194,10 @@ class Walk {
     const bool tbl = L.expert_row != nullptr;
     const bool tpm = card();   // the head's MoE (draft steps) is one card's, whole
     // a verify (M >= 2) reads each distinct expert once for every row that chose it (q4_moe_union.cl, bitwise the
-    // per-row form); q4_moe_finish is the per-row binary's
-    const bool un = M_ > 1 && !shb && !spec_.opt.force_per_row_moe;   // the bf16 shared expert: q4_moe.cl's rows
+    // per-row form); q4_moe_finish is the per-row binary's. One card's one row too where the lists' gate||up is on the
+    // DPAS (kq::moe_union_one_row).
+    const bool un = (M_ > 1 || (!tp_ && kq::moe_union_one_row(sh()))) && !shb &&
+                    !spec_.opt.force_per_row_moe;   // the bf16 shared expert: q4_moe.cl's rows
     // this layer's host-RAM experts to the CPU (qwen4exp_cpu_experts.h) - x and the route out (the route's _HO binary
     // writes both host copies), `ready`; gate||up without the CPU's experts; the wait on `done` before the down, which
     // reads the CPU's sums (tp: the card's half experts, the CPU's sums its partials, sent to the peer as its own)
@@ -1395,7 +1426,7 @@ class Walk {
       const kernels::SmallMTuning* t = tp_ && M_ >= 2 && spec_.kind != ListKind::Draft
                                            ? kernels::small_m_tuning(lm.shape.K, lm.shape.N, 1, 2)
                                            : small_m(lm.shape.K, lm.shape.N, 1, 2);
-      require(lkind() == kernels::LinearKind::Gemv || t, "no gemm_sm_i8w row for the int8 lm_head");
+      require(lkind() == kernels::LinearKind::Gemv || M_ == 1 || t, "no gemm_sm_i8w row for the int8 lm_head");
       l0::Kernel& k = t ? kernel(kernels::gemm_sm_variant(M_, *t), kernels::gemm_sm_entry(*t), kernels::gemm_sm_wg_size(*t))
                         : kernel(kernels::gemv_i8w_variant(M_, lm.shape.K, lm.shape.N), "gemv_i8w", kernels::kGemvI8wCols);
       k.arg_ptr(0, lm.mem.ptr());
@@ -1647,6 +1678,7 @@ class Walk {
   const model::Qwen4ExpDesc& c_;   // the card's descriptor under tp (q4_tp_card), else d_
   Qwen4ExpBuffers* b_;
   l0::Mem* tap_;
+  uint32_t h_taps_ = 0;   // ListSpec::h_tap's combines so far
   const l0::Mem* injected_;
   const ListSpec spec_;
   const MtpBinding* mtp_;

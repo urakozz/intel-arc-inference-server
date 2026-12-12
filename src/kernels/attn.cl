@@ -352,6 +352,15 @@ inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 // with BATCH_ROWS kv_base + position: the row table's KV base is then the slot's first position in the page table's
 // positions) is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. The values written are unchanged.
 // ---------------------------------------------------------------------------
+//
+// TREE (undefined on every other command line): the 16-row list over a draft tree (src/kernels/tree_desc.h, in Control
+// from word CTRL_TREE): q and k rotated at pos + the row's depth instead of pos + m; K / V written at slot pos + m.
+#ifdef TREE
+#if M != 16 || defined(BATCH_ROWS) || !defined(CTRL_TREE)
+#error "attn_prep TREE: the 16-row list, one sequence, with CTRL_TREE"
+#endif
+#include "tree_desc.h"
+#endif
 #ifdef BATCH_ROWS
 #if !defined(BROW_WORDS) || !defined(BROW_POS) || !defined(BROW_KVB)
 #error "attn_prep BATCH_ROWS: the row table's BROW_* words must be defined (src/kernels/CMakeLists.txt)"
@@ -412,7 +421,11 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
   // One rounded product plus one `fma`, spelled identically in attn_ref.h so
   // the two land on the same bits. cos/sin come from the loader's table, which
   // computed the angles in double (docs/13-loader.md, "The RoPE table").
-#ifndef BATCH_ROWS
+#ifdef TREE
+  // the row's position is pos + its depth in the draft tree; its K / V still go to slot pos + m
+  __global const float* restrict cs =
+      rope + (size_t)(pos + ((__global const uchar*)(ctrl + CTRL_TREE))[TREE_DEPTH + m]) * 2 * ROT_HALF;
+#elif !defined(BATCH_ROWS)
   __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
 #else
   __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
