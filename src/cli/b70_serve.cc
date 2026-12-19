@@ -607,11 +607,20 @@ struct [[nodiscard]] VisionHeld {
 
 // Muse Glimmer 1.5 served on one card: runtime::muse::MuseEngine behind cli::muse::MuseEngineAdapterT.
 // Supports --prefill-backend l0 (exact bf16 default) and l0-int8 (native group-256 W4A8 + fast attention +
-// vectorized prep), --max-len auto|N planned by runtime::muse::served_max_len, harmony-like chat format,
-// EOS [200001, 200008] and sampling defaults from generation_config.json.
+// vectorized prep), --spec auto|dflash|off (DFlash 2 drafter, K <= 15), --max-len auto|N planned by
+// runtime::muse::served_max_len, harmony-like chat format, EOS [200001, 200008] and sampling defaults from
+// generation_config.json.
 int serve_muse(const std::string& path, const Flags& f, server::Options options) {
-  if (f.spec != "auto" && f.spec != "off")
-    throw std::runtime_error("--spec " + f.spec + ": Muse Glimmer 1.5 decodes plain (use --spec auto or off)");
+  if (f.spec != "auto" && f.spec != "off" && f.spec != "dflash")
+    throw std::runtime_error("--spec " + f.spec +
+                             ": Muse Glimmer 1.5 drafts with DFlash 2 (--spec dflash or auto) or decodes plain "
+                             "(--spec off)");
+  if (f.draft_model.given && f.spec != "dflash" && f.spec != "auto")
+    throw std::runtime_error("--draft-model names the DFlash 2 drafter: use it with --spec dflash or auto");
+  const uint32_t spec_max = f.spec_max.given ? f.spec_max.value : cli::muse::MuseEngineAdapterT<runtime::muse::MuseEngine>::kMaxK;
+  if (f.spec_max.given && (spec_max == 0 || spec_max > 15))
+    throw std::runtime_error("--spec-max " + std::to_string(spec_max) +
+                             ": Muse Glimmer 1.5's DFlash 2 drafter verifies 1..15 drafts");
   if (f.layers.given) throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Muse Glimmer 1.5 loads all 52 layers");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Muse Glimmer 1.5 is a dense model kept on the card; drop the flag");
@@ -634,6 +643,21 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   const std::string snapshot_dir = loader::resolve_snapshot(path);
   const common::json::Value cfg_json = loader::read_json(snapshot_dir + "config.json");
   const model::Muse15Desc desc = model::muse15_desc(cfg_json);
+  std::string dflash_dir;
+  if (f.spec == "dflash" || f.spec == "auto") {
+    if (f.draft_model.given) {
+      dflash_dir = loader::resolve_snapshot(f.draft_model.value);
+    } else {
+      try {
+        dflash_dir = loader::resolve_snapshot(cli::muse::kDflashRepo);
+      } catch (const std::runtime_error&) {
+      }
+      if (dflash_dir.empty() && f.spec == "dflash")
+        throw std::runtime_error("--spec dflash needs the DFlash 2 drafter: hf download " +
+                                 std::string(cli::muse::kDflashRepo));
+    }
+  }
+  const size_t drafter_bytes = dflash_dir.empty() ? 0 : runtime::muse::muse_dflash_bytes(desc);
   std::string vision_dir;
   size_t vision_bytes = 0;
   uint32_t image_token_id = 0;
@@ -672,11 +696,19 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   l0::Context d0(cli::active_pair[0]);
   const VisionHeld vision_held{options};
   const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
-                                                         pf_w4a8, vision_bytes);
+                                                         pf_w4a8, vision_bytes, drafter_bytes);
   runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic);
   std::print(stderr, "load: {:.2f} s ({:.2f} GB read/token, {:.2f} GB text weights, {} vision tensors skipped, 1 card)\n",
              engine.load_seconds(), double(engine.weight_bytes()) / 1e9, double(desc.text_weight_bytes()) / 1e9,
              engine.vision_skipped());
+  const bool draft = !dflash_dir.empty();
+  if (draft) {
+    const auto dt0 = std::chrono::steady_clock::now();
+    engine.attach_drafter(dflash_dir);
+    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dt0).count();
+    std::print(stderr, "spec dflash: Muse Glimmer 1.5 DFlash 2 drafter loaded in {:.2f} s ({:.2f} GB on card 0, K <= {:d})\n",
+               dt_s, double(engine.drafter()->device_bytes()) / 1e9, spec_max);
+  }
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
       make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/false);
   std::shared_ptr<cli::MuseVisionSide> vision;
@@ -687,7 +719,17 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
                double(vision->device_bytes()) / 1e9, f.vision_max_pixels.value);
     options.vision = vision;
   }
-  cli::muse::MuseEngineAdapterT<runtime::muse::MuseEngine> adapter(engine, desc.vocab);
+  cli::muse::MuseEngineAdapterT<runtime::muse::MuseEngine> adapter(engine, desc.vocab, draft ? spec_max : 0);
+  std::optional<server::LiveCost> live;
+  if (draft) {
+    options.mtp_auto = true;
+    options.mtp_adaptive.max_k = spec_max;
+    options.mtp_adaptive.fixed = f.spec_fixed_k;
+    options.mtp_adaptive.cost = server::MtpCost::muse_dflash();
+    options.mtp_adaptive.probe_max = 128;
+    options.mtp_adaptive.probe_backoff = true;
+    fixed_round_costs(live, adapter, options, options.mtp_adaptive.cost, server::RowCost{true});
+  }
   options.chat_format = server::ChatFormat::muse();
   options.eos_ids = eos;
   options.sampling_defaults = defaults;
@@ -696,9 +738,9 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   std::print(stderr, "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, max_len {:d}, eos ",
              options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), max_len);
   print_eos(eos);
-  std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}\n",
+  std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}{}\n",
              pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC,
-             f.deterministic ? ", deterministic" : "", vision ? ", vision on" : "");
+             f.deterministic ? ", deterministic" : "", draft ? ", spec dflash" : "", vision ? ", vision on" : "");
   return listen_until_stopped(server, options);
 }
 

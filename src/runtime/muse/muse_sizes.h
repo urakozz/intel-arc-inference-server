@@ -107,6 +107,43 @@ struct Sizes {
   size_t total() const { return weights + kv + decode + prefill; }
 };
 
+inline constexpr uint32_t kDflashM = 16;
+inline constexpr uint32_t kDflashRing = 2048;
+inline constexpr uint32_t kDflashLayers = 5;
+inline constexpr uint32_t kDflashTaps = 5;
+
+// Device VRAM of Muse Glimmer 1.5's DFlash 2 drafter (fractional_q4 g256 linears + bf16 conv/selector + 5 x 2048-slot
+// bf16 KV rings + M=16 draft/verify/project scratch + 5-tap staging up to kPrefillChunk rows).
+inline size_t muse_dflash_bytes(const model::Muse15Desc& d) {
+  auto fq4 = [](size_t K, size_t N) { return K * N / 2 + (K / 256) * N * 4; };
+  const size_t H = d.hidden, I = d.inter, q_n = 32u * 128u, kv_n = 8u * 128u, qkv_n = q_n + 2 * kv_n;
+  const size_t kproj_n = 2u * 2u * (H / 16u), rank = 256u;
+  // Weights: fc + 5 layers (qkv, o, gate_up, down in FQ4; 2 x kproj, base_kernel, norms in bf16/fp32) + selector + mask.
+  size_t w = fq4(kDflashTaps * H, H) + H * 4 * 2;  // fc + hidden_norm + final_norm
+  w += kDflashLayers * (fq4(H, qkv_n) + fq4(q_n, H) + fq4(H, 2 * I) + fq4(I, H) +
+                        2 * H * kproj_n * 2 + 2 * 4 * H * 4 + 2 * H * 4 + 2 * 128 * 4);
+  w += H * rank * 2 + 2 * size_t(d.vocab) * rank * 2 + H * 4;  // sel_proj + pred/succ + mask_row
+  // Persistent rings: 5 layers x 2048 x 1024 bf16 K and V.
+  const size_t rings = size_t(2) * kDflashLayers * kDflashRing * kv_n * 2;
+  // Draft/project scratch (M = 16) + target verify M=16 scratch + staged prefill taps (up to kDflashRing rows).
+  const size_t m = kDflashM;
+  size_t sc = 64 + 16384 + 64 * 4;                                           // dctl + out + inv_freq
+  sc += m * kDflashTaps * H * 2;                                             // step taps
+  sc += size_t(kDflashRing) * kDflashTaps * H * 2;                           // prefill tap staging (last 2048 rows)
+  sc += m * H * (4 + 4 + 2) + m * I * 2;                                     // resid, h, x, xa
+  sc += m * (2 * I) * 4 + m * kproj_n * 4;                                   // gout, co
+  sc += m * q_n * (4 + 6) + 2 * m * kv_n * 4;                                // q (+ split3), kb, vb
+  sc += size_t(32) * (kDflashRing / 64) * m * (128 + 2) * 4;                 // attn part
+  sc += size_t(kDflashLayers) * m * 2 * kv_n * 4;                            // proj kv
+  sc += (m - 1) * size_t(d.vocab) * 4;                                       // draft logits (15 x 202048 f32)
+  sc += (m - 1) * ((d.vocab + 4095) / 4096) * 16 * 8 + (m - 1) * 16 * 8;     // topk part + cand/unary
+  sc += m * rank * 4;                                                        // selector hid
+  // Target verify M=16 scratch (VerifyBufs).
+  sc += size_t(m) * (H * 2 + I * 2 + 4 * d.vocab * 4 + 3 * q_n * 2 + d.vocab * 4 + I * 2 + H * 2);
+  sc += size_t(d.q_heads) * kFullTgt * m * (d.head_dim * 4 + 8);
+  return w + rings + sc;
+}
+
 inline size_t max_linear_kn(const model::Muse15Desc& d) {
   size_t m = 0;
   for (model::MuseLinearId id : d.layer_linears()) {
@@ -192,8 +229,8 @@ inline size_t bytes_per_pos(const model::Muse15Desc& d) {
 }
 
 inline uint32_t max_len_that_fits(const model::Muse15Desc& d, size_t capacity, size_t reserve, bool pf_w4a8,
-                                  size_t vision_bytes = 0) {
-  const size_t hold = reserve + vision_bytes;
+                                  size_t vision_bytes = 0, size_t drafter_bytes = 0) {
+  const size_t hold = reserve + vision_bytes + drafter_bytes;
   if (capacity <= hold) return 0;
   const size_t avail = capacity - hold;
   const size_t fixed = sizes(d, 0, pf_w4a8).total();
@@ -205,10 +242,11 @@ inline uint32_t max_len_that_fits(const model::Muse15Desc& d, size_t capacity, s
 }
 
 inline uint32_t served_max_len(const model::Muse15Desc& d, size_t capacity, size_t reserve, bool is_auto,
-                               uint32_t explicit_len, bool pf_w4a8, size_t vision_bytes = 0) {
-  const uint32_t fit = max_len_that_fits(d, capacity, reserve, pf_w4a8, vision_bytes);
+                               uint32_t explicit_len, bool pf_w4a8, size_t vision_bytes = 0,
+                               size_t drafter_bytes = 0) {
+  const uint32_t fit = max_len_that_fits(d, capacity, reserve, pf_w4a8, vision_bytes, drafter_bytes);
   const uint32_t len = is_auto ? fit : explicit_len;
-  const size_t hold = reserve + vision_bytes;
+  const size_t hold = reserve + vision_bytes + drafter_bytes;
   if (len == 0 || capacity <= hold || sizes(d, len, pf_w4a8).total() > capacity - hold) {
     throw std::runtime_error("Muse Glimmer 1.5 does not fit one card at --max-len " +
                              std::to_string(len ? len : explicit_len) + " (" +

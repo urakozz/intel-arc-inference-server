@@ -1175,10 +1175,16 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
 
 int run_muse(const std::string& path, const Flags& f) {
   const auto spec = f.spec.given ? f.spec.value : "off";
-  if (spec != "off" && spec != "auto")
-    throw std::runtime_error("--spec " + spec + ": Muse Glimmer 1.5 decodes plain (use --spec off or auto)");
-  if (f.draft_model.given) throw std::runtime_error("--draft-model: Muse Glimmer 1.5 currently decodes plain");
-  if (f.spec_max.given) throw std::runtime_error("--spec-max: Muse Glimmer 1.5 currently decodes plain");
+  if (spec != "off" && spec != "auto" && spec != "dflash")
+    throw std::runtime_error("--spec " + spec +
+                             ": Muse Glimmer 1.5 drafts with DFlash 2 (--spec dflash or auto) or decodes plain "
+                             "(--spec off)");
+  if (f.draft_model.given && spec != "dflash" && spec != "auto")
+    throw std::runtime_error("--draft-model names the DFlash 2 drafter: use it with --spec dflash or auto");
+  const uint32_t spec_max = f.spec_max.given ? f.spec_max.value : 15u;
+  if (f.spec_max.given && (spec_max == 0 || spec_max > 15))
+    throw std::runtime_error("--spec-max " + std::to_string(spec_max) +
+                             ": Muse Glimmer 1.5's DFlash 2 drafter verifies 1..15 drafts");
   if (f.layers.given)
     throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Muse Glimmer 1.5 loads all 52 layers");
   if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One)
@@ -1207,6 +1213,21 @@ int run_muse(const std::string& path, const Flags& f) {
   const bool pf_w4a8 = f.prefill_backend.value == runtime::PrefillBackend::L0Int8;
   const std::string snapshot_dir = loader::resolve_snapshot(path);
   const model::Muse15Desc desc = model::muse15_desc(loader::read_json(snapshot_dir + "config.json"));
+  std::string dflash_dir;
+  if (spec == "dflash" || spec == "auto") {
+    if (f.draft_model.given) {
+      dflash_dir = loader::resolve_snapshot(f.draft_model.value);
+    } else {
+      try {
+        dflash_dir = loader::resolve_snapshot(cli::muse::kDflashRepo);
+      } catch (const std::runtime_error&) {
+      }
+      if (dflash_dir.empty() && spec == "dflash")
+        throw std::runtime_error("--spec dflash needs the DFlash 2 drafter: hf download " +
+                                 std::string(cli::muse::kDflashRepo));
+    }
+  }
+  const size_t drafter_bytes = dflash_dir.empty() ? 0 : runtime::muse::muse_dflash_bytes(desc);
   const cli::MaxLenArg length = cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto");
   cli::check_before_load(length, desc.trained_max_len, false);
 
@@ -1234,7 +1255,7 @@ int run_muse(const std::string& path, const Flags& f) {
   l0::Context ctx(0);
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const uint32_t max_len = runtime::muse::served_max_len(desc, ctx.memory_bytes(), reserve, length.is_auto,
-                                                         length.value, pf_w4a8, 0);
+                                                         length.value, pf_w4a8, 0, drafter_bytes);
   if (need_len > max_len)
     throw std::runtime_error("Muse Glimmer 1.5 planned max_len " + std::to_string(max_len) +
                              " is below needed length " + std::to_string(need_len));
@@ -1242,6 +1263,82 @@ int run_muse(const std::string& path, const Flags& f) {
   std::print(stderr, "load: {:.2f} s ({:.2f} GB read/token, {:.2f} GB text weights, {} vision tensors skipped)\n{}",
              engine.load_seconds(), double(engine.weight_bytes()) / 1e9, double(desc.text_weight_bytes()) / 1e9,
              engine.vision_skipped(), engine.load_profile());
+  const bool draft = !dflash_dir.empty();
+  if (draft) {
+    const auto dt0 = std::chrono::steady_clock::now();
+    engine.attach_drafter(dflash_dir);
+    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dt0).count();
+    std::print(stderr, "spec dflash: Muse Glimmer 1.5 DFlash 2 drafter loaded in {:.2f} s ({:.2f} GB on card 0, K <= {:d})\n",
+               dt_s, double(engine.drafter()->device_bytes()) / 1e9, spec_max);
+  }
+
+  auto generate_spec = [&](uint32_t first, uint32_t total, double& gen_s, uint64_t& rounds, uint64_t& proposed,
+                           uint64_t& accepted) {
+    std::vector<uint32_t> out;
+    out.reserve(total);
+    out.push_back(first);
+    if (total <= 1) {
+      gen_s = 0.0;
+      return out;
+    }
+    server::AdaptiveKOptions opts;
+    opts.max_k = spec_max;
+    opts.cost = server::MtpCost::muse_dflash();
+    opts.probe_max = 128;
+    opts.probe_backoff = true;
+    server::AdaptiveK policy(opts);
+    std::vector<float> logits;
+    logits.reserve(size_t(spec_max + 1) * desc.vocab);
+    uint32_t cur = first;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (out.size() < total) {
+      const uint32_t remain = total - uint32_t(out.size());
+      const uint32_t room = engine.max_len() > engine.position() + 1 ? engine.max_len() - engine.position() - 1 : 0;
+      const uint32_t k = std::min({policy.next(engine.position()), spec_max, room, remain - 1});
+      if (k == 0) {
+        cur = engine.step(cur, engine.position());
+        out.push_back(cur);
+        policy.observe(0, 0);
+        ++rounds;
+        continue;
+      }
+      const auto& d_out = engine.propose(cur, k, 0.f, 0);
+      uint32_t drafts[16];
+      std::vector<uint32_t> rows;
+      rows.reserve(size_t(k) + 1);
+      rows.push_back(cur);
+      for (uint32_t j = 0; j < k; ++j) {
+        drafts[j] = d_out.id(j);
+        rows.push_back(drafts[j]);
+      }
+      engine.verify_spec(rows, logits);
+      uint32_t pred[16];
+      for (uint32_t r = 0; r <= k; ++r) {
+        const float* row = logits.data() + size_t(r) * desc.vocab;
+        uint32_t best = 0;
+        float best_v = row[0];
+        for (uint32_t i = 1; i < desc.vocab; ++i) {
+          if (row[i] > best_v) {
+            best_v = row[i];
+            best = i;
+          }
+        }
+        pred[r] = best;
+      }
+      const server::AcceptResult a = server::accept_greedy(pred, drafts, k);
+      const uint32_t take = std::min<uint32_t>(a.accepted, remain - 1);
+      engine.commit_spec(take + 1);
+      for (uint32_t j = 0; j < take; ++j) out.push_back(drafts[j]);
+      cur = (take < a.accepted) ? drafts[take] : a.next_token;
+      if (out.size() < total) out.push_back(cur);
+      policy.observe(k, a.accepted);
+      ++rounds;
+      proposed += k;
+      accepted += a.accepted;
+    }
+    gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+  };
 
   if (!prompt_ids.empty()) {
     uint32_t first = 0;
@@ -1258,12 +1355,17 @@ int run_muse(const std::string& path, const Flags& f) {
                  double(prompt_ids.size()) / pf_s);
     }
     std::vector<uint32_t> out;
-    out.reserve(f.n.value);
-    out.push_back(first);
     double gen_s = 0.0;
-    if (f.n.value > 1) {
-      auto rest = engine.generate(f.n.value - 1, &gen_s);
-      out.insert(out.end(), rest.begin(), rest.end());
+    uint64_t rounds = 0, proposed = 0, accepted = 0;
+    if (draft) {
+      out = generate_spec(first, f.n.value, gen_s, rounds, proposed, accepted);
+    } else {
+      out.reserve(f.n.value);
+      out.push_back(first);
+      if (f.n.value > 1) {
+        auto rest = engine.generate(f.n.value - 1, &gen_s);
+        out.insert(out.end(), rest.begin(), rest.end());
+      }
     }
     if (!f.bench) {
       for (uint32_t id : out) std::println("{}", id);
@@ -1271,8 +1373,13 @@ int run_muse(const std::string& path, const Flags& f) {
     }
     if (f.n.value > 1) {
       const double tps = double(f.n.value - 1) / gen_s;
-      std::print(stderr, "tg: {:d} ids in {:.1f} ms ({:.2f} t/s, {:.2f} ms/tok)\n", f.n.value - 1, gen_s * 1e3, tps,
+      std::print(stderr, "tg: {:d} ids in {:.1f} ms ({:.2f} t/s, {:.2f} ms/tok)", f.n.value - 1, gen_s * 1e3, tps,
                  gen_s * 1e3 / double(f.n.value - 1));
+      if (draft && rounds > 0)
+        std::print(stderr, " | dflash {:d} rounds, {:d}/{:d} drafts accepted ({:.1f}%)", (unsigned long long)rounds,
+                   (unsigned long long)accepted, (unsigned long long)proposed,
+                   proposed ? 100.0 * double(accepted) / double(proposed) : 0.0);
+      std::print(stderr, "\n");
     }
   }
 
@@ -1286,15 +1393,19 @@ int run_muse(const std::string& path, const Flags& f) {
       ids[0] = desc.bos;
       for (uint32_t i = 1; i < L; ++i) ids[i] = kBenchPrompt[(i - 1) % kBenchPromptLen];
       double pf_s = 0.0;
-      (void)engine.prefill(ids, &pf_s, nullptr, chunk);
+      const uint32_t first = engine.prefill(ids, &pf_s, nullptr, chunk);
       double tg_s = 0.0;
-      (void)engine.generate(f.tg.value, &tg_s);
+      uint64_t rounds = 0, proposed = 0, accepted = 0;
+      if (draft)
+        (void)generate_spec(first, f.tg.value + 1, tg_s, rounds, proposed, accepted);
+      else
+        (void)engine.generate(f.tg.value, &tg_s);
       const double pp_tps = double(L) / pf_s;
       const double tg_tps = double(f.tg.value) / tg_s;
       const double ms_tok = tg_s * 1e3 / double(f.tg.value);
       const double mbu = tg_tps * w_gb / kDeviceGBs * 100.0;
-      std::println("| Muse Glimmer 1.5 | {} | {} | {:.1f} | {} | {:.2f} | {:.2f} | {:.1f}% |",
-                   pf_w4a8 ? "l0-int8" : "l0", L, pp_tps, f.tg.value, tg_tps, ms_tok, mbu);
+      std::println("| Muse Glimmer 1.5{} | {} | {} | {:.1f} | {} | {:.2f} | {:.2f} | {:.1f}% |",
+                   draft ? " dflash" : "", pf_w4a8 ? "l0-int8" : "l0", L, pp_tps, f.tg.value, tg_tps, ms_tok, mbu);
       std::fflush(stdout);
     }
   }

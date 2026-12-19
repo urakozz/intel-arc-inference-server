@@ -1,0 +1,640 @@
+#include "runtime/muse/muse_dflash.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "common/bf16.h"
+#include "common/fq4.h"
+#include "kernels/kernels.h"
+#include "loader/muse15_repack.h"
+#include "loader/safetensors.h"
+#include "loader/snapshot.h"
+#include "runtime/control.h"
+
+namespace runtime::muse {
+namespace {
+
+constexpr uint32_t kM = kDflashM;          // 16
+constexpr uint32_t kR = kM - 1;            // 15
+constexpr uint32_t kAttnPb = 64;
+constexpr uint32_t kPfBatch = 64;          // prefill context projection tile (multiple of 64 for muse_pf_gemm_fq4)
+
+uint64_t fnv1a_add(uint64_t h, const void* data, size_t n) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+std::vector<float> bf16_to_f32_vec(const uint16_t* src, size_t n) {
+  std::vector<float> out(n);
+  for (size_t i = 0; i < n; ++i) out[i] = common::bf16_to_f32(src[i]);
+  return out;
+}
+
+std::vector<uint16_t> transpose_bf16(const uint16_t* src, uint32_t N, uint32_t K) {
+  // src is [N][K] -> dst is [K][N]
+  std::vector<uint16_t> dst(size_t(K) * N);
+  for (uint32_t n = 0; n < N; ++n) {
+    const uint16_t* row = src + size_t(n) * K;
+    for (uint32_t k = 0; k < K; ++k) dst[size_t(k) * N + n] = row[k];
+  }
+  return dst;
+}
+
+}  // namespace
+
+l0::Kernel& MuseDFlash::kernel(const std::string& bin, const std::string& entry) {
+  auto key = std::make_pair(bin, entry);
+  auto it = kerns_.find(key);
+  if (it != kerns_.end()) return *it->second;
+  auto mit = mods_.find(bin);
+  if (mit == mods_.end())
+    mit = mods_.emplace(bin, std::make_unique<l0::Module>(ctx_, kernels::path(bin))).first;
+  return *kerns_.emplace(std::move(key), std::make_unique<l0::Kernel>(mit->second->kernel(entry.c_str()))).first->second;
+}
+
+std::unique_ptr<l0::Mem> MuseDFlash::alloc_dev(const void* src, size_t bytes) {
+  auto m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, bytes);
+  device_bytes_ += bytes;
+  if (src) imm_.copy(m->ptr(), src, bytes);
+  return m;
+}
+
+void MuseDFlash::upload_fq4(const std::string&, const std::vector<uint32_t>& codes,
+                            const std::vector<uint16_t>& scale, const std::vector<uint16_t>& offset, uint32_t K,
+                            uint32_t N, Fq4Linear& dst) {
+  dst.K = K;
+  dst.N = N;
+  dst.codes = alloc_dev(codes.data(), codes.size() * 4);
+  dst.scale = alloc_dev(scale.data(), scale.size() * 2);
+  dst.offset = alloc_dev(offset.data(), offset.size() * 2);
+}
+
+MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const std::string& draft_snapshot,
+                       const TargetView& target)
+    : ctx_(ctx),
+      q_(q),
+      imm_(imm),
+      target_(target),
+      draft_list_(l0::CmdList::regular(ctx)),
+      project_list_(l0::CmdList::regular(ctx)),
+      fence_(q) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string dir = loader::resolve_snapshot(draft_snapshot);
+  const common::json::Value cfg = loader::read_json(dir + "config.json");
+  d_ = model::dflash_desc_from_config(cfg);
+  model::check_muse_dflash2(d_);
+  if (target_.mask_row.size() != d_.hidden)
+    throw std::invalid_argument("muse dflash: target mask_row width mismatch");
+  if (!target_.ctrl || !target_.emb_codes || !target_.head_codes || target_.head_K != d_.hidden ||
+      target_.head_N != d_.vocab)
+    throw std::invalid_argument("muse dflash: incomplete target view");
+
+  const loader::SafetensorsSet set(dir, /*single_file_ok=*/true);
+  auto req_fq4 = [&](const std::string& base, uint32_t K, uint32_t N) -> common::Fq4Packed {
+    const auto& pc = set.tensors().at(base + ".weight_packed");
+    const auto& sc = set.tensors().at(base + ".weight_scale");
+    const auto& of = set.tensors().at(base + ".weight_offset");
+    if (pc.dtype != "U8" || sc.dtype != "F16" || of.dtype != "F16")
+      throw std::runtime_error("muse dflash: unexpected dtype on " + base);
+    if (pc.shape != std::vector<uint64_t>{N, K / 2} || sc.shape != std::vector<uint64_t>{N, K / 256} ||
+        of.shape != std::vector<uint64_t>{N, K / 256})
+      throw std::runtime_error("muse dflash: unexpected shape on " + base);
+    return {K, N, set.data(pc), reinterpret_cast<const uint16_t*>(set.data(sc)),
+            reinterpret_cast<const uint16_t*>(set.data(of))};
+  };
+  auto req_bf16 = [&](const std::string& name, const std::vector<uint64_t>& shape) -> const uint16_t* {
+    const auto& info = set.tensors().at(name);
+    if (info.dtype != "BF16" || info.shape != shape)
+      throw std::runtime_error("muse dflash: unexpected dtype/shape on " + name);
+    return reinterpret_cast<const uint16_t*>(set.data(info));
+  };
+
+  const uint32_t H = d_.hidden, I = d_.inter, q_n = d_.q_n(), kv_n = d_.kv_n(), qkv_n = d_.qkv_n();
+  const uint32_t kproj_n = d_.kproj_n(), rank = d_.sel_rank, fc_k = d_.fc_k(H);
+
+  // fc: [H, 5 * H] fractional_q4 -> layout-0
+  {
+    loader::MuseHostLinear hl;
+    loader::muse_linear_init(fc_k, H, hl);
+    loader::muse_repack_rows(req_fq4("fc", fc_k, H), H, 0, hl);
+    upload_fq4("fc", hl.codes, hl.scale, hl.offset, fc_k, H, fc_);
+  }
+
+  // Top-level norms (plain w, NOT 1 + w)
+  const std::vector<float> hn = bf16_to_f32_vec(req_bf16("hidden_norm.weight", {H}), H);
+  const std::vector<float> fn = bf16_to_f32_vec(req_bf16("norm.weight", {H}), H);
+  hidden_norm_ = alloc_dev(hn.data(), hn.size() * 4);
+  final_norm_ = alloc_dev(fn.data(), fn.size() * 4);
+
+  // Content fingerprint for PrefixCache key
+  key_ = 14695981039346656037ull;
+  key_ = fnv1a_add(key_, &d_.layers, sizeof(d_.layers));
+  key_ = fnv1a_add(key_, &d_.hidden, sizeof(d_.hidden));
+  key_ = fnv1a_add(key_, &d_.block, sizeof(d_.block));
+  key_ = fnv1a_add(key_, hn.data(), hn.size() * 4);
+  key_ = fnv1a_add(key_, fn.data(), fn.size() * 4);
+
+  // Layers
+  layers_.resize(d_.layers);
+  std::vector<float> qk_all(size_t(d_.layers) * 2 * d_.head_dim);
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    Layer& ly = layers_[l];
+    {
+      loader::MuseHostLinear hl;
+      loader::muse_linear_init(H, qkv_n, hl);
+      loader::muse_repack_rows(req_fq4(p + "self_attn.q_proj", H, q_n), qkv_n, 0, hl);
+      loader::muse_repack_rows(req_fq4(p + "self_attn.k_proj", H, kv_n), qkv_n, q_n, hl);
+      loader::muse_repack_rows(req_fq4(p + "self_attn.v_proj", H, kv_n), qkv_n, q_n + kv_n, hl);
+      upload_fq4(p + "qkv", hl.codes, hl.scale, hl.offset, H, qkv_n, ly.qkv);
+    }
+    {
+      loader::MuseHostLinear hl;
+      loader::muse_linear_init(q_n, H, hl);
+      loader::muse_repack_rows(req_fq4(p + "self_attn.o_proj", q_n, H), H, 0, hl);
+      upload_fq4(p + "o", hl.codes, hl.scale, hl.offset, q_n, H, ly.o);
+    }
+    {
+      loader::MuseHostLinear hl;
+      loader::muse_linear_init(H, 2 * I, hl);
+      loader::muse_repack_rows(req_fq4(p + "mlp.gate_proj", H, I), 2 * I, 0, hl);
+      loader::muse_repack_rows(req_fq4(p + "mlp.up_proj", H, I), 2 * I, I, hl);
+      upload_fq4(p + "gate_up", hl.codes, hl.scale, hl.offset, H, 2 * I, ly.gate_up);
+    }
+    {
+      loader::MuseHostLinear hl;
+      loader::muse_linear_init(I, H, hl);
+      loader::muse_repack_rows(req_fq4(p + "mlp.down_proj", I, H), H, 0, hl);
+      upload_fq4(p + "down", hl.codes, hl.scale, hl.offset, I, H, ly.down);
+    }
+
+    auto akp = transpose_bf16(req_bf16(p + "attention_conv.kernel_projection.weight", {kproj_n, H}), kproj_n, H);
+    auto mkp = transpose_bf16(req_bf16(p + "mlp_conv.kernel_projection.weight", {kproj_n, H}), kproj_n, H);
+    ly.attn_kproj = alloc_dev(akp.data(), akp.size() * 2);
+    ly.mlp_kproj = alloc_dev(mkp.data(), mkp.size() * 2);
+
+    auto ab = bf16_to_f32_vec(req_bf16(p + "attention_conv.base_kernel", {2, 2, H}), size_t(4) * H);
+    auto mb = bf16_to_f32_vec(req_bf16(p + "mlp_conv.base_kernel", {2, 2, H}), size_t(4) * H);
+    ly.attn_base = alloc_dev(ab.data(), ab.size() * 4);
+    ly.mlp_base = alloc_dev(mb.data(), mb.size() * 4);
+
+    auto in_n = bf16_to_f32_vec(req_bf16(p + "input_layernorm.weight", {H}), H);
+    auto po_n = bf16_to_f32_vec(req_bf16(p + "post_attention_layernorm.weight", {H}), H);
+    ly.in_norm = alloc_dev(in_n.data(), in_n.size() * 4);
+    ly.post_norm = alloc_dev(po_n.data(), po_n.size() * 4);
+
+    auto qn = bf16_to_f32_vec(req_bf16(p + "self_attn.q_norm.weight", {d_.head_dim}), d_.head_dim);
+    auto kn = bf16_to_f32_vec(req_bf16(p + "self_attn.k_norm.weight", {d_.head_dim}), d_.head_dim);
+    std::memcpy(qk_all.data() + size_t(l) * 2 * d_.head_dim, qn.data(), d_.head_dim * 4);
+    std::memcpy(qk_all.data() + (size_t(l) * 2 + 1) * d_.head_dim, kn.data(), d_.head_dim * 4);
+  }
+  qk_norm_ = alloc_dev(qk_all.data(), qk_all.size() * 4);
+
+  // Selector weights
+  auto sp = transpose_bf16(req_bf16("candidate_selector.hidden_projection.weight", {rank, H}), rank, H);
+  sel_proj_ = alloc_dev(sp.data(), sp.size() * 2);
+  const uint16_t* pred_src = req_bf16("candidate_selector.predecessor_codebook", {d_.vocab, rank});
+  const uint16_t* succ_src = req_bf16("candidate_selector.successor_codebook", {d_.vocab, rank});
+  pred_ = alloc_dev(pred_src, size_t(d_.vocab) * rank * 2);
+  succ_ = alloc_dev(succ_src, size_t(d_.vocab) * rank * 2);
+  mask_row_ = alloc_dev(target_.mask_row.data(), size_t(H) * 4);
+
+  // RoPE inv_freq [head_dim / 2] fp32 (ROPE_INV=1 in df_prep / df_proj_wide)
+  const uint32_t half = d_.head_dim / 2;
+  std::vector<float> inv(half);
+  for (uint32_t j = 0; j < half; ++j) inv[j] = float(1.0 / std::pow(d_.theta, double(2 * j) / double(d_.head_dim)));
+  inv_freq_ = alloc_dev(inv.data(), inv.size() * 4);
+
+  // Shared control & readback
+  dctl_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Shared, sizeof(dflash::DFlashCtl));
+  out_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Shared, sizeof(dflash::DFlashDraftOut));
+  device_bytes_ += dctl_->size() + out_->size();
+  std::memset(dctl_->ptr(), 0, dctl_->size());
+  std::memset(out_->ptr(), 0, out_->size());
+
+  // Persistent KV rings & tap staging
+  ring_k_ = alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n * 2);
+  ring_v_ = alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n * 2);
+  step_taps_ = alloc_dev(nullptr, size_t(kM) * fc_k * 2);
+  pf_taps_ = alloc_dev(nullptr, size_t(kDflashRing) * fc_k * 2);
+
+  // Scratch (M = 16)
+  resid_ = alloc_dev(nullptr, size_t(kM) * H * 4);
+  h_ = alloc_dev(nullptr, size_t(kM) * H * 4);
+  x_ = alloc_dev(nullptr, size_t(kM) * H * 2);
+  xa_ = alloc_dev(nullptr, size_t(kM) * std::max({H, q_n, I}) * 2);
+  gout_ = alloc_dev(nullptr, size_t(kM) * std::max({H, qkv_n, 2 * I}) * 4);
+  co_ = alloc_dev(nullptr, size_t(kM) * kproj_n * 4);
+  qbuf_ = alloc_dev(nullptr, size_t(kM) * q_n * (4 + 6));  // fp32 + split3 bf16
+  kb_ = alloc_dev(nullptr, size_t(kM) * kv_n * 4);
+  vb_ = alloc_dev(nullptr, size_t(kM) * kv_n * 4);
+  part_ = alloc_dev(nullptr, size_t(d_.q_heads) * (kDflashRing / kAttnPb) * kM * (d_.head_dim + 2) * 4);
+  kv_ = alloc_dev(nullptr, size_t(d_.layers) * kM * 2 * kv_n * 4);
+  logits_ = alloc_dev(nullptr, size_t(kR) * d_.vocab * 4);
+  const uint32_t topk_chunks = (d_.vocab + 4095u) / 4096u;
+  tpart_ = alloc_dev(nullptr, size_t(kR) * topk_chunks * 16 * 8);
+  cand_ = alloc_dev(nullptr, size_t(kR) * 16 * 4);
+  unary_ = alloc_dev(nullptr, size_t(kR) * 16 * 4);
+  hid_ = alloc_dev(nullptr, size_t(kM) * rank * 4);
+
+  // Prefill context projection scratch (kPfBatch = 64 rows at a time, using muse_pf_gemm_fq4_A8_B1_S4)
+  pf_bf16_ = alloc_dev(nullptr, size_t(kPfBatch) * std::max(H, qkv_n) * 2);
+  pf_f32_ = alloc_dev(nullptr, size_t(kPfBatch) * std::max(H, 2 * kv_n) * 4);
+  pf_x_ = alloc_dev(nullptr, size_t(kPfBatch) * H * 2);
+
+  reset();
+  record_draft_list();
+  record_project_list();
+  load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void MuseDFlash::launch_sm_fq4_raw(l0::CmdList& L, const void* codes, const void* scale, const void* offset,
+                                   uint32_t K, uint32_t ld_n, const void* A, void* C, uint32_t M, uint32_t N,
+                                   uint32_t n_off) {
+  l0::Kernel& k = kernel("muse_sm_fq4", "muse_sm_fq4");
+  k.group_size(64);
+  k.arg_ptr(0, A);
+  k.arg_ptr(1, codes);
+  k.arg_ptr(2, scale);
+  k.arg_ptr(3, offset);
+  k.arg_ptr(4, C);
+  k.arg(5, M);
+  k.arg(6, K);
+  k.arg(7, N);
+  k.arg(8, n_off);
+  k.arg(9, ld_n);
+  L.launch(k, N / 16, 1, 1);
+}
+
+void MuseDFlash::launch_sm_fq4(l0::CmdList& L, const Fq4Linear& w, const void* A, void* C, uint32_t M, uint32_t N,
+                               uint32_t n_off) {
+  launch_sm_fq4_raw(L, w.codes->ptr(), w.scale->ptr(), w.offset->ptr(), w.K, w.N, A, C, M, N, n_off);
+}
+
+void MuseDFlash::launch_sm_bf16(l0::CmdList& L, const void* B, const void* A, void* C, uint32_t M, uint32_t K,
+                                uint32_t N) {
+  l0::Kernel& k = kernel("muse_sm_fq4", "muse_sm_bf16");
+  k.group_size(64);
+  k.arg_ptr(0, A);
+  k.arg_ptr(1, B);
+  k.arg_ptr(2, C);
+  k.arg(3, M);
+  k.arg(4, K);
+  k.arg(5, N);
+  L.launch(k, N / 16, 1, 1);
+}
+
+void MuseDFlash::record_draft_list() {
+  l0::CmdList& L = draft_list_;
+  const uint32_t H = d_.hidden, I = d_.inter, kv_n = d_.kv_n(), qkv_n = d_.qkv_n();
+  const uint32_t kproj_n = d_.kproj_n(), rank = d_.sel_rank;
+  const uint32_t h_groups = (H + 255u) / 256u;
+  const size_t ring_layer_bytes = size_t(kDflashRing) * kv_n * 2;
+  const float attn_scale = float(1.0 / std::sqrt(double(d_.head_dim)));
+
+  // 1. Anchor raw FQ4 embed + mask row copies -> resid [16][6656] fp32
+  {
+    l0::Kernel& k = kernel("muse_df_embed", "muse_df_embed");
+    k.group_size(256);
+    k.arg_ptr(0, target_.ctrl);
+    k.arg_ptr(1, target_.emb_codes);
+    k.arg_ptr(2, target_.emb_scale);
+    k.arg_ptr(3, target_.emb_offset);
+    k.arg_ptr(4, mask_row_->ptr());
+    k.arg_ptr(5, resid_->ptr());
+    L.launch(k, 1, kM, 1);
+  }
+
+  auto launch_norm = [&](const void* src, const void* w, void* h_out, void* x_out) {
+    l0::Kernel& k = kernel("muse_df_prep_M16", "df_norm");
+    k.group_size(256);
+    k.arg_ptr(0, src);
+    k.arg_ptr(1, w);
+    k.arg_ptr(2, h_out);
+    k.arg_ptr(3, x_out);
+    L.launch(k, 1, kM, 1);
+  };
+
+  // 2. 5 DFlash 2 layers
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    const Layer& ly = layers_[l];
+    // Attention pre-norm + conv_prep
+    launch_norm(resid_->ptr(), ly.in_norm->ptr(), h_->ptr(), x_->ptr());
+    launch_sm_bf16(L, ly.attn_kproj->ptr(), x_->ptr(), co_->ptr(), kM, H, kproj_n);
+    {
+      l0::Kernel& k = kernel("muse_df_prep_M16", "df_conv_prep");
+      k.group_size(256);
+      k.arg_ptr(0, h_->ptr());
+      k.arg_ptr(1, co_->ptr());
+      k.arg_ptr(2, ly.attn_base->ptr());
+      k.arg_ptr(3, xa_->ptr());
+      L.launch(k, h_groups, kM, 1);
+    }
+    // qkv -> qkv_prep -> DPAS ring attn part (RB2) -> attn reduce -> o_proj -> conv_add
+    launch_sm_fq4(L, ly.qkv, xa_->ptr(), gout_->ptr(), kM, qkv_n);
+    {
+      l0::Kernel& k = kernel("muse_df_prep_M16", "df_qkv_prep");
+      k.group_size(d_.head_dim);
+      k.arg_ptr(0, target_.ctrl);
+      k.arg_ptr(1, gout_->ptr());
+      k.arg_ptr(2, static_cast<const char*>(qk_norm_->ptr()) + size_t(l) * 2 * d_.head_dim * 4);
+      k.arg_ptr(3, inv_freq_->ptr());
+      k.arg_ptr(4, qbuf_->ptr());
+      k.arg_ptr(5, kb_->ptr());
+      k.arg_ptr(6, vb_->ptr());
+      L.launch(k, d_.q_heads + 2 * d_.kv_heads, kM, 1);
+    }
+    {
+      l0::Kernel& k = kernel("muse_df_attn_part_M16", "df_attn_part");
+      k.group_size(2 * 16 * (d_.q_heads / d_.kv_heads));  // 128 (RB2)
+      k.arg_ptr(0, target_.ctrl);
+      k.arg_ptr(1, dctl_->ptr());
+      k.arg_ptr(2, qbuf_->ptr());
+      k.arg_ptr(3, static_cast<const char*>(ring_k_->ptr()) + size_t(l) * ring_layer_bytes);
+      k.arg_ptr(4, static_cast<const char*>(ring_v_->ptr()) + size_t(l) * ring_layer_bytes);
+      k.arg(5, attn_scale);
+      k.arg_ptr(6, part_->ptr());
+      L.launch(k, d_.kv_heads, kDflashRing / kAttnPb, 1);
+    }
+    {
+      l0::Kernel& k = kernel("muse_df_attn_reduce_M16", "df_attn_reduce");
+      k.group_size(d_.head_dim);
+      k.arg_ptr(0, target_.ctrl);
+      k.arg_ptr(1, dctl_->ptr());
+      k.arg_ptr(2, part_->ptr());
+      k.arg_ptr(3, qbuf_->ptr());
+      k.arg_ptr(4, kb_->ptr());
+      k.arg_ptr(5, vb_->ptr());
+      k.arg(6, attn_scale);
+      k.arg_ptr(7, xa_->ptr());
+      L.launch(k, d_.q_heads, kM, 1);
+    }
+    launch_sm_fq4(L, ly.o, xa_->ptr(), gout_->ptr(), kM, H);
+    {
+      l0::Kernel& k = kernel("muse_df_prep_M16", "df_conv_add");
+      k.group_size(256);
+      k.arg_ptr(0, gout_->ptr());
+      k.arg_ptr(1, co_->ptr());
+      k.arg_ptr(2, ly.attn_base->ptr());
+      k.arg_ptr(3, resid_->ptr());
+      L.launch(k, h_groups, kM, 1);
+    }
+
+    // MLP pre-norm + conv_prep + gate_up + silu_mul + down + conv_add
+    launch_norm(resid_->ptr(), ly.post_norm->ptr(), h_->ptr(), x_->ptr());
+    launch_sm_bf16(L, ly.mlp_kproj->ptr(), x_->ptr(), co_->ptr(), kM, H, kproj_n);
+    {
+      l0::Kernel& k = kernel("muse_df_prep_M16", "df_conv_prep");
+      k.group_size(256);
+      k.arg_ptr(0, h_->ptr());
+      k.arg_ptr(1, co_->ptr());
+      k.arg_ptr(2, ly.mlp_base->ptr());
+      k.arg_ptr(3, xa_->ptr());
+      L.launch(k, h_groups, kM, 1);
+    }
+    launch_sm_fq4(L, ly.gate_up, xa_->ptr(), gout_->ptr(), kM, 2 * I);
+    {
+      l0::Kernel& k = kernel("muse_df_prep_M16", "df_silu_mul");
+      k.group_size(256);
+      k.arg_ptr(0, gout_->ptr());
+      k.arg_ptr(1, xa_->ptr());
+      L.launch(k, (I + 255u) / 256u, kM, 1);
+    }
+    launch_sm_fq4(L, ly.down, xa_->ptr(), gout_->ptr(), kM, H);
+    {
+      l0::Kernel& k = kernel("muse_df_prep_M16", "df_conv_add");
+      k.group_size(256);
+      k.arg_ptr(0, gout_->ptr());
+      k.arg_ptr(1, co_->ptr());
+      k.arg_ptr(2, ly.mlp_base->ptr());
+      k.arg_ptr(3, resid_->ptr());
+      L.launch(k, h_groups, kM, 1);
+    }
+  }
+
+  // 3. Final norm -> shared target FQ4 lm_head over mask rows 1..15 (raw logits: mult=1.0, cap=0.0) -> top-16 -> selector
+  launch_norm(resid_->ptr(), final_norm_->ptr(), h_->ptr(), x_->ptr());
+  const void* mask_rows_x = static_cast<const char*>(x_->ptr()) + size_t(H) * 2;
+  launch_sm_fq4_raw(L, target_.head_codes, target_.head_scale, target_.head_offset, target_.head_K, target_.head_N,
+                    mask_rows_x, logits_->ptr(), kR, target_.head_N);
+  {
+    l0::Kernel& k1 = kernel("muse_df_topk", "df_topk_stage1");
+    k1.group_size(256);
+    k1.arg_ptr(0, logits_->ptr());
+    k1.arg_ptr(1, tpart_->ptr());
+    L.launch(k1, (d_.vocab + 4095u) / 4096u, kR, 1);
+
+    l0::Kernel& k2 = kernel("muse_df_topk", "df_topk_stage2");
+    k2.group_size(256);
+    k2.arg_ptr(0, tpart_->ptr());
+    k2.arg(1, d_.out_mult);   // 1.0f
+    k2.arg(2, d_.softcap);    // 0.0f
+    k2.arg_ptr(3, cand_->ptr());
+    k2.arg_ptr(4, unary_->ptr());
+    L.launch(k2, kR, 1, 1);
+  }
+  launch_sm_bf16(L, sel_proj_->ptr(), x_->ptr(), hid_->ptr(), kM, H, rank);
+  {
+    l0::Kernel& ks = kernel("muse_df_select_M16", "df_select");
+    ks.group_size(256);
+    ks.arg_ptr(0, target_.ctrl);
+    ks.arg_ptr(1, dctl_->ptr());
+    ks.arg_ptr(2, cand_->ptr());
+    ks.arg_ptr(3, unary_->ptr());
+    ks.arg_ptr(4, hid_->ptr());
+    ks.arg_ptr(5, pred_->ptr());
+    ks.arg_ptr(6, succ_->ptr());
+    ks.arg_ptr(7, out_->ptr());
+    L.launch(ks, 1, 1, 1);
+  }
+  L.close();
+}
+
+void MuseDFlash::record_project_list() {
+  l0::CmdList& L = project_list_;
+  const uint32_t H = d_.hidden, q_n = d_.q_n(), kv_n = d_.kv_n();
+  // 1. fc over step_taps [16][5 * 6656] -> gout [16][6656] fp32 -> hidden_norm -> x [16][6656] bf16
+  launch_sm_fq4(L, fc_, step_taps_->ptr(), gout_->ptr(), kM, H);
+  {
+    l0::Kernel& k = kernel("muse_df_prep_M16", "df_norm");
+    k.group_size(256);
+    k.arg_ptr(0, gout_->ptr());
+    k.arg_ptr(1, hidden_norm_->ptr());
+    k.arg_ptr(2, h_->ptr());
+    k.arg_ptr(3, x_->ptr());
+    L.launch(k, 1, kM, 1);
+  }
+  // 2. Per-layer k||v slice of qkv_proj -> kv[l][16][2 * kv_n] fp32
+  const size_t kv_layer_bytes = size_t(kM) * 2 * kv_n * 4;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    void* kv_l = static_cast<char*>(kv_->ptr()) + size_t(l) * kv_layer_bytes;
+    launch_sm_fq4(L, layers_[l].qkv, x_->ptr(), kv_l, kM, 2 * kv_n, q_n);
+  }
+  // 3. df_ctx_store: k_norm + RoPE + store rows < proj_n into ring slot (proj_pos + r) % 2048
+  {
+    l0::Kernel& k = kernel("muse_df_prep_M16", "df_ctx_store");
+    k.group_size(d_.head_dim);
+    k.arg_ptr(0, dctl_->ptr());
+    k.arg_ptr(1, kv_->ptr());
+    k.arg_ptr(2, qk_norm_->ptr());
+    k.arg_ptr(3, inv_freq_->ptr());
+    k.arg_ptr(4, ring_k_->ptr());
+    k.arg_ptr(5, ring_v_->ptr());
+    L.launch(k, d_.layers * 2 * d_.kv_heads, kM, 1);
+  }
+  L.close();
+}
+
+const dflash::DFlashDraftOut& MuseDFlash::draft(uint32_t anchor, uint32_t pos, uint32_t k, float temperature,
+                                                uint64_t seed) {
+  if (k == 0 || k > kR) throw std::invalid_argument("muse dflash: k must be in 1..15");
+  // Set anchor & pos in Control (both wide_cur[0] and cur_token[0]), and draft params in DFlashCtl.
+  Control c{};
+  c.pos = pos;
+  c.cur_token[0] = anchor;
+  c.wide_cur[0] = anchor;
+  imm_.copy(target_.ctrl, &c, sizeof(Control));
+  auto* dc = static_cast<dflash::DFlashCtl*>(dctl_->ptr());
+  dc->k = k;
+  dc->temperature = temperature;
+  dc->seed_lo = uint32_t(seed);
+  dc->seed_hi = uint32_t(seed >> 32);
+  q_.execute(draft_list_, &fence_);
+  fence_.wait();
+  return *static_cast<const dflash::DFlashDraftOut*>(out_->ptr());
+}
+
+void MuseDFlash::project_commit(uint32_t pos, uint32_t n) {
+  if (n == 0) return;
+  if (n > kM) throw std::invalid_argument("muse dflash: project_commit n > 16");
+  auto* dc = static_cast<dflash::DFlashCtl*>(dctl_->ptr());
+  dc->proj_pos = pos;
+  dc->proj_n = n;
+  q_.execute(project_list_, &fence_);
+  fence_.wait();
+}
+
+void MuseDFlash::project_prefill(uint32_t pos0, uint32_t n) {
+  if (n == 0) return;
+  if (n > kDflashRing) throw std::invalid_argument("muse dflash: project_prefill n > 2048");
+  const uint32_t H = d_.hidden, q_n = d_.q_n(), kv_n = d_.kv_n(), qkv_n = d_.qkv_n(), fc_k = d_.fc_k(H);
+  const size_t ring_layer_bytes = size_t(kDflashRing) * kv_n * 2;
+  const void* null_ptr = nullptr;
+  const uint32_t unscaled = 0u;
+
+  l0::CmdList L = l0::CmdList::regular(ctx_);
+  for (uint32_t off = 0; off < n; off += kPfBatch) {
+    const uint32_t rows = std::min(kPfBatch, n - off);
+    const void* taps_off = static_cast<const char*>(pf_taps_->ptr()) + size_t(off) * fc_k * 2;
+    if (rows <= kM) {
+      // Short tail (<= 16 rows): muse_sm_fq4 writes fp32 directly.
+      launch_sm_fq4(L, fc_, taps_off, pf_f32_->ptr(), rows, H);
+    } else {
+      // Wide batch (17..64 rows): muse_pf_gemm_fq4_A8_B1_S4 (64-row XMX DPAS tile) + bf16->f32 widen.
+      l0::Kernel& gm = kernel("muse_pf_gemm_fq4_A8_B1_S4", "muse_pf_gemm_fq4");
+      gm.group_size(64);
+      gm.arg_ptr(0, taps_off);
+      gm.arg_ptr(1, fc_.codes->ptr());
+      gm.arg_ptr(2, fc_.scale->ptr());
+      gm.arg_ptr(3, fc_.offset->ptr());
+      gm.arg_ptr(4, pf_bf16_->ptr());
+      gm.arg(5, rows);
+      gm.arg(6, fc_k);
+      gm.arg(7, H);
+      gm.arg(8, fc_k);
+      gm.arg(9, H);
+      L.launch(gm, 1, H / 64, 1);
+
+      l0::Kernel& w = kernel("muse_df_embed", "muse_df_bf16_to_f32");
+      w.group_size(256);
+      w.arg_ptr(0, pf_bf16_->ptr());
+      w.arg_ptr(1, pf_f32_->ptr());
+      w.arg(2, H);
+      w.arg(3, 0u);
+      w.arg(4, H);
+      L.launch(w, (H + 255u) / 256u, rows, 1);
+    }
+    // hidden_norm -> pf_x_ [rows][H] bf16
+    {
+      l0::Kernel& wn = kernel("muse_df_proj_wide", "df_w_norm");
+      wn.group_size(256);
+      wn.arg_ptr(0, pf_f32_->ptr());
+      wn.arg_ptr(1, null_ptr);
+      wn.arg_ptr(2, hidden_norm_->ptr());
+      wn.arg_ptr(3, pf_x_->ptr());
+      wn.arg(4, unscaled);
+      L.launch(wn, 1, rows, 1);
+    }
+    // 5 layers: k||v projection + df_w_ctx_store
+    for (uint32_t l = 0; l < d_.layers; ++l) {
+      if (rows <= kM) {
+        launch_sm_fq4(L, layers_[l].qkv, pf_x_->ptr(), pf_f32_->ptr(), rows, 2 * kv_n, q_n);
+      } else {
+        l0::Kernel& gm = kernel("muse_pf_gemm_fq4_A8_B1_S4", "muse_pf_gemm_fq4");
+        gm.group_size(64);
+        gm.arg_ptr(0, pf_x_->ptr());
+        gm.arg_ptr(1, layers_[l].qkv.codes->ptr());
+        gm.arg_ptr(2, layers_[l].qkv.scale->ptr());
+        gm.arg_ptr(3, layers_[l].qkv.offset->ptr());
+        gm.arg_ptr(4, pf_bf16_->ptr());
+        gm.arg(5, rows);
+        gm.arg(6, H);
+        gm.arg(7, qkv_n);
+        gm.arg(8, H);
+        gm.arg(9, qkv_n);
+        L.launch(gm, 1, qkv_n / 64, 1);
+
+        l0::Kernel& w = kernel("muse_df_embed", "muse_df_bf16_to_f32");
+        w.group_size(256);
+        w.arg_ptr(0, pf_bf16_->ptr());
+        w.arg_ptr(1, pf_f32_->ptr());
+        w.arg(2, 2 * kv_n);
+        w.arg(3, q_n);
+        w.arg(4, qkv_n);
+        L.launch(w, (2 * kv_n + 255u) / 256u, rows, 1);
+      }
+      l0::Kernel& cs = kernel("muse_df_proj_wide", "df_w_ctx_store");
+      cs.group_size(d_.head_dim);
+      cs.arg_ptr(0, pf_f32_->ptr());
+      cs.arg_ptr(1, null_ptr);
+      cs.arg_ptr(2, static_cast<const char*>(qk_norm_->ptr()) + (size_t(l) * 2 + 1) * d_.head_dim * 4);
+      cs.arg_ptr(3, inv_freq_->ptr());
+      cs.arg_ptr(4, static_cast<char*>(ring_k_->ptr()) + size_t(l) * ring_layer_bytes);
+      cs.arg_ptr(5, static_cast<char*>(ring_v_->ptr()) + size_t(l) * ring_layer_bytes);
+      cs.arg(6, pos0 + off);
+      cs.arg(7, unscaled);
+      L.launch(cs, 2 * d_.kv_heads, rows, 1);
+    }
+  }
+  L.close();
+  q_.execute(L, &fence_);
+  fence_.wait();
+}
+
+void MuseDFlash::reset() {
+  imm_.fill(ring_k_->ptr(), 0u, ring_k_->size());
+  imm_.fill(ring_v_->ptr(), 0u, ring_v_->size());
+}
+
+void MuseDFlash::save_ring(void* host) {
+  auto* dst = static_cast<uint8_t*>(host);
+  imm_.copy(dst, ring_k_->ptr(), ring_k_->size());
+  imm_.copy(dst + ring_k_->size(), ring_v_->ptr(), ring_v_->size());
+}
+
+void MuseDFlash::load_ring(const void* host) {
+  const auto* src = static_cast<const uint8_t*>(host);
+  imm_.copy(ring_k_->ptr(), src, ring_k_->size());
+  imm_.copy(ring_v_->ptr(), src + ring_k_->size(), ring_v_->size());
+}
+
+}  // namespace runtime::muse

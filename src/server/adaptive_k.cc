@@ -202,6 +202,14 @@ MtpCost MtpCost::inkling_dspark_tp() {
   return c;
 }
 
+MtpCost MtpCost::muse_dflash() {
+  MtpCost c;
+  c.verify = {1.000, 1.050, 1.103, 1.103, 1.210, 1.210, 1.210, 1.210,
+              1.485, 1.485, 1.485, 1.485, 1.485, 1.485, 1.485, 1.485};
+  c.draft.assign(kMaxRows - 1, 0.204);
+  return c;
+}
+
 MtpCost MtpCost::with_free_drafts() const {
   MtpCost c = *this;
   c.draft.assign(verify.empty() ? 0 : verify.size() - 1, 0.0);

@@ -1374,28 +1374,39 @@ interleaved K/V on the 13 global layers and bf16 rings on the 39 sliding layers)
 
 ```sh
 hf download meta-models/Muse-Glimmer-1.5-30B-INT4
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
 
 ./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --spec off
 ./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --prefill-backend l0-int8
 ./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --vision on
 ./build/src/cli/b70-decode meta-models/Muse-Glimmer-1.5-30B-INT4 --bench --prefill-length 4096,32768 --tg 512
+./build/src/cli/b70-decode meta-models/Muse-Glimmer-1.5-30B-INT4 --ids tests/golden/prompts/muse_code.ids --prefill --n 128 --spec dflash
 ```
 
 - **Context and memory:** 14.36 GB of text weights, 327.2 MB of fixed sliding-window rings, and 4,160 B/pos of 4-bit
   global K/V fit the full trained 1,048,576-token context (`--max-len auto`) on a single 32 GB card (~21.1 GB total
-  including scratch).
+  including scratch; ~23.1 GB with the DFlash 2 drafter attached).
+- **Speculative decoding (DFlash 2):** `--spec auto` (default in `b70-serve`) attaches
+  `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (~1.96 GB on card 0, `K <= 15`) when cached, or pass
+  `--spec dflash` (with optional `--draft-model` and `--spec-max 1..15`) or `--spec off` to decode plain. Because
+  `muse_sm_fq4` is bitwise row-independent across `M = 1, 2, 4, 8, 16`, `--spec dflash` matches `--spec off` bit for
+  bit on both greedy and seeded sampled requests. Measured single-card throughput with `AdaptiveK`: ~46-130 t/s across
+  chat prose (1.51x), code/JSON (2.08-2.09x), math (3.03x), and tool-call / code completions (3.8-4.2x) vs ~31 t/s
+  plain.
 - **Prefill backends:** `--prefill-backend l0` (default) uses `muse_pf_gemm_fq4` for short chunks (`C <= 320`) and
   exact `muse_dequant + pf_gemm_T0_B16_RG8` (with bf16 weight caching in spare VRAM) for longer chunks (~1,954 t/s at
   4k, ~1,720 t/s at 32k). `--prefill-backend l0-int8` uses native group-256 W4A8 XMX DPAS (`muse_pf_gemm_w4a8`) with
   fused int8 activation prep (~3,858 t/s at 4k, ~3,309 t/s at 32k). Add `--deterministic` with `l0-int8` to keep W4A8
   at short chunks (`C <= 320`) so prefix-cache tail chunks match cold runs bit for bit.
 - **Prefix cache:** enabled by default (`--prefix-cache-gb auto`): snapshots hold the 39 sliding layers' last 2,047
-  rows (81.75 MB) plus 4,160 B/pos of global 4-bit K/V on the 64-position restore grid and 2,048-position block grid.
+  rows (81.75 MB), the DFlash 2 drafter's 2,048-slot ring when attached (10.5 MB, keyed separately by `drafter_key()`),
+  and 4,160 B/pos of global 4-bit K/V on the 64-position restore grid and 2,048-position block grid.
 - **Chat, reasoning and tool calls:** `server::ChatFormat::muse()` renders `chat_template.jinja` (with
   `reasoning_effort` in `{low, medium, high, xhigh}`), parses `to=self` reasoning channels and `<atem:function_calls>`
   tool calls, and stops on EOS ids `200001` (`<|end_of_text|>`) and `200008` (`<|eot|>`).
 - **Vision:** `--vision on` loads the 50-layer quantized vision tower (~2.12 GB on card 0) and accepts image parts on
   the `/v1/chat/completions` route. Without `--vision on`, image parts are refused with a clear message; video parts
   are always refused.
-- **Refused flags:** `--parallel tp` / `replica`, `--max-num-seqs > 1`, `--spec mtp` / `dflash` / `lookup`,
+- **Refused flags:** `--parallel tp` / `replica`, `--max-num-seqs > 1`, `--spec mtp` / `lookup`,
   `--kv-cache`, `--layers`, `--host-experts` and `--vision-min-pixels` are refused by name.

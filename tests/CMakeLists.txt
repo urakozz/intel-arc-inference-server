@@ -793,7 +793,7 @@ set_tests_properties(muse_attn_test PROPERTIES LABELS muse_gpu)
 add_executable(muse_decode_test runtime/muse_decode_test.cc)
 target_include_directories(muse_decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_decode_test PRIVATE b70_muse_runtime)
-set(B70_MUSE_ENGINE_KERNELS ${B70_MUSE_GEMV_KERNELS} kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
+set(B70_MUSE_ENGINE_KERNELS ${B70_MUSE_GEMV_KERNELS} kernel_muse_sm_fq4 kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
   kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T256_Q32KV2_F kernel_muse_argmax_stage1_M1
   kernel_muse_argmax_stage2 kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W0 kernel_muse_prep_M4096_I8
   kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F
@@ -6108,7 +6108,7 @@ if(B70_TOKENIZER_ENABLED)
 endif()
 add_executable(muse_plan_test runtime/muse_plan_test.cc)
 target_include_directories(muse_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(muse_plan_test PRIVATE b70_muse_model)
+target_link_libraries(muse_plan_test PRIVATE b70_muse_model b70_dflash_model)
 add_test(NAME muse_plan_test COMMAND muse_plan_test)
 
 b70_hf_snapshot(B70_MUSE15_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4
@@ -6152,6 +6152,19 @@ add_dependencies(muse_verify_rows_bitwise_test ${B70_MUSE_ENGINE_KERNELS} ${B70_
 add_test(NAME muse_verify_rows_bitwise_test
          COMMAND muse_verify_rows_bitwise_test "${B70_MUSE15_SNAPSHOT}" "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
 set_tests_properties(muse_verify_rows_bitwise_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+b70_hf_snapshot(B70_MUSE15_DFLASH_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4-assistant
+  1966a87abdb368b106ae19d1382667ecf6d0b928 "" PATH
+  "Muse Glimmer 1.5 INT4 DFlash 2 drafter snapshot for muse_dflash_test")
+add_executable(muse_dflash_test runtime/muse_dflash_test.cc)
+target_include_directories(muse_dflash_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_dflash_test PRIVATE b70_muse_runtime)
+b70_target_kernel_dir(muse_dflash_test)
+add_dependencies(muse_dflash_test ${B70_MUSE_ENGINE_KERNELS} ${B70_MUSE_VERIFY_KERNELS} ${B70_MUSE_DFLASH_KERNELS})
+add_test(NAME muse_dflash_test
+         COMMAND muse_dflash_test "${B70_MUSE15_SNAPSHOT}" "${B70_MUSE15_DFLASH_SNAPSHOT}"
+                 "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
+set_tests_properties(muse_dflash_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
 
 add_executable(muse_golden_test golden/muse_golden_test.cc)
 target_include_directories(muse_golden_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -6534,7 +6547,7 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
     EXPECT "--limit-mm-per-prompt: \"image\" expects a whole number of images, got -1")
   # Muse Glimmer 1.5 CLI refusals (host-only, before opening a device)
   b70_serve_reject(cli_reject_serve_muse_spec ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --spec mtp
-    EXPECT "--spec mtp: Muse Glimmer 1.5 decodes plain")
+    EXPECT "--spec mtp: Muse Glimmer 1.5 drafts with DFlash 2")
   b70_serve_reject(cli_reject_serve_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --parallel tp
     EXPECT "--parallel tp: Muse Glimmer 1.5 currently serves on one card")
   b70_serve_reject(cli_reject_serve_muse_kv ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --kv-cache int8
@@ -6546,7 +6559,7 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
 endif()
 if(TARGET b70-decode AND COMMAND b70_cli_reject)
   b70_cli_reject(cli_reject_decode_muse_spec ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --spec mtp
-    EXPECT "--spec mtp: Muse Glimmer 1.5 decodes plain")
+    EXPECT "--spec mtp: Muse Glimmer 1.5 drafts with DFlash 2")
   b70_cli_reject(cli_reject_decode_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --parallel tp
     EXPECT "--parallel tp: Muse Glimmer 1.5 currently runs on one card")
   b70_cli_reject(cli_reject_decode_muse_kv ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --kv-cache int8

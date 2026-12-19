@@ -6,6 +6,8 @@
 #include <string>
 
 #include "check.h"
+#include "common/json.h"
+#include "model/dflash.h"
 #include "model/muse15.h"
 #include "runtime/muse/muse_sizes.h"
 
@@ -20,7 +22,9 @@ int main() {
   CHECK_EQ(rm::bytes_per_pos(d), size_t(5696));
 
   // Both prefill backends (l0 bf16 and l0-int8 W4A8) must fit default auto and trained_max_len on a 32 GB B70,
-  // with and without vision headroom.
+  // with and without vision headroom, and cleanly size down when the DFlash 2 drafter is also loaded.
+  const size_t dflash_bytes = rm::muse_dflash_bytes(d);
+  CHECK(dflash_bytes > size_t(1800) << 20 && dflash_bytes < size_t(2600) << 20);
   for (bool pf_w4a8 : {false, true}) {
     for (size_t vbytes : {size_t(0), vision_2g}) {
       const uint32_t auto_len = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes);
@@ -29,9 +33,40 @@ int main() {
       CHECK_EQ(max_len, d.trained_max_len);
       const rm::Sizes s = rm::sizes(d, max_len, pf_w4a8);
       CHECK(s.total() <= card_32g - reserve - vbytes);
+      // With DFlash 2 drafter (+ optional vision) on one 32 GB B70: auto still fits > 1M (or >= 800k with vision).
+      const uint32_t df_len = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes, dflash_bytes);
+      CHECK(df_len >= 800000u && df_len <= d.trained_max_len);
+      CHECK(rm::sizes(d, df_len, pf_w4a8).total() <= card_32g - reserve - vbytes - dflash_bytes);
     }
     // l0-int8 uses less prefill scratch than l0 (no 531 MB pf_w_).
     CHECK(rm::sizes(d, 8192, true).prefill < rm::sizes(d, 8192, false).prefill);
+  }
+
+  // Muse DFlash 2 descriptor validation (fractional_q4 g256).
+  {
+    const std::string cfg = R"({
+      "architectures": ["DFlash2DraftModel"], "model_type": "qwen3",
+      "hidden_size": 6656, "intermediate_size": 19968, "num_hidden_layers": 5,
+      "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+      "rms_norm_eps": 1e-5, "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+      "vocab_size": 202048, "hidden_act": "silu", "attention_bias": false,
+      "is_causal": false, "num_target_layers": 52, "sliding_window": 2048,
+      "layer_types": ["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],
+      "dflash_config": {"block_size": 16, "mask_token_id": 201818, "target_layer_ids": [1,13,25,37,49],
+                        "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16},
+      "quantization_config": {"quant_method": "fractional_q4", "bits": 4, "group_size": 256}
+    })";
+    const model::DFlashDesc df = model::dflash_desc_from_config(common::json::parse(cfg));
+    model::check_muse_dflash2(df);
+    bool refused = false;
+    try {
+      model::DFlashDesc bad = df;
+      bad.block = 8;
+      model::check_muse_dflash2(bad);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    CHECK(refused);
   }
 
   // Tight card (~19.5 GiB): auto scales down below trained_max_len cleanly; explicit above fit refuses cleanly.

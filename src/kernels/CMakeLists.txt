@@ -1800,6 +1800,30 @@ foreach(_m 2 4 8 16)
        kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T256_Q32KV2_F)
 endforeach()
 set(B70_MUSE_VERIFY_KERNELS ${_muse_verify_kernels} CACHE INTERNAL "Muse Glimmer 1.5 M=2/4/8/16 verify device binaries")
+# Muse Glimmer 1.5 DFlash 2 drafter binaries (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant, block 16, 5 sliding
+# layers, hidden 6656, 32 / 8 heads x 128, intermediate 19968, fractional_q4 g256 linears + bf16 conv/selector).
+add_ocloc_kernel(muse_sm_fq4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_sm_fq4.cl)
+add_ocloc_kernel(muse_df_embed SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_df_embed.cl
+                 DEFINES H=6656 CTRL_CUR=32)
+add_ocloc_kernel(muse_df_prep_M16 SOURCE ${DF_DIR}/df_prep.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} M=16 H=6656 WG=256 EPS=1e-05f VOCAB=202048 GROUP=16
+                         CTAPS=2 INTER=19968 NH=32 NKV=8 HD=128 RING=2048 ROPE_INV=1)
+add_ocloc_kernel(muse_df_attn_part_M16 SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=64 KS=1
+                         BLK2D=1 RB2=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_df_attn_reduce_M16 SOURCE ${DF_DIR}/df_attn_rows.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=64 WGA=128
+                         CAUSAL=0 HPW=1 RPW=4)
+add_ocloc_kernel(muse_df_proj_wide SOURCE ${DF_DIR}/df_proj_wide.cl
+                 DEFINES H=6656 WG=256 EPS=1e-05f NKV=8 HD=128 RING=2048 ROPE_INV=1)
+add_ocloc_kernel(muse_df_topk SOURCE ${DF_DIR}/df_topk.cl
+                 DEFINES N=202048 USED=202048 R=15 TOPK=16)
+add_ocloc_kernel(muse_df_select_M16 SOURCE ${DF_DIR}/df_select.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} CTRL_CUR8=2 MAXR=16 TOPK=16 QS=16 V2=1 RANK=256 VROWS=202048)
+set(B70_MUSE_DFLASH_KERNELS kernel_muse_sm_fq4 kernel_muse_df_embed kernel_muse_df_prep_M16
+    kernel_muse_df_attn_part_M16 kernel_muse_df_attn_reduce_M16 kernel_muse_df_proj_wide kernel_muse_df_topk
+    kernel_muse_df_select_M16 CACHE INTERNAL "Muse Glimmer 1.5 DFlash 2 drafter device binaries")
 
 # ==== Kolibri-1 prefill ==== (begin) ====
 # Additive only, as Kolibri's block: no existing source is edited, so every binary above (and in prefill/)

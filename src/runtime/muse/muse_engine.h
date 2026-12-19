@@ -19,6 +19,8 @@
 #include "loader/muse15_layout.h"
 #include "loader/muse15_repack.h"
 #include "model/muse15.h"
+#include "runtime/dflash/dflash_control.h"
+#include "runtime/muse/muse_dflash.h"
 #include "runtime/muse/muse_sizes.h"
 #include "runtime/prompt_media.h"
 
@@ -69,6 +71,17 @@ class MuseEngine {
   // arithmetic and split-K order as M = 1), writes every row's soft-capped fp32 logits to logits_out ([n][vocab]),
   // and advances pos_ by ids.size().
   void verify(const std::vector<uint32_t>& ids, std::vector<float>& logits_out);
+  // Attaches a DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) sharing this engine's Control,
+  // embedding and lm_head, and enables residual tap capture in step, verify and prefill.
+  void attach_drafter(const std::string& draft_snapshot);
+  bool has_drafter() const { return drafter_ != nullptr; }
+  const MuseDFlash* drafter() const { return drafter_.get(); }
+  uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0ull; }
+  // Speculative round: propose k (1..15) drafts from anchor at pos_, verify [anchor, drafts...] without advancing
+  // pos_, then commit_spec(keep_n) to advance pos_ by keep_n (1..n) and project only those committed tap rows.
+  const dflash::DFlashDraftOut& propose(uint32_t anchor, uint32_t k, float temperature = 0.0f, uint64_t seed = 0);
+  void verify_spec(const std::vector<uint32_t>& ids, std::vector<float>& logits_out);
+  void commit_spec(uint32_t keep_n);
   // Resets logical position to 0 and zeroes all per-sequence device state (control block, sliding rings, global KV).
   // Keeps media_ (cleared by set_media(nullptr)).
   void reset();
@@ -105,6 +118,7 @@ class MuseEngine {
   void read_persistent_state(std::vector<uint8_t>& out);
   void poison_scratch();
   const model::Muse15Desc& desc() const { return d_; }
+  uint32_t head_id() const { return head_id_; }
   size_t weight_bytes() const { return weight_bytes_; }
   size_t vision_skipped() const { return vision_skipped_; }
   double load_seconds() const { return load_seconds_; }
@@ -140,7 +154,8 @@ class MuseEngine {
   };
   void record(l0::CmdList& L, Prof* prof);
   void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof);
-  void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices);
+  void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices,
+                    uint32_t tap_row0 = 0, uint32_t tap_rows = 0);
   void ensure_verify_scratch();
 
   l0::Context& ctx_;
@@ -150,6 +165,7 @@ class MuseEngine {
   model::Muse15Desc d_;
   uint32_t max_len_;
   uint32_t pos_ = 0;
+  uint32_t head_id_ = 0;
   uint32_t kv_dirty_pos_ = 0;
   size_t weight_bytes_ = 0;
   size_t vision_skipped_ = 0;
@@ -182,6 +198,9 @@ class MuseEngine {
   };
   std::unique_ptr<VerifyBufs> verify_bufs_;
   std::map<uint32_t, l0::CmdList> verify_lists_;
+  std::unique_ptr<MuseDFlash> drafter_;
+  std::unique_ptr<l0::CmdList> tap_list_;
+  uint32_t spec_verified_n_ = 0;
 };
 
 }  // namespace runtime::muse
