@@ -431,11 +431,11 @@ Meta published an official DFlash 2 speculative drafter at `meta-models/Muse-Gli
 
 | Block | Nearest existing engine (Qwen3.8-27B / Kolibri-1) | Muse Glimmer 1.5 | Gap / new work |
 |---|---|---|---|
-| Quantised weights | Int4 symmetric GPTQ g64 (`(q - 8) * s`) | `fractional_q4` g256 (`bf16((q + o) * s)`), incl. `embed_tokens` and `lm_head` | `src/common/fq4.h`, `src/loader/muse15_*`, `GEMV_FQ4` in `gemv.cl`, `muse_pf_gemm_fq4.cl`, `muse_pf_gemm_w4a8.cl` |
+| Quantised weights | Int4 symmetric GPTQ g64 (`(q - 8) * s`) | `fractional_q4` g256 (`bf16((q + o) * s)`), incl. `embed_tokens` and `lm_head` | `src/common/fq4.h`, `src/loader/muse15_*`, `GEMV_FQ4` in `gemv.cl`, `muse_pf_gemm.cl`, `muse_pf_gemm_w4a8.cl` |
 | Layer pattern | `[LA, LA, LA, FA]` (GDN + full) or sliding + full MoE | 39 sliding (2,048 keys, RoPE 5e5) + 13 global (NoPE), dense 30B | Dedicated `src/runtime/muse/`, 8,192-row bf16 rings + 4-bit global KV |
 | Norms & residual | Pre-norm `1 + w` (or sandwich in Kolibri-1) | Sandwich `1 + w` (`1e-5` pre, `1e-8` post), plain `w` final norm, weightless embedding & q/k norms | `src/kernels/muse/muse_prep.cl` |
 | Attention | GQA 6:1 / 8:1, partial RoPE, bf16/int8 KV | GQA 16:1 (32q / 2kv, hd 128), full 128-dim half-split RoPE, q scale 3.87, per-channel sigmoid gate, 4-bit interleaved global KV | `src/kernels/muse/muse_attn.cl`, `muse_pf_attn.cl`, `muse_kv_widen` |
 | Activation quant | bf16 decode / opt-in int8 prefill | Trained per-token int8 into every linear and `lm_head` | Fused `QUANT_ROW` / `OUT_I8` in `muse_prep.cl` |
 | Output head | Uncapped bf16/int8 `lm_head` | Int4 `lm_head`, `20 * tanh(logits * 0.196116... / 20)` | `muse_head` in `muse_prep.cl` |
 | Chat / tool calls | Qwen XML / Hermes / Inkling | `<\|thought\|>` + `<\|atem:function_calls\|>` | `server::ChatFormat::muse()`, `tools/toolcall/score.py --format muse` |
-| Vision tower | Qwen VL / Inkling ViT | 50-layer quantized ViT (`int4_affine` + `int8_symmetric` gs=32) | `src/vision/muse_image.*`, `src/runtime/vision/muse_vision.*`, `src/cli/muse_vision_side.h` |
+| Vision tower | Qwen VL / Inkling ViT | 50-layer quantized ViT (`int4_affine` + `int8_symmetric` gs=32) | `src/vision/muse_image.*`, `src/runtime/vision/muse_tower.*`, `src/cli/muse_vision_side.h` |

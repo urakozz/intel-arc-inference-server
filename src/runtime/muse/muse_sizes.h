@@ -23,8 +23,8 @@ inline constexpr uint32_t kFullTgt = 256;
 inline constexpr uint32_t kPrefillChunk = 4096;
 inline constexpr uint32_t kMaxLenQuantum = 256;
 
-enum class MuseSnapTensor : uint32_t { RingK, RingV, GlobalK, GlobalV, GlobalKvSo };
-using MuseSnap = gs::Snapshot<MuseSnapTensor>;
+enum class SnapTensor : uint32_t { RingK, RingV, GlobalK, GlobalV, GlobalKvSo };
+using Snap = gs::Snapshot<SnapTensor>;
 
 struct WeightSizes {
   [[=gs::constant]] size_t linears = 0;      // packed FQ4 linears + lm_head + embed_tokens
@@ -35,11 +35,11 @@ struct WeightSizes {
 struct PersistentSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("restoring the sequence position reconstructs control")]]
   size_t ctrl = 0;
-  [[=gs::kv, =gs::zero_on_reset, =MuseSnap{MuseSnapTensor::RingK}]] size_t ring_k = 0;
-  [[=gs::kv, =gs::zero_on_reset, =MuseSnap{MuseSnapTensor::RingV}]] size_t ring_v = 0;
-  [[=gs::kv, =gs::zero_on_reset, =MuseSnap{MuseSnapTensor::GlobalK}]] size_t global_k = 0;
-  [[=gs::kv, =gs::zero_on_reset, =MuseSnap{MuseSnapTensor::GlobalV}]] size_t global_v = 0;
-  [[=gs::kv, =gs::zero_on_reset, =MuseSnap{MuseSnapTensor::GlobalKvSo}]] size_t global_kv_so = 0;
+  [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::RingK}]] size_t ring_k = 0;
+  [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::RingV}]] size_t ring_v = 0;
+  [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::GlobalK}]] size_t global_k = 0;
+  [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::GlobalV}]] size_t global_v = 0;
+  [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::GlobalKvSo}]] size_t global_kv_so = 0;
 };
 
 struct DecodeScratchSizes {
@@ -80,25 +80,25 @@ struct PrefillScratchSizes {
   [[=gs::scratch]] size_t pf_xsum = 0;
 };
 
-static_assert(gs::sizes_problem<WeightSizes, MuseSnapTensor>().empty(),
-              gs::sizes_problem<WeightSizes, MuseSnapTensor>());
-static_assert(gs::sizes_problem<PersistentSizes, MuseSnapTensor>().empty(),
-              gs::sizes_problem<PersistentSizes, MuseSnapTensor>());
-static_assert(gs::sizes_problem<DecodeScratchSizes, MuseSnapTensor>().empty(),
-              gs::sizes_problem<DecodeScratchSizes, MuseSnapTensor>());
-static_assert(gs::sizes_problem<PrefillScratchSizes, MuseSnapTensor>().empty(),
-              gs::sizes_problem<PrefillScratchSizes, MuseSnapTensor>());
-static_assert(gs::snapshot_problem<MuseSnapTensor, PersistentSizes>().empty(),
-              gs::snapshot_problem<MuseSnapTensor, PersistentSizes>());
+static_assert(gs::sizes_problem<WeightSizes, SnapTensor>().empty(),
+              gs::sizes_problem<WeightSizes, SnapTensor>());
+static_assert(gs::sizes_problem<PersistentSizes, SnapTensor>().empty(),
+              gs::sizes_problem<PersistentSizes, SnapTensor>());
+static_assert(gs::sizes_problem<DecodeScratchSizes, SnapTensor>().empty(),
+              gs::sizes_problem<DecodeScratchSizes, SnapTensor>());
+static_assert(gs::sizes_problem<PrefillScratchSizes, SnapTensor>().empty(),
+              gs::sizes_problem<PrefillScratchSizes, SnapTensor>());
+static_assert(gs::snapshot_problem<SnapTensor, PersistentSizes>().empty(),
+              gs::snapshot_problem<SnapTensor, PersistentSizes>());
 
-struct MusePlan {
+struct Plan {
   WeightSizes weight;
   PersistentSizes persistent;
   DecodeScratchSizes decode;
   PrefillScratchSizes prefill;
 };
 
-struct MuseSizes {
+struct Sizes {
   size_t weights = 0;       // packed FQ4 linears + lm_head + embed + norms + RoPE table
   size_t kv = 0;            // sliding bf16 rings + global packed 4-bit K/V + scale/offset
   size_t decode = 0;        // decode scratch + control block
@@ -116,8 +116,8 @@ inline size_t max_linear_kn(const model::Muse15Desc& d) {
   return m;
 }
 
-inline MusePlan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
-  MusePlan p{};
+inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
+  Plan p{};
   const uint32_t n_global = d.global_before(d.layers);
   const uint32_t n_sliding = d.sliding_before(d.layers);
 
@@ -175,9 +175,9 @@ inline MusePlan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8)
   return p;
 }
 
-inline MuseSizes sizes(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
-  const MusePlan p = plan(d, max_len, pf_w4a8);
-  MuseSizes s;
+inline Sizes sizes(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
+  const Plan p = plan(d, max_len, pf_w4a8);
+  Sizes s;
   s.weights = gs::bytes(p.weight);
   s.kv = gs::bytes(p.persistent, gs::Group::Kv);
   s.decode = gs::bytes(p.persistent, gs::Group::State) + gs::bytes(p.decode);

@@ -11,36 +11,38 @@
 #include <string>
 #include <vector>
 
+#include "kernels/vision/vision_kernels.h"
 #include "l0/context.h"
 
 namespace runtime::vision {
 
-struct MuseVisionDesc {
-  uint32_t depth = 50, hidden = 1536, heads = 16, head_dim = 96, mlp = 8960;
-  uint32_t patch = 14, patch_temporal = 2, merge = 2, in_channels = 3, pos_side = 32;
+struct MuseDesc {
+  uint32_t depth = 50, hidden = 1536, heads = kernels::vision::kHeads, head_dim = 96, mlp = 8960;
+  uint32_t patch = 14, patch_temporal = 2, merge = kernels::vision::kMerge, in_channels = 3, pos_side = 32;
   uint32_t out_hidden = 6144, proj_hidden = 4096, text_hidden = 6656;
   float rope_theta = 10000.f, eps = 1e-5f, text_rms_eps = 1e-5f;
   std::vector<bool> full_attn;  // length == depth; true = full_attention, false = window_attention
   uint32_t patch_dim() const { return patch_temporal * in_channels * patch * patch; }  // 1176
   uint32_t tile() const { return patch * merge; }                                      // 28
+  bool operator==(const MuseDesc&) const = default;
 };
 
 // Parses config.json's vision_config + projector/text widths. Throws on missing or incompatible fields.
-MuseVisionDesc muse_vision_desc(const std::string& snapshot_dir);
+MuseDesc muse_vision_desc(const std::string& snapshot_dir);
 
 // True if config.json has vision_config.model_type == "muse_glimmer_vision" and shard index holds model.vision_tower.*.
 bool has_muse_vision(const std::string& snapshot_dir);
 
 // Exact byte sizes of the two device allocations (weights and scratch for up to max_patches patches).
-size_t weight_bytes(const MuseVisionDesc& d);
-size_t scratch_bytes(const MuseVisionDesc& d, uint32_t max_patches);
+size_t weight_bytes(const MuseDesc& d);
+size_t scratch_bytes(const MuseDesc& d, uint32_t max_patches);
 
-class MuseVisionTower {
+class MuseTower {
  public:
-  MuseVisionTower(l0::Context& ctx, const std::string& snapshot_dir, const MuseVisionDesc& d, uint32_t max_patches);
-  ~MuseVisionTower();
-  MuseVisionTower(const MuseVisionTower&) = delete;
-  MuseVisionTower& operator=(const MuseVisionTower&) = delete;
+  MuseTower(l0::Context& ctx, const std::string& snapshot_dir, const MuseDesc& d, uint32_t max_patches);
+  ~MuseTower();
+  MuseTower(const MuseTower&) = delete;
+  MuseTower& operator=(const MuseTower&) = delete;
 
   // Encodes one image: `patches` bf16 [grid_h * grid_w][1176] (from vision::preprocess_muse), grid_t == 1,
   // grid_h and grid_w even (in patches) -> `out` bf16 [(grid_h / 2) * (grid_w / 2)][6656] in host memory.

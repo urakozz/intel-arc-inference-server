@@ -1,4 +1,4 @@
-#include "runtime/vision/muse_vision_tower.h"
+#include "runtime/vision/muse_tower.h"
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +43,7 @@ bool is_muse_vision_tensor(const std::string& name) {
 
 struct Dims {
   uint32_t H, qkv, mlp, mw, proj, out, pd, pdk;
-  explicit Dims(const MuseVisionDesc& d)
+  explicit Dims(const MuseDesc& d)
       : H(d.hidden), qkv(3 * d.hidden), mlp(d.mlp), mw(d.out_hidden), proj(d.proj_hidden), out(d.text_hidden),
         pd(d.patch_dim()), pdk(pad32(d.patch_dim())) {}
 };
@@ -75,7 +75,7 @@ struct WeightLayout {
   std::vector<LayerOff> layers;
 };
 
-WeightLayout weight_layout(const MuseVisionDesc& d) {
+WeightLayout weight_layout(const MuseDesc& d) {
   const Dims s(d);
   Cut c;
   WeightLayout w;
@@ -125,7 +125,7 @@ struct ScratchLayout {
   uint32_t rows_cap, chunk;
 };
 
-ScratchLayout scratch_layout(const MuseVisionDesc& d, uint32_t max_patches) {
+ScratchLayout scratch_layout(const MuseDesc& d, uint32_t max_patches) {
   const Dims s(d);
   ScratchLayout l{};
   l.rows_cap = prefill::pad256(max_patches);
@@ -151,13 +151,13 @@ ScratchLayout scratch_layout(const MuseVisionDesc& d, uint32_t max_patches) {
 
 }  // namespace
 
-MuseVisionDesc muse_vision_desc(const std::string& snapshot_dir) {
+MuseDesc muse_vision_desc(const std::string& snapshot_dir) {
   const std::string path = with_slash(snapshot_dir) + "config.json";
   const common::json::Value cfg = loader::read_json(path);
   const common::json::Value* vc = cfg.is_object() ? cfg.find("vision_config") : nullptr;
   if (!vc || !vc->is_object())
     throw std::runtime_error(path + " has no vision_config: this checkpoint has no vision tower");
-  const MuseVisionDesc built;
+  const MuseDesc built;
   auto expect_num = [&](const common::json::Value& obj, const char* key, double want) {
     const auto* v = obj.find(key);
     if (!v) return;
@@ -181,7 +181,7 @@ MuseVisionDesc muse_vision_desc(const std::string& snapshot_dir) {
   if (const auto* tc = cfg.find("text_config"); tc && tc->is_object()) {
     expect_num(*tc, "hidden_size", built.text_hidden);
   }
-  MuseVisionDesc d = built;
+  MuseDesc d = built;
   if (const auto* eps = vc->find("layer_norm_eps"); eps && eps->is_number()) d.eps = float(eps->num());
   if (const auto* tc = cfg.find("text_config"); tc && tc->is_object()) {
     if (const auto* r = tc->find("rms_norm_eps"); r && r->is_number()) d.text_rms_eps = float(r->num());
@@ -220,17 +220,17 @@ bool has_muse_vision(const std::string& snapshot_dir) {
   return set.tensors().count("model.vision_tower.patch_embedder.patch_embedding.weight") != 0;
 }
 
-size_t weight_bytes(const MuseVisionDesc& d) { return weight_layout(d).total; }
-size_t scratch_bytes(const MuseVisionDesc& d, uint32_t max_patches) { return scratch_layout(d, max_patches).total; }
+size_t weight_bytes(const MuseDesc& d) { return weight_layout(d).total; }
+size_t scratch_bytes(const MuseDesc& d, uint32_t max_patches) { return scratch_layout(d, max_patches).total; }
 
-struct MuseVisionTower::Device {
-  Device(l0::Context& ctx_, const MuseVisionDesc& d_, uint32_t max_patches)
+struct MuseTower::Device {
+  Device(l0::Context& ctx_, const MuseDesc& d_, uint32_t max_patches)
       : ctx(ctx_), d(d_), s(d_), wl(weight_layout(d_)), sl(scratch_layout(d_, max_patches)), cx(ctx_), kc(ctx_),
         w(ctx_, l0::MemKind::Device, wl.total), sc(ctx_, l0::MemKind::Device, sl.total),
         io(l0::CmdList::immediate(ctx_)) {}
 
   l0::Context& ctx;
-  MuseVisionDesc d;
+  MuseDesc d;
   Dims s;
   WeightLayout wl;
   ScratchLayout sl;
@@ -330,12 +330,12 @@ struct MuseVisionTower::Device {
   }
 
   void dequant_q4(const Q4Off& o, uint32_t N, uint32_t K, uint32_t n_off, uint32_t ld_n) {
-    cx.launch(kc("muse_vision", "muse_vis_dequant_q4"), N / 32, K / 32, 1,
+    cx.launch(kc("vis_muse", "muse_vis_dequant_q4"), N / 32, K / 32, 1,
               {PtrArg(wb(o.packed)), PtrArg(wb(o.scale)), PtrArg(wb(o.wmin)), PtrArg(sp(sl.wslab)), arg_val(N),
                arg_val(K), arg_val(n_off), arg_val(ld_n)});
   }
   void dequant_i8(const I8Off& o, uint32_t N, uint32_t K, uint32_t n_off, uint32_t ld_n) {
-    cx.launch(kc("muse_vision", "muse_vis_dequant_i8"), N / 32, K / 32, 1,
+    cx.launch(kc("vis_muse", "muse_vis_dequant_i8"), N / 32, K / 32, 1,
               {PtrArg(wb(o.weight)), PtrArg(wb(o.scale)), PtrArg(sp(sl.wslab)), arg_val(N), arg_val(K), arg_val(n_off),
                arg_val(ld_n)});
   }
@@ -441,14 +441,14 @@ struct MuseVisionTower::Device {
       cx.wait();
       io.copy(pin, stage.data(), size_t(r) * s.pdk * 2);
       gemm(pin, s.pdk, r, s.pdk, wt(wl.embed_w), H);
-      cx.launch(kc("muse_vision", "muse_vis_pos_embed"), r, 1, 1,
+      cx.launch(kc("vis_muse", "muse_vis_pos_embed"), r, 1, 1,
                 {PtrArg(cbuf()), arg_val(H), PtrArg(wt(wl.pos)), PtrArg(sb(sl.interp_idx)), PtrArg(sb(sl.interp_wt)),
                  PtrArg(x), arg_val(r0)});
     }
 
     // 3. ln_pre (x -> xn) then gather into window order (xn -> x).
     norm(x, xn, wl.ln_pre_w, wl.ln_pre_b, n);
-    cx.launch(kc("muse_vision", "muse_vis_gather"), n, 1, 1, {PtrArg(xn), PtrArg(sb(sl.win_idx)), PtrArg(x)});
+    cx.launch(kc("vis_muse", "muse_vis_gather"), n, 1, 1, {PtrArg(xn), PtrArg(sb(sl.win_idx)), PtrArg(x)});
 
     // 4. 50 Vision Encoder layers in window order.
     const float scale_log2 = float(1.0 / std::sqrt(double(d.head_dim)) * 1.4426950408889634);
@@ -463,7 +463,7 @@ struct MuseVisionTower::Device {
       for (uint32_t r0 = 0; r0 < n; r0 += ch) {
         const uint32_t r = std::min(ch, n - r0);
         gemm(xn + size_t(r0) * H, H, r, H, wslab, s.qkv);
-        cx.launch(kc("muse_vision", "muse_vis_qkv_rope"), r, 1, 1,
+        cx.launch(kc("vis_muse", "muse_vis_qkv_rope"), r, 1, 1,
                   {PtrArg(cbuf()), arg_val(s.qkv), PtrArg(wt(b.qkvb)), PtrArg(wb(wl.inv_freq)), PtrArg(sb(sl.pos_wh)),
                    PtrArg(qkv), arg_val(r0), arg_val(sl.rows_cap)});
       }
@@ -517,10 +517,10 @@ struct MuseVisionTower::Device {
 
     // 5. Reverse window gather (x -> xn), ln_post (xn -> qkv), pixel_shuffle (qkv -> x, which is sized for
     // pad256(tokens) * 6144 bf16).
-    cx.launch(kc("muse_vision", "muse_vis_gather"), n, 1, 1, {PtrArg(x), PtrArg(sb(sl.rev_idx)), PtrArg(xn)});
+    cx.launch(kc("vis_muse", "muse_vis_gather"), n, 1, 1, {PtrArg(x), PtrArg(sb(sl.rev_idx)), PtrArg(xn)});
     norm(xn, qkv, wl.ln_post_w, wl.ln_post_b, n);
     const uint32_t tokens = n / (d.merge * d.merge);
-    cx.launch(kc("muse_vision", "muse_vis_pixel_shuffle"), tokens, 1, 1, {PtrArg(qkv), PtrArg(x), arg_val(grid_w)});
+    cx.launch(kc("vis_muse", "muse_vis_pixel_shuffle"), tokens, 1, 1, {PtrArg(qkv), PtrArg(x), arg_val(grid_w)});
 
     // 6. vision_adapter (fc1 + GELU -> fc2 + GELU) -> vision_projection -> perception_emb_norm (RMSNorm eps 1e-5).
     for (uint32_t m0 = 0; m0 < tokens; m0 += ch) {
@@ -530,7 +530,7 @@ struct MuseVisionTower::Device {
       gemm(act, s.proj, r, s.proj, wt(wl.ad_fc2), s.proj);
       epi(kv::Epi::GeluErf, r, s.proj, wt(wl.zero), act, s.proj, s.proj);
       gemm(act, s.proj, r, s.proj, wt(wl.proj_w), s.out);
-      cx.launch(kc("muse_vision", "muse_vis_rms_norm"), r, 1, 1,
+      cx.launch(kc("vis_muse", "muse_vis_rms_norm"), r, 1, 1,
                 {PtrArg(cbuf()), arg_val(s.out), PtrArg(feat), arg_val(s.out), arg_val(d.text_rms_eps)});
       cx.wait();
       io.copy(out + size_t(m0) * s.out, feat, size_t(r) * s.out * 2);
@@ -538,7 +538,7 @@ struct MuseVisionTower::Device {
   }
 };
 
-MuseVisionTower::MuseVisionTower(l0::Context& ctx, const std::string& snapshot_dir, const MuseVisionDesc& d,
+MuseTower::MuseTower(l0::Context& ctx, const std::string& snapshot_dir, const MuseDesc& d,
                                  uint32_t max_patches)
     : max_patches_(max_patches) {
   if (max_patches == 0 || max_patches % (d.merge * d.merge) != 0)
@@ -547,9 +547,9 @@ MuseVisionTower::MuseVisionTower(l0::Context& ctx, const std::string& snapshot_d
   dev_->load(snapshot_dir);
 }
 
-MuseVisionTower::~MuseVisionTower() = default;
+MuseTower::~MuseTower() = default;
 
-void MuseVisionTower::encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w,
+void MuseTower::encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w,
                              uint16_t* out) {
   if (grid_t != 1) throw std::runtime_error("muse vision tower: expected grid_t == 1, got " + std::to_string(grid_t));
   if (grid_h == 0 || grid_w == 0 || (grid_h % dev_->d.merge) != 0 || (grid_w % dev_->d.merge) != 0)
@@ -563,6 +563,6 @@ void MuseVisionTower::encode(const uint16_t* patches, uint32_t grid_t, uint32_t 
   last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-size_t MuseVisionTower::device_bytes() const { return dev_->w.size() + dev_->sc.size(); }
+size_t MuseTower::device_bytes() const { return dev_->w.size() + dev_->sc.size(); }
 
 }  // namespace runtime::vision

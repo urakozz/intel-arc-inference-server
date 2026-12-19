@@ -900,4 +900,4 @@ patches) 173,803,520 B, 810,352,896 B in all (772.8 MiB); 65,536 patches 738,459
   layers' RoPE table (`cos`, `sin` in fp32 for all 128 dims, `theta = 500000`) is computed in fp64 for `[0, max_len)`.
 - **Accounting and vision skip:** the loader cross-checks uploaded bytes against `Muse15Desc::text_weight_bytes()`
   (`13.668 GB` read/token, `14.362 GB` total text weights) and counts skipped `model.vision_*` tensors (1,309 tensors
-  in shard 4, loaded separately by `src/runtime/vision/muse_vision.cc` only when `--vision on` is given).
+  in shard 4, loaded separately by `src/runtime/vision/muse_tower.cc` only when `--vision on` is given).

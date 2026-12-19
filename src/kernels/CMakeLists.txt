@@ -1768,6 +1768,7 @@ add_ocloc_kernel(muse_attn_M1_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/m
 # Multi-row verify kernels for Muse Glimmer 1.5 (M = 2, 4, 8, 16): same split-K S and per-row arithmetic as M = 1 so
 # every verify row is bitwise the plain one-row step (verified by muse_verify_rows_bitwise_test).
 set(B70_MUSE_VERIFY_SHAPES 6656:8704:2 4096:6656:4 6656:39936:1 19968:6656:4 6656:202048:4)
+set(_muse_verify_kernels)
 foreach(_m 2 4 8 16)
   set(_vopts)
   if(_m GREATER_EQUAL 8)
@@ -1781,6 +1782,7 @@ foreach(_m 2 4 8 16)
     add_ocloc_kernel(gemv_fq4_M${_m}_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
                      DEFINES M=${_m} K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 FQ4_SIGNED=1 GEMV_XBCAST=1
                              GEMV_BLOCK2D=8 GEMV_AHEAD=1 ${_vopts})
+    list(APPEND _muse_verify_kernels kernel_gemv_fq4_M${_m}_K${_k}_N${_n}_S${_s})
   endforeach()
   add_ocloc_kernel(muse_prep_M${_m}_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
@@ -1794,7 +1796,10 @@ foreach(_m 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                    OPTIONS -cl-intel-256-GRF-per-thread)
+  list(APPEND _muse_verify_kernels kernel_muse_prep_M${_m}_W2048_R8192 kernel_muse_prep_M${_m}_W0
+       kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T256_Q32KV2_F)
 endforeach()
+set(B70_MUSE_VERIFY_KERNELS ${_muse_verify_kernels} CACHE INTERNAL "Muse Glimmer 1.5 M=2/4/8/16 verify device binaries")
 
 # ==== Kolibri-1 prefill ==== (begin) ====
 # Additive only, as Kolibri's block: no existing source is edited, so every binary above (and in prefill/)

@@ -185,8 +185,8 @@ int main() {
     namespace rm = runtime::muse;
     const model::Muse15Desc& md = model::muse15();
     for (bool pf_w4a8 : {false, true}) {
-      const rm::MusePlan mp = rm::plan(md, 65536, pf_w4a8);
-      const rm::MuseSizes ms = rm::sizes(md, 65536, pf_w4a8);
+      const rm::Plan mp = rm::plan(md, 65536, pf_w4a8);
+      const rm::Sizes ms = rm::sizes(md, 65536, pf_w4a8);
       CHECK_EQ(ms.weights, mp.weight.linears + mp.weight.norms + mp.weight.rope);
       CHECK_EQ(ms.kv, mp.persistent.ring_k + mp.persistent.ring_v + mp.persistent.global_k + mp.persistent.global_v +
                           mp.persistent.global_kv_so);

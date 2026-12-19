@@ -27,7 +27,7 @@ int main() {
       CHECK_EQ(auto_len, d.trained_max_len);
       const uint32_t max_len = rm::served_max_len(d, card_32g, reserve, false, d.trained_max_len, pf_w4a8, vbytes);
       CHECK_EQ(max_len, d.trained_max_len);
-      const rm::MuseSizes s = rm::sizes(d, max_len, pf_w4a8);
+      const rm::Sizes s = rm::sizes(d, max_len, pf_w4a8);
       CHECK(s.total() <= card_32g - reserve - vbytes);
     }
     // l0-int8 uses less prefill scratch than l0 (no 531 MB pf_w_).

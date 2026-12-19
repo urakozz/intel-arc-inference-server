@@ -1,4 +1,4 @@
-#include "runtime/vision/muse_vision_tower.h"
+#include "runtime/vision/muse_tower.h"
 
 #include <cmath>
 #include <cstdint>
@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "muse_vision_test: snapshot has no muse vision tower, skipping\n");
     return 77;
   }
-  const runtime::vision::MuseVisionDesc d = runtime::vision::muse_vision_desc(snap);
+  const runtime::vision::MuseDesc d = runtime::vision::muse_vision_desc(snap);
   const uint32_t grid_h = argc >= 4 ? uint32_t(std::stoul(argv[2])) : 6;
   const uint32_t grid_w = argc >= 4 ? uint32_t(std::stoul(argv[3])) : 8;
   const uint32_t n = grid_h * grid_w;
@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
               double(runtime::vision::scratch_bytes(d, max_patches)) / (1024.0 * 1024.0));
 
   l0::Context ctx;
-  runtime::vision::MuseVisionTower tower(ctx, snap, d, max_patches);
+  runtime::vision::MuseTower tower(ctx, snap, d, max_patches);
 
   std::vector<uint16_t> patches(size_t(n) * d.patch_dim());
   if (argc >= 5) {
