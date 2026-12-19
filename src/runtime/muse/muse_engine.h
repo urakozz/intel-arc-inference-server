@@ -81,6 +81,8 @@ class MuseEngine {
   // pos_, then commit_spec(keep_n) to advance pos_ by keep_n (1..n) and project only those committed tap rows.
   const dflash::DFlashDraftOut& propose(uint32_t anchor, uint32_t k, float temperature = 0.0f, uint64_t seed = 0);
   void verify_spec(const std::vector<uint32_t>& ids, std::vector<float>& logits_out);
+  // GPU-argmax speculative verify for greedy rounds: reads back only Control (256 B) instead of M x vocab fp32 logits.
+  std::vector<uint32_t> verify_spec_greedy(const std::vector<uint32_t>& ids);
   void commit_spec(uint32_t keep_n);
   // Resets logical position to 0 and zeroes all per-sequence device state (control block, sliding rings, global KV).
   // Keeps media_ (cleared by set_media(nullptr)).
@@ -142,8 +144,8 @@ class MuseEngine {
   l0::Kernel& kernel(const std::string& bin, const char* entry);
   struct Prof;
   struct RowBufs {
-    void *h, *xq, *part, *qv, *g, *attn_acc, *attn_ms, *attn_out, *logits, *sw_h, *sw_amax, *post_a, *post_ssa,
-        *post_ssh, *post_mh, *post_mn;
+    void *h, *xq, *part, *qv, *g, *attn_acc, *attn_ms, *attn_out, *logits, *argmax_part, *sw_h, *sw_amax, *post_a,
+        *post_ssa, *post_ssh, *post_mh, *post_mn;
   };
   void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam, uint32_t M = 1,
             void* part_out = nullptr);
@@ -193,8 +195,8 @@ class MuseEngine {
   std::map<std::string, l0::Kernel> kers_;
   l0::CmdList list_;
   struct VerifyBufs {
-    std::unique_ptr<l0::Mem> h, xq, part, qv, g, attn_acc, attn_ms, attn_out, logits, sw_h, sw_amax, post_a, post_ssa,
-        post_ssh, post_mh, post_mn;
+    std::unique_ptr<l0::Mem> h, xq, part, qv, g, attn_acc, attn_ms, attn_out, logits, argmax_part, sw_h, sw_amax,
+        post_a, post_ssa, post_ssh, post_mh, post_mn;
   };
   std::unique_ptr<VerifyBufs> verify_bufs_;
   std::map<uint32_t, l0::CmdList> verify_lists_;

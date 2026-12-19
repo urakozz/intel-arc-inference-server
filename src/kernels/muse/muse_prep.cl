@@ -643,8 +643,17 @@ __kernel void muse_post_a(__global const PART_T* restrict part, uint ns, __globa
   const uint k = get_global_id(0), m = get_group_id(1);
   float a = 0.0f;
   if (k < HIDDEN) {
-    a = lin_out(part, ns, HIDDEN, m, k);
-    a_out[(size_t)m * HIDDEN + k] = rne_bf16(a);
+#if !PART_BF16
+    if (ns == 1u) {
+      const ushort b = rne_bf16(part[(size_t)m * HIDDEN + k]);
+      a_out[(size_t)m * HIDDEN + k] = b;
+      a = bf16f(b);
+    } else
+#endif
+    {
+      a = lin_out(part, ns, HIDDEN, m, k);
+      a_out[(size_t)m * HIDDEN + k] = rne_bf16(a);
+    }
   }
   const float sum = wg256_sum(a * a, s);
   if (get_local_id(0) == 0) ss_out[(size_t)m * get_num_groups(0) + get_group_id(0)] = sum;
@@ -716,6 +725,67 @@ __kernel void muse_post_norm_q(__global const ushort* restrict h, __global const
     const size_t at = (size_t)m * HIDDEN + k;
     const float y = rf(bf16f(h[at]) * rh * next[k]);
     xq[at] = rne_bf16(clamp(rint(y / sq), -127.0f, 127.0f) * sq);
+  }
+}
+
+// Single-WG vectorized SwiGLU + int8 activation for single-slice decode/verify (WG 1024, SIMD32 = 32 SGs, 2 barriers):
+// 0.27 ms across M=1..16 (52 launches) vs 0.38 ms at M=1 and 1.41 ms at M=16 for muse_swiglu_h + muse_quant_row.
+__attribute__((reqd_work_group_size(1024, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void muse_swiglu_q_sg(__global const PART_T* restrict part, __global ushort* restrict xq) {
+  __local float slm[32];
+  const uint l = get_local_id(0), m = get_group_id(1);
+  const size_t row = (size_t)m * (2u * INTER);
+  __global const PART_T* restrict gt_r = part + row;
+  __global const PART_T* restrict up_r = gt_r + INTER;
+  const uint vpt4 = (INTER + 4095u) / 4096u;
+  ushort4 y[(INTER + 4095u) / 4096u];
+  float am = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < vpt4; ++i) {
+    const uint k = i * 4096u + l * 4u;
+    if (k < INTER) {
+#if PART_BF16
+      const ushort4 gv = vload4(0, gt_r + k), uv = vload4(0, up_r + k);
+      const float g0 = bf16f(gv.s0), g1 = bf16f(gv.s1), g2 = bf16f(gv.s2), g3 = bf16f(gv.s3);
+      const float u0 = bf16f(uv.s0), u1 = bf16f(uv.s1), u2 = bf16f(uv.s2), u3 = bf16f(uv.s3);
+#else
+      const float4 gv = vload4(0, gt_r + k), uv = vload4(0, up_r + k);
+      const float g0 = rf(gv.s0), g1 = rf(gv.s1), g2 = rf(gv.s2), g3 = rf(gv.s3);
+      const float u0 = rf(uv.s0), u1 = rf(uv.s1), u2 = rf(uv.s2), u3 = rf(uv.s3);
+#endif
+      const ushort y0 = rne_bf16(g0 * native_recip(1.0f + native_exp2(g0 * (-1.4426950408889634f))) * u0);
+      const ushort y1 = rne_bf16(g1 * native_recip(1.0f + native_exp2(g1 * (-1.4426950408889634f))) * u1);
+      const ushort y2 = rne_bf16(g2 * native_recip(1.0f + native_exp2(g2 * (-1.4426950408889634f))) * u2);
+      const ushort y3 = rne_bf16(g3 * native_recip(1.0f + native_exp2(g3 * (-1.4426950408889634f))) * u3);
+      y[i] = (ushort4)(y0, y1, y2, y3);
+      am = fmax(am, fmax(fmax(fabs(bf16f(y0)), fabs(bf16f(y1))), fmax(fabs(bf16f(y2)), fabs(bf16f(y3)))));
+    } else {
+      y[i] = (ushort4)(0);
+    }
+  }
+  const float sg_m = sub_group_reduce_max(am);
+  if (get_sub_group_local_id() == 0u) slm[get_sub_group_id()] = sg_m;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (get_sub_group_id() == 0u) {
+    const uint lane = get_sub_group_local_id();
+    const float mx = sub_group_reduce_max(slm[lane]);
+    if (lane == 0u) slm[0] = mx;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float sq = f16r(fmax(slm[0] * (1.0f / 127.0f), 0x1p-24f));
+  __global ushort* restrict xr = xq + (size_t)m * INTER;
+#pragma unroll
+  for (uint i = 0; i < vpt4; ++i) {
+    const uint k = i * 4096u + l * 4u;
+    if (k < INTER) {
+      const ushort4 qb = (ushort4)(
+          rne_bf16(clamp(rint(bf16f(y[i].s0) / sq), -127.0f, 127.0f) * sq),
+          rne_bf16(clamp(rint(bf16f(y[i].s1) / sq), -127.0f, 127.0f) * sq),
+          rne_bf16(clamp(rint(bf16f(y[i].s2) / sq), -127.0f, 127.0f) * sq),
+          rne_bf16(clamp(rint(bf16f(y[i].s3) / sq), -127.0f, 127.0f) * sq));
+      vstore4(qb, 0, xr + k);
+    }
   }
 }
 

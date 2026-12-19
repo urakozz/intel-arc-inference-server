@@ -145,14 +145,14 @@ struct MuseEngineAdapterT : server::EngineIface {
     rows.reserve(size_t(k) + 1);
     rows.push_back(x);
     rows.insert(rows.end(), drafts.begin(), drafts.end());
-    eng.verify_spec(rows, spec_logits_);
-    rt_.verified(k + 1);
     server::AcceptResult a{};
     if (sampling.greedy) {
-      uint32_t pred[kMaxK + 1];
-      for (uint32_t r = 0; r <= k; ++r) pred[r] = argmax_row(spec_logits_.data() + size_t(r) * vocab_, vocab_);
-      a = server::accept_greedy(pred, drafts.data(), k);
+      const std::vector<uint32_t> pred = eng.verify_spec_greedy(rows);
+      rt_.verified(k + 1);
+      a = server::accept_greedy(pred.data(), drafts.data(), k);
     } else {
+      eng.verify_spec(rows, spec_logits_);
+      rt_.verified(k + 1);
       seed_key(sampling);
       const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
       a = server::accept_sampled(spec_logits_.data(), drafts.data(), k, vocab_, vocab_, sampling, noise(n), history);
@@ -259,18 +259,6 @@ struct MuseEngineAdapterT : server::EngineIface {
   Engine& eng;
 
  private:
-  static uint32_t argmax_row(const float* row, uint32_t n) {
-    uint32_t best = 0;
-    float best_v = row[0];
-    for (uint32_t i = 1; i < n; ++i) {
-      if (row[i] > best_v) {
-        best_v = row[i];
-        best = i;
-      }
-    }
-    return best;
-  }
-
   void seed_key(const server::Sampling& sampling) {
     if (!key_set_) {
       key_ = server::noise_key(sampling);

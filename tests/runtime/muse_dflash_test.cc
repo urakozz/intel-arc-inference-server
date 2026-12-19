@@ -123,14 +123,14 @@ int main(int argc, char** argv) {
         for (uint32_t j = 0; j < k_use; ++j) batch[1 + j] = dout.id(j);
 
         const auto tv0 = std::chrono::steady_clock::now();
-        eng.verify_spec(batch, vlogits);
+        const std::vector<uint32_t> preds = eng.verify_spec_greedy(batch);
         const auto tv1 = std::chrono::steady_clock::now();
         verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
 
         uint32_t accepted = 0;
         uint32_t next_tok = 0;
         for (uint32_t j = 0; j <= k_use; ++j) {
-          const uint32_t pred = argmax_row(vlogits.data() + size_t(j) * vocab, vocab);
+          const uint32_t pred = preds[j];
           if (j < k_use && pred == batch[1 + j]) {
             ++accepted;
           } else {

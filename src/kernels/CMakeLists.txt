@@ -1762,6 +1762,8 @@ add_ocloc_kernel(muse_pf_gemm_w4a8_RG8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/m
 # argmax.cl over the 202,048 logits (every id a token)
 add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
 add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)
+add_ocloc_kernel(muse_argmax_stage2_W16 SOURCE ${ARGMAX_CL}
+                 DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=32 CTRL_OUT=48 VOCAB=202048 VOCAB_USED=202048)
 add_ocloc_kernel(muse_attn_M1_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                  DEFINES ${CTRL_DEFINES} M=1 TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
@@ -1800,9 +1802,16 @@ foreach(_m 2 4 8 16)
        kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T256_Q32KV2_F)
 endforeach()
 set(B70_MUSE_VERIFY_KERNELS ${_muse_verify_kernels} CACHE INTERNAL "Muse Glimmer 1.5 M=2/4/8/16 verify device binaries")
-# Muse Glimmer 1.5 DFlash 2 drafter binaries (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant, block 16, 5 sliding
-# layers, hidden 6656, 32 / 8 heads x 128, intermediate 19968, fractional_q4 g256 linears + bf16 conv/selector).
-add_ocloc_kernel(muse_sm_fq4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_sm_fq4.cl)
+# Muse Glimmer 1.5 small-M XMX DPAS linear kernels and DFlash 2 drafter binaries (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant,
+# block 16, 5 sliding layers, hidden 6656, 32 / 8 heads x 128, intermediate 19968, fractional_q4 g256 linears + bf16 conv/selector).
+add_ocloc_kernel(muse_sm_fq4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_sm_fq4.cl
+                 DEFINES FQ_KS=4 MAX_M=16 USE_16R=1 PACK_U16=1)
+add_ocloc_kernel(muse_sm_fq4_M8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_sm_fq4.cl
+                 DEFINES FQ_KS=4 MAX_M=8 USE_16R=0 PACK_U16=0 SKIP_BF16=1)
+add_ocloc_kernel(muse_sm_fq4_KS3_M8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_sm_fq4.cl
+                 DEFINES FQ_KS=3 MAX_M=8 USE_16R=0 PACK_U16=0 SKIP_BF16=1)
+add_ocloc_kernel(muse_sm_fq4_KS3_M16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_sm_fq4.cl
+                 DEFINES FQ_KS=3 MAX_M=16 USE_16R=1 PACK_U16=1 SKIP_BF16=1)
 add_ocloc_kernel(muse_df_embed SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_df_embed.cl
                  DEFINES H=6656 CTRL_CUR=32)
 add_ocloc_kernel(muse_df_prep_M16 SOURCE ${DF_DIR}/df_prep.cl
@@ -1821,7 +1830,8 @@ add_ocloc_kernel(muse_df_topk SOURCE ${DF_DIR}/df_topk.cl
                  DEFINES N=202048 USED=202048 R=15 TOPK=16)
 add_ocloc_kernel(muse_df_select_M16 SOURCE ${DF_DIR}/df_select.cl
                  DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} CTRL_CUR8=2 MAXR=16 TOPK=16 QS=16 V2=1 RANK=256 VROWS=202048)
-set(B70_MUSE_DFLASH_KERNELS kernel_muse_sm_fq4 kernel_muse_df_embed kernel_muse_df_prep_M16
+set(B70_MUSE_DFLASH_KERNELS kernel_muse_sm_fq4 kernel_muse_sm_fq4_M8 kernel_muse_sm_fq4_KS3_M8
+    kernel_muse_sm_fq4_KS3_M16 kernel_muse_argmax_stage2_W16 kernel_muse_df_embed kernel_muse_df_prep_M16
     kernel_muse_df_attn_part_M16 kernel_muse_df_attn_reduce_M16 kernel_muse_df_proj_wide kernel_muse_df_topk
     kernel_muse_df_select_M16 CACHE INTERNAL "Muse Glimmer 1.5 DFlash 2 drafter device binaries")
 

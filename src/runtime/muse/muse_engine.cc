@@ -428,11 +428,15 @@ struct MuseEngine::Prof {
 
 void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam, uint32_t M,
                       void* part_out) {
-  // Use XMX DPAS muse_sm_fq4 (KS=4, single-slice fp32 output) across all M in {1, 2, 4, 8, 16}:
-  // hits 480-520 GB/s at M=1..16 (3x faster M=16 verify than scalar gemv_fq4) and keeps every row bitwise
-  // identical across M=1,2,4,8,16 (Property R).
-  l0::Kernel& k = kernel("muse_sm_fq4", "muse_sm_fq4");
-  k.group_size(64);
+  // XMX DPAS muse_sm_fq4 (AHEAD=2 128-K pair loop, single-slice fp32 output) across M in {1, 2, 4, 8, 16}.
+  // Uses KS=3 on q|k|v|g (K=6656, N=8704) and KS=4 on all other shapes; MAX_M=8 (two 8r reads + ushort2 pack) for
+  // M<=8 and MAX_M=16 (single 16r read + ushort16 pack) for M>8 sum the exact same groups in the exact same order
+  // (bitwise Property R).
+  const bool ks3 = (w.K == 6656 && w.N == 8704);
+  const char* bin = ks3 ? (M <= 8 ? "muse_sm_fq4_KS3_M8" : "muse_sm_fq4_KS3_M16")
+                        : (M <= 8 ? "muse_sm_fq4_M8" : "muse_sm_fq4");
+  l0::Kernel& k = kernel(bin, "muse_sm_fq4");
+  k.group_size(ks3 ? 48u : 64u);
   k.arg_ptr(0, x);
   k.arg_ptr(1, w.codes->ptr());
   k.arg_ptr(2, w.scale->ptr());
@@ -447,16 +451,16 @@ void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, c
 }
 
 void MuseEngine::record(l0::CmdList& L, Prof* prof) {
-  const RowBufs b{h_->ptr(),        xq_->ptr(),     part_->ptr(),     qv_->ptr(),       g_->ptr(),
-                  attn_acc_->ptr(), attn_ms_->ptr(), attn_out_->ptr(), logits_->ptr(),  sw_h_->ptr(),
-                  sw_amax_->ptr(),  post_a_->ptr(), post_ssa_->ptr(), post_ssh_->ptr(), post_mh_->ptr(),
-                  post_mn_->ptr()};
+  const RowBufs b{h_->ptr(),        xq_->ptr(),        part_->ptr(),     qv_->ptr(),       g_->ptr(),
+                  attn_acc_->ptr(), attn_ms_->ptr(),   attn_out_->ptr(), logits_->ptr(),   argmax_part_->ptr(),
+                  sw_h_->ptr(),     sw_amax_->ptr(),   post_a_->ptr(),   post_ssa_->ptr(), post_ssh_->ptr(),
+                  post_mh_->ptr(),  post_mn_->ptr()};
   record_rows(L, 1, b, prof);
 }
 
 void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof) {
-  auto launch = [&](l0::Kernel& k, const char* fam, uint32_t gx, uint32_t gy) {
-    L.launch(k, gx, gy, 1, prof ? prof->next(fam) : nullptr);
+  auto launch = [&](l0::Kernel& k, const char* fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
+    L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
   const std::string ms = std::to_string(M);
   const std::string prep_s = "muse_prep_M" + ms + "_W2048_R8192", prep_g = "muse_prep_M" + ms + "_W0";
@@ -468,6 +472,8 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
     if (M == 1 && taps_) L.copy(static_cast<char*>(taps_->ptr()) + size_t(i) * H * 2, b.h, H * 2);
   };
 
+  // 3-phase multi-WG post-add + norm (26 WGs of 256 across all 26 Xe-cores for cold norm weights): 0.41-0.92 ms
+  // across M=1..16 vs 1.75 ms for single-WG on 1 Xe-core.
   const uint32_t pg = d_.hidden / 256;
   auto post_add = [&](uint32_t ns, const void* post_w, const void* next_w) {
     l0::Kernel& ka = kernel(prep_s, "muse_post_a");
@@ -547,44 +553,23 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
       dec.arg_ptr(5, b.attn_acc);
       dec.arg_ptr(6, b.attn_ms);
     }
-    launch(dec, sl ? "attn sliding" : "attn global", d_.kv_heads, sl ? kSlidingTgt : kFullTgt);
-    l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce_gate");
-    red.group_size(128);
+    launch(dec, sl ? "attn sliding" : "attn global", d_.kv_heads, sl ? kSlidingTgt : kFullTgt, M);
+    l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce_gate_q");
+    red.group_size(1024);
     red.arg_ptr(0, ctrl_->ptr());
     red.arg_ptr(1, b.attn_acc);
     red.arg_ptr(2, b.attn_ms);
     red.arg_ptr(3, b.g);
-    red.arg_ptr(4, b.attn_out);
-    red.arg_ptr(5, b.sw_amax);
-    launch(red, "attn reduce + gate", d_.q_heads, M);
-    l0::Kernel& qr_g = kernel(prep_s, "muse_quant_row");
-    qr_g.group_size(256);
-    qr_g.arg_ptr(0, b.attn_out);
-    qr_g.arg_ptr(1, b.sw_amax);
-    qr_g.arg(2, d_.q_heads);
-    qr_g.arg(3, d_.q_n());
-    qr_g.arg_ptr(4, b.xq);
-    launch(qr_g, "gate quant", d_.q_n() / 256, M);
+    red.arg_ptr(4, b.xq);
+    launch(red, "attn reduce + gate", 1, M);
     gemv(L, ly.lin[1], b.xq, prof, "gemv o_proj", M, b.part);
     post_add(1u, norm_at(l, 1), norm_at(l, 2));
     gemv(L, ly.lin[2], b.xq, prof, "gemv gate|up", M, b.part);
-    // SwiGLU over INTER / 256 work-groups, then the activation from their amaxes (muse_swiglu_h, muse_quant_row)
-    const uint32_t sg = d_.inter / 256;
-    l0::Kernel& sw = kernel(prep_s, "muse_swiglu_h");
-    sw.group_size(256);
+    l0::Kernel& sw = kernel(prep_s, "muse_swiglu_q_sg");
+    sw.group_size(1024);
     sw.arg_ptr(0, b.part);
-    sw.arg(1, 1u);
-    sw.arg_ptr(2, b.sw_h);
-    sw.arg_ptr(3, b.sw_amax);
-    launch(sw, "swiglu", sg, M);
-    l0::Kernel& qr = kernel(prep_s, "muse_quant_row");
-    qr.group_size(256);
-    qr.arg_ptr(0, b.sw_h);
-    qr.arg_ptr(1, b.sw_amax);
-    qr.arg(2, sg);
-    qr.arg(3, d_.inter);
-    qr.arg_ptr(4, b.xq);
-    launch(qr, "swiglu", sg, M);
+    sw.arg_ptr(1, b.xq);
+    launch(sw, "swiglu", 1, M);
     gemv(L, ly.lin[3], b.xq, prof, "gemv down", M, b.part);
     post_add(1u, norm_at(l, 3), l + 1 < d_.layers ? norm_at(l + 1, 0) : final_norm_->ptr());
     tap(l + 1);
@@ -612,18 +597,16 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
   hd.arg(1, 1u);
   hd.arg_ptr(2, b.logits);
   launch(hd, "head + argmax", (d_.vocab + 255) / 256, M);
-  if (M == 1) {
-    l0::Kernel& a1 = kernel("muse_argmax_stage1_M1", "argmax_stage1");
-    a1.group_size(256);
-    a1.arg_ptr(0, b.logits);
-    a1.arg_ptr(1, argmax_part_->ptr());
-    launch(a1, "head + argmax", kArgmaxGroups, 1);
-    l0::Kernel& a2 = kernel("muse_argmax_stage2", "argmax_stage2");
-    a2.group_size(256);
-    a2.arg_ptr(0, ctrl_->ptr());
-    a2.arg_ptr(1, argmax_part_->ptr());
-    launch(a2, "head + argmax", 1, 1);
-  }
+  l0::Kernel& a1 = kernel("muse_argmax_stage1_M1", "argmax_stage1");
+  a1.group_size(256);
+  a1.arg_ptr(0, b.logits);
+  a1.arg_ptr(1, b.argmax_part);
+  launch(a1, "head + argmax", kArgmaxGroups, M);
+  l0::Kernel& a2 = kernel(M > 8 ? "muse_argmax_stage2_W16" : "muse_argmax_stage2", "argmax_stage2");
+  a2.group_size(256);
+  a2.arg_ptr(0, ctrl_->ptr());
+  a2.arg_ptr(1, b.argmax_part);
+  launch(a2, "head + argmax", 1, 1);
   L.close();
 }
 
@@ -644,6 +627,7 @@ void MuseEngine::ensure_verify_scratch() {
   vb->attn_ms = up(nullptr, size_t(d_.q_heads) * std::max(kSlidingTgt, kFullTgt) * kMaxM * 8);
   vb->attn_out = up(nullptr, size_t(kMaxM) * d_.q_n() * 2);
   vb->logits = up(nullptr, size_t(kMaxM) * d_.vocab * 4);
+  vb->argmax_part = up(nullptr, size_t(kMaxM) * kArgmaxGroups * 2 * 4);
   vb->sw_h = up(nullptr, size_t(kMaxM) * d_.inter * 2);
   vb->sw_amax = up(nullptr, size_t(kMaxM) * (d_.inter / 256) * 4);
   vb->post_a = up(nullptr, size_t(kMaxM) * d_.hidden * 2);
@@ -727,12 +711,12 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
   auto it = verify_lists_.find(M);
   if (it == verify_lists_.end()) {
     l0::CmdList L = l0::CmdList::regular(ctx_);
-    const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),     verify_bufs_->part->ptr(),
-                    verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),      verify_bufs_->attn_acc->ptr(),
-                    verify_bufs_->attn_ms->ptr(),  verify_bufs_->attn_out->ptr(), verify_bufs_->logits->ptr(),
-                    verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(), verify_bufs_->post_a->ptr(),
-                    verify_bufs_->post_ssa->ptr(), verify_bufs_->post_ssh->ptr(), verify_bufs_->post_mh->ptr(),
-                    verify_bufs_->post_mn->ptr()};
+    const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),          verify_bufs_->part->ptr(),
+                    verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),           verify_bufs_->attn_acc->ptr(),
+                    verify_bufs_->attn_ms->ptr(),  verify_bufs_->attn_out->ptr(),    verify_bufs_->logits->ptr(),
+                    verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
+                    verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
+                    verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
     record_rows(L, M, b, nullptr);
     it = verify_lists_.emplace(M, std::move(L)).first;
   }
@@ -747,6 +731,53 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
   fence_.wait();
   imm_.copy(logits_out.data(), verify_bufs_->logits->ptr(), size_t(n) * d_.vocab * sizeof(float));
   kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_ + n);
+}
+
+std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>& ids) {
+  const uint32_t n = uint32_t(ids.size());
+  if (n == 0 || n > 16) throw std::invalid_argument("muse: verify expects 1..16 ids");
+  if (pos_ + n > max_len_) throw std::out_of_range("muse: verify past max_len");
+  spec_verified_n_ = n;
+  if (n == 1) {
+    Control c{};
+    c.pos = pos_;
+    c.n_active = 1;
+    c.cur_token[0] = ids[0];
+    imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+    q_.execute(tap_list_ ? *tap_list_ : list_, &fence_);
+    fence_.wait();
+    imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
+    kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_ + 1);
+    return {c.out_token[0]};
+  }
+  uint32_t M = 2;
+  while (M < n) M <<= 1;
+  ensure_verify_scratch();
+  auto it = verify_lists_.find(M);
+  if (it == verify_lists_.end()) {
+    l0::CmdList L = l0::CmdList::regular(ctx_);
+    const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),          verify_bufs_->part->ptr(),
+                    verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),           verify_bufs_->attn_acc->ptr(),
+                    verify_bufs_->attn_ms->ptr(),  verify_bufs_->attn_out->ptr(),    verify_bufs_->logits->ptr(),
+                    verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
+                    verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
+                    verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
+    record_rows(L, M, b, nullptr);
+    it = verify_lists_.emplace(M, std::move(L)).first;
+  }
+  Control c{};
+  c.pos = pos_;
+  c.n_active = n;
+  uint32_t* tok_dst = M > 8 ? c.wide_cur : c.cur_token;
+  for (uint32_t i = 0; i < n; ++i) tok_dst[i] = ids[i];
+  for (uint32_t i = n; i < M; ++i) tok_dst[i] = ids[0];
+  imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+  q_.execute(it->second, &fence_);
+  fence_.wait();
+  imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
+  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_ + n);
+  const uint32_t* out_src = M > 8 ? c.wide_out : c.out_token;
+  return std::vector<uint32_t>(out_src, out_src + n);
 }
 
 void MuseEngine::commit_spec(uint32_t keep_n) {

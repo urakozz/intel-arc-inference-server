@@ -2,7 +2,7 @@
 // at head_dim 128, 32 q / 2 kv heads (GQA 16), over a SLIDING layer's window through the ring or a GLOBAL (NoPE)
 // layer's cache:
 //
-//   muse_attn_decode(ctrl, attn_q, kv_k, kv_v, [kv_so,] attn_acc, attn_ms)  grid (KV_HEADS, TGT), WG 32 (2 SGs), 256 GRF
+//   muse_attn_decode(ctrl, attn_q, kv_k, kv_v, [kv_so,] attn_acc, attn_ms)  grid (KV_HEADS, TGT, M), WG 32 (2 SGs), 256 GRF
 //   muse_attn_reduce(ctrl, attn_acc, attn_ms, attn_out)                     grid (Q_HEADS, M),    WG 128
 //   muse_attn_reduce_gate(ctrl, attn_acc, attn_ms, g, attn_out, amax)       grid (Q_HEADS, M),    WG 128
 //     attn_q     bf16 [M][Q_HEADS][128]        muse_attn_prep's q
@@ -63,7 +63,13 @@
 #define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
 
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
+inline float f16r(float f) {
+  half h;
+  vstore_half_rte(f, 0, &h);
+  return vload_half(0, &h);
+}
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
+inline float fast_sig(float x) { return native_recip(1.0f + native_exp2(x * (-1.4426950408889634f))); }
 inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (float8)(-INFINITY))); }
 #if !SLIDING
 inline float f16_lo(uint u) { return (float)as_half((ushort)(u & 0xFFFFu)); }
@@ -71,7 +77,7 @@ inline float f16_hi(uint u) { return (float)as_half((ushort)(u >> 16)); }
 inline uint dq_pair(uint w, uint sh, float o, float s) {
   const ushort b0 = rne_bf16(((float)((w >> sh) & 0xFu) + o) * s);
   const ushort b1 = rne_bf16(((float)((w >> (sh + 4u)) & 0xFu) + o) * s);
-  return (uint)b0 | ((uint)b1 << 16);
+  return as_uint((ushort2)(b0, b1));
 }
 #endif
 
@@ -129,7 +135,9 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
   const int so_w = KV_HEADS * 8 * 4, so_p = so_w;
 #endif
 
-  for (uint m = 0; m < n_act; ++m) {
+  const uint m = get_group_id(2);
+  if (m >= n_act) return;
+  {
     const uint bound = pos + m;
     const uint lo = key_lo(bound);
 #if SLIDING
@@ -141,7 +149,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
     const uint bstart = blk * s;
     const int rows_h = (int)(bound + 1u);
 #endif
-    if (bstart > bound) continue;
+    if (bstart > bound) return;
     const uint bend = min(bstart + s, bound + 1u);
 
     short8 qa[NDA];
@@ -179,7 +187,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 #else
       // Cooperative 2-SG dequant of 32 keys into shared 8 KB smem_kv (block_write8 / block_read8).
       uint vso[4];
-      if (m > 0u || t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
+      if (t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
       {
         uint so[8];
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
@@ -240,7 +248,12 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       mnew.s6 = fmax(mx.s6, sub_group_reduce_max(tmax.s6));
       mnew.s7 = fmax(mx.s7, sub_group_reduce_max(tmax.s7));
       const float8 msafe = m_safe(mnew);
-      const float8 corr = exp(mx - msafe);
+      if (t0 > bstart) {
+        const float8 corr = exp(mx - msafe);
+        lsum *= corr;
+#pragma unroll
+        for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
+      }
 
       float8 psum = (float8)(0.0f);
       short8 pa[NKA], pl[NKA];
@@ -262,10 +275,8 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       rsum.s2 = sub_group_reduce_add(psum.s2); rsum.s3 = sub_group_reduce_add(psum.s3);
       rsum.s4 = sub_group_reduce_add(psum.s4); rsum.s5 = sub_group_reduce_add(psum.s5);
       rsum.s6 = sub_group_reduce_add(psum.s6); rsum.s7 = sub_group_reduce_add(psum.s7);
-      lsum = lsum * corr + rsum;
+      lsum += rsum;
       mx = mnew;
-#pragma unroll
-      for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
 
 #if SLIDING
 #pragma unroll
@@ -304,7 +315,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
               const ushort a = rne_bf16(((float)((w0 >> (4u * e)) & 0xFu) + o_) * s);
               const ushort b_ = rne_bf16(((float)((w1 >> (4u * e)) & 0xFu) + o_) * s);
               const ushort recv = intel_sub_group_shuffle_xor(odd ? a : b_, 1u);
-              pv[e] = odd ? ((uint)recv | ((uint)b_ << 16)) : ((uint)a | ((uint)recv << 16));
+              pv[e] = odd ? as_uint((ushort2)(recv, b_)) : as_uint((ushort2)(a, recv));
             }
             vstore8(vload8(0, pv), 0, &smem_kv[sg][dd][0][0] + l * 8u);
           }
@@ -425,4 +436,78 @@ __kernel void muse_attn_reduce_gate(__global const uint* restrict ctrl, __global
     for (uint i = 1; i < WG / SG; ++i) r = fmax(r, tam[i]);
     amax[(size_t)m * Q_HEADS + h] = r;
   }
+}
+
+// Single-WG fused attention reduce + output gate + int8 activation (grid (1, M), WG 1024, SIMD32 = 32 Q heads x 4
+// dims/lane). Eliminates attn_out/amax global round-trip and muse_quant_row launch; uses broadcast-weighted chunks of
+// 32 blocks (zero SLM for block weights) and nb==1 fast path.
+__attribute__((reqd_work_group_size(1024, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void muse_attn_reduce_gate_q(__global const uint* restrict ctrl, __global const float* restrict attn_acc,
+                                      __global const float2* restrict attn_ms, __global const ushort* restrict g,
+                                      __global ushort* restrict xq) {
+  __local float slm[32];
+  const uint h = get_sub_group_id(), lane = get_sub_group_local_id(), m = get_group_id(1);
+  const uint pos = ctrl[CTRL_POS];
+  const uint n_act = min(ctrl[CTRL_NACT], (uint)M);
+  if (m >= n_act) return;
+  const uint nb = reduce_nb(pos, m);
+
+  float4 sum;
+  float inv;
+  if (nb == 1u) {
+    const size_t idx = ((size_t)h * TGT) * M + m;
+    const float2 msi = attn_ms[idx];
+    inv = msi.y > 0.0f ? (1.0f / msi.y) : 0.0f;
+    sum = vload4(0, attn_acc + idx * HD + lane * 4u);
+  } else {
+    float lmx = -INFINITY;
+    for (uint b = lane; b < nb; b += 32u) lmx = fmax(lmx, attn_ms[((size_t)h * TGT + b) * M + m].x);
+    const float mx = sub_group_reduce_max(lmx);
+    sum = (float4)(0.0f);
+    float denom = 0.0f;
+    __global const float* restrict ap = attn_acc + (((size_t)h * TGT) * M + m) * HD + lane * 4u;
+    const size_t stride = (size_t)M * HD;
+    for (uint b0 = 0; b0 < nb; b0 += 32u) {
+      const uint b = b0 + lane;
+      float w = 0.0f, d = 0.0f;
+      if (b < nb) {
+        const float2 msi = attn_ms[((size_t)h * TGT + b) * M + m];
+        if (msi.x > -INFINITY) {
+          w = exp(msi.x - mx);
+          d = msi.y * w;
+        }
+      }
+      denom += sub_group_reduce_add(d);
+      const uint cnt = min(32u, nb - b0);
+      for (uint j = 0; j < cnt; ++j) {
+        const float wj = sub_group_broadcast(w, j);
+        sum = fma(vload4(0, ap + (size_t)(b0 + j) * stride), (float4)(wj), sum);
+      }
+    }
+    inv = denom > 0.0f ? (1.0f / denom) : 0.0f;
+  }
+  const size_t goff = ((size_t)m * Q_HEADS + h) * HD + lane * 4u;
+  const ushort4 gv = vload4(0, g + goff);
+  const ushort4 y = (ushort4)(
+      rne_bf16(rf(fast_sig(bf16f(gv.s0))) * rf(sum.s0 * inv)),
+      rne_bf16(rf(fast_sig(bf16f(gv.s1))) * rf(sum.s1 * inv)),
+      rne_bf16(rf(fast_sig(bf16f(gv.s2))) * rf(sum.s2 * inv)),
+      rne_bf16(rf(fast_sig(bf16f(gv.s3))) * rf(sum.s3 * inv)));
+  const float am = fmax(fmax(fabs(bf16f(y.s0)), fabs(bf16f(y.s1))), fmax(fabs(bf16f(y.s2)), fabs(bf16f(y.s3))));
+  const float sg_m = sub_group_reduce_max(am);
+  if (lane == 0u) slm[h] = sg_m;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (h == 0u) {
+    const float mx = sub_group_reduce_max(slm[lane]);
+    if (lane == 0u) slm[0] = mx;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float sq = f16r(fmax(slm[0] * (1.0f / 127.0f), 0x1p-24f));
+  const ushort4 qb = (ushort4)(
+      rne_bf16(clamp(rint(bf16f(y.s0) / sq), -127.0f, 127.0f) * sq),
+      rne_bf16(clamp(rint(bf16f(y.s1) / sq), -127.0f, 127.0f) * sq),
+      rne_bf16(clamp(rint(bf16f(y.s2) / sq), -127.0f, 127.0f) * sq),
+      rne_bf16(clamp(rint(bf16f(y.s3) / sq), -127.0f, 127.0f) * sq));
+  vstore4(qb, 0, xq + goff);
 }

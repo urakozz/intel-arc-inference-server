@@ -1287,8 +1287,6 @@ int run_muse(const std::string& path, const Flags& f) {
     opts.probe_max = 128;
     opts.probe_backoff = true;
     server::AdaptiveK policy(opts);
-    std::vector<float> logits;
-    logits.reserve(size_t(spec_max + 1) * desc.vocab);
     uint32_t cur = first;
     const auto t0 = std::chrono::steady_clock::now();
     while (out.size() < total) {
@@ -1311,21 +1309,8 @@ int run_muse(const std::string& path, const Flags& f) {
         drafts[j] = d_out.id(j);
         rows.push_back(drafts[j]);
       }
-      engine.verify_spec(rows, logits);
-      uint32_t pred[16];
-      for (uint32_t r = 0; r <= k; ++r) {
-        const float* row = logits.data() + size_t(r) * desc.vocab;
-        uint32_t best = 0;
-        float best_v = row[0];
-        for (uint32_t i = 1; i < desc.vocab; ++i) {
-          if (row[i] > best_v) {
-            best_v = row[i];
-            best = i;
-          }
-        }
-        pred[r] = best;
-      }
-      const server::AcceptResult a = server::accept_greedy(pred, drafts, k);
+      const std::vector<uint32_t> pred = engine.verify_spec_greedy(rows);
+      const server::AcceptResult a = server::accept_greedy(pred.data(), drafts, k);
       const uint32_t take = std::min<uint32_t>(a.accepted, remain - 1);
       engine.commit_spec(take + 1);
       for (uint32_t j = 0; j < take; ++j) out.push_back(drafts[j]);

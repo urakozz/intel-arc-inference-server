@@ -202,11 +202,13 @@ MtpCost MtpCost::inkling_dspark_tp() {
   return c;
 }
 
+// Muse Glimmer 1.5 with the DFlash 2 drafter on one card (verify(M) + commit in units of the 26.5 ms plain M=1 step,
+// GPU argmax): M=2 1.036, M=4 1.057, M=8 1.094, M=16 1.228; draft block 5.4-5.5 ms = 0.207 plain steps.
 MtpCost MtpCost::muse_dflash() {
   MtpCost c;
-  c.verify = {1.000, 1.050, 1.103, 1.103, 1.210, 1.210, 1.210, 1.210,
-              1.485, 1.485, 1.485, 1.485, 1.485, 1.485, 1.485, 1.485};
-  c.draft.assign(kMaxRows - 1, 0.204);
+  c.verify = {1.000, 1.036, 1.057, 1.057, 1.094, 1.094, 1.094, 1.094,
+              1.228, 1.228, 1.228, 1.228, 1.228, 1.228, 1.228, 1.228};
+  c.draft.assign(kMaxRows - 1, 0.207);
   return c;
 }
 

@@ -1391,9 +1391,10 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
   `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (~1.96 GB on card 0, `K <= 15`) when cached, or pass
   `--spec dflash` (with optional `--draft-model` and `--spec-max 1..15`) or `--spec off` to decode plain. Because
   `muse_sm_fq4` is bitwise row-independent across `M = 1, 2, 4, 8, 16`, `--spec dflash` matches `--spec off` bit for
-  bit on both greedy and seeded sampled requests. Measured single-card throughput with `AdaptiveK`: ~46-130 t/s across
-  chat prose (1.51x), code/JSON (2.08-2.09x), math (3.03x), and tool-call / code completions (3.8-4.2x) vs ~31 t/s
-  plain.
+  bit on both greedy and seeded sampled requests, and greedy verify runs argmax on the GPU (reading back only the 256 B
+  control block). Plain single-card decode runs at 37.65 t/s (depth 64, 87.2% MBU) / 36.56 t/s (depth 4096); with
+  DFlash 2 (`AdaptiveK`, verify 27.4 / 28.4 / 31.9 ms at `M = 4 / 8 / 16`, draft 5.4-5.5 ms), single-card throughput
+  reaches ~56 t/s on prose (1.5x) and ~195 t/s on code completions (5.2x).
 - **Prefill backends:** `--prefill-backend l0` (default) uses `muse_pf_gemm_fq4` for short chunks (`C <= 320`) and
   exact `muse_dequant + pf_gemm_T0_B16_RG8` (with bf16 weight caching in spare VRAM) for longer chunks (~1,954 t/s at
   4k, ~1,720 t/s at 32k). `--prefill-backend l0-int8` uses native group-256 W4A8 XMX DPAS (`muse_pf_gemm_w4a8`) with

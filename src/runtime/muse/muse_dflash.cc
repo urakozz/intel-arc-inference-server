@@ -260,7 +260,7 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
 void MuseDFlash::launch_sm_fq4_raw(l0::CmdList& L, const void* codes, const void* scale, const void* offset,
                                    uint32_t K, uint32_t ld_n, const void* A, void* C, uint32_t M, uint32_t N,
                                    uint32_t n_off) {
-  l0::Kernel& k = kernel("muse_sm_fq4", "muse_sm_fq4");
+  l0::Kernel& k = kernel(M <= 8 ? "muse_sm_fq4_M8" : "muse_sm_fq4", "muse_sm_fq4");
   k.group_size(64);
   k.arg_ptr(0, A);
   k.arg_ptr(1, codes);
