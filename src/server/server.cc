@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include "server/batch_engine.h"
+#include "server/chat_muse.h"
 #include "server/chat_qwen4.h"
 #include "server/json_struct.h"
 #include "server/loop_guard.h"
@@ -635,6 +636,10 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
       // the release's encoder, in pieces: message data stays plain text (server/chat_qwen4.h)
       pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort), &images);
       for (const PromptPiece& p : pieces) prompt += p.text;
+    } else if (opts_.chat_format.kind == ChatFormat::Kind::Muse) {
+      // Muse Glimmer 1.5's native renderer (server/chat_muse.h, O(M) tool-call lookup, no Jinja).
+      prompt = muse_prompt(r.messages, r.tools, muse_controls(r.template_kwargs, r.reasoning_effort, r.enable_thinking),
+                           &images);
     } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
       const nlohmann::json kwargs =

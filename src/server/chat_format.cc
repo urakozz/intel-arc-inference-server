@@ -40,15 +40,8 @@ bool inkling_effort(const json& e) {
 const std::string kInklingAnswer = "<|message_model|><|content_text|>";
 const char* const kInklingEfforts = "must be one of none, minimal, low, medium, high, xhigh, max, or a number from 0 to 0.99";
 
-// Muse 1.5's template: reasoning_effort in {low, medium, high, xhigh} (default xhigh), or null.
-bool muse_effort(const json& e) {
-  if (e.is_null()) return true;
-  if (!e.is_string()) return false;
-  const std::string s = e.get<std::string>();
-  return s == "low" || s == "medium" || s == "high" || s == "xhigh";
-}
+// Muse 1.5's prompt end with thinking off: the reply starts inside a user message.
 const std::string kMuseAnswer = " to=user<|message|>";
-const char* const kMuseEfforts = "must be one of low, medium, high, xhigh";
 
 }  // namespace
 
@@ -100,20 +93,9 @@ void check_template_kwargs(const ChatFormat& format, const json& kwargs) {
   if (format.kind == ChatFormat::Kind::Inkling && kwargs.is_object() && kwargs.contains("reasoning_effort") &&
       !inkling_effort(kwargs.at("reasoning_effort")))
     fail(std::string("reasoning_effort ") + kInklingEfforts);
-  if (format.kind == ChatFormat::Kind::Muse && kwargs.is_object() && kwargs.contains("reasoning_effort") &&
-      !muse_effort(kwargs.at("reasoning_effort")))
-    fail(std::string("reasoning_effort ") + kMuseEfforts);
 }
 
 json request_template_kwargs(const ChatFormat& format, const json& kwargs, const json& reasoning_effort, bool thinking) {
-  if (format.kind == ChatFormat::Kind::Muse) {
-    if (!muse_effort(reasoning_effort))
-      throw std::invalid_argument(std::string("reasoning_effort ") + kMuseEfforts + " (Muse Glimmer 1.5)");
-    json out = kwargs.is_object() ? kwargs : json::object();
-    if ((!out.contains("reasoning_effort") || out.at("reasoning_effort").is_null()) && !reasoning_effort.is_null())
-      out["reasoning_effort"] = reasoning_effort;
-    return out;
-  }
   if (format.kind == ChatFormat::Kind::Inkling) {
     if (!inkling_effort(reasoning_effort))
       throw std::invalid_argument(std::string("reasoning_effort ") + kInklingEfforts + " (Inkling 2)");
@@ -140,7 +122,6 @@ json request_template_kwargs(const ChatFormat& format, const json& kwargs, const
 }
 
 std::string inkling_prompt_end(const ChatFormat& format, const json& kwargs, bool thinking) {
-  if (format.kind == ChatFormat::Kind::Muse) return thinking ? "" : kMuseAnswer;
   if (format.kind != ChatFormat::Kind::Inkling) return "";
   const json effort = kwargs.is_object() && kwargs.contains("reasoning_effort") ? kwargs.at("reasoning_effort") : json();
   const bool off = !thinking || effort == "none" || (effort.is_number() && effort.get<double>() == 0.0);

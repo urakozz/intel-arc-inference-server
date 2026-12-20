@@ -1,4 +1,5 @@
-// Muse Glimmer 1.5 chat path over a mock engine (no device, no checkpoint), using the vendored chat_template.jinja
+// Muse Glimmer 1.5 chat path over a mock engine (no device, no checkpoint), using the native C++ renderer
+// (server/chat_muse.h, NoTemplate in Server) cross-checked byte-for-byte against the vendored chat_template.jinja
 // (tests/tokenizer/muse15):
 //   - thinking on (default xhigh, and explicit reasoning_effort low): prompt ends "<|start|>assistant"; to=self comes
 //     back as reasoning_content, to=user as content;
@@ -6,15 +7,20 @@
 //     directly to content with no reasoning;
 //   - commentary + parallel <atem:function_calls> tool calls (typed by tool schema), both non-streaming and 1-char
 //     streaming, with no <|...|> marker ever reaching the client;
-//   - cut call dropped on finish; invalid reasoning_effort rejected with 400.
+//   - cut call dropped on finish; invalid reasoning_effort rejected with 400;
+//   - byte-for-byte parity between server::muse_prompt and chat::Template across escaping, namespaces, deferred tools,
+//     tool_call_id lookup without name, ATEM scalar/JSON args, consecutive assistant turns, timestamps, images, and
+//     response_format.
 //   muse_server_test <tests/tokenizer/muse15>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/chat_muse.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
@@ -28,17 +34,17 @@ using ojson = nlohmann::ordered_json;
 
 const std::string kAnswerStart = " to=user<|message|>";
 
-struct RealTemplate : server::TemplateIface {
-  explicit RealTemplate(const std::string& dir) : t(dir) {}
-  std::string render(const ojson& m, const ojson& tools, bool think) override { return t.render(m, tools, think); }
-  std::string render_with_kwargs(const ojson& m, const ojson& tools, bool think, const json& kwargs) override {
-    return t.render(m, tools, think, kwargs);
+struct NoTemplate : server::TemplateIface {
+  std::string render(const ojson&, const ojson&, bool) override {
+    throw std::logic_error("Muse must render natively via server/chat_muse.h, not Minja");
   }
-  chat::Template t;
+  std::string render_with_kwargs(const ojson&, const ojson&, bool, const json&) override {
+    throw std::logic_error("Muse must render natively via server/chat_muse.h, not Minja");
+  }
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& dir) : tmpl(dir), server({tok, tmpl, engine}, options()) { CHECK(server.start()); }
+  Fixture() : server({tok, tmpl, engine}, options()) { CHECK(server.start()); }
   ~Fixture() { server.stop(); }
   static server::Options options() {
     server::Options o;
@@ -56,7 +62,7 @@ struct Fixture {
   }
 
   MockTok tok;
-  RealTemplate tmpl;
+  NoTemplate tmpl;
   MockEngine engine;
   server::Server server;
 };
@@ -130,7 +136,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const auto fmt = server::ChatFormat::for_model_type("muse_glimmer");
-  CHECK(fmt.kind == server::ChatFormat::Kind::Muse && fmt.template_kwargs() && !fmt.string_content());
+  CHECK(fmt.kind == server::ChatFormat::Kind::Muse && !fmt.template_kwargs() && !fmt.string_content());
 
   // Direct parser unit checks: cut call dropped; malformed call falls back to content.
   {
@@ -143,7 +149,9 @@ int main(int argc, char** argv) {
     CHECK_EQ(bad.content, std::string("not an atem block"));
   }
 
-  Fixture f(argv[1]);
+  // Reference Jinja oracle (used only for byte-for-byte parity assertions; Server runs with NoTemplate).
+  chat::Template ref(argv[1]);
+  Fixture f;
 
   // 1. Thinking on (reasoning_effort: low): to=self -> reasoning_content, to=user -> content (body & 1-char stream).
   for (bool stream : {false, true}) {
@@ -154,7 +162,7 @@ int main(int argc, char** argv) {
                              {"temperature", 0.0},
                              {"stream", stream},
                              {"stream_options", {{"include_usage", true}}}});
-    const std::string want = f.tmpl.t.render(kMessages, ojson(), true, {{"reasoning_effort", "low"}});
+    const std::string want = ref.render(kMessages, ojson(), true, {{"reasoning_effort", "low"}});
     CHECK(want.find("Reasoning strength: 8.") != std::string::npos);
     CHECK(want.ends_with("<|start|>assistant"));
     CHECK(f.engine.last_prompt == f.tok.encode(want));
@@ -172,7 +180,7 @@ int main(int argc, char** argv) {
                              {"chat_template_kwargs", {{"enable_thinking", false}}},
                              {"temperature", 0.0},
                              {"stream", stream}});
-    const std::string want = f.tmpl.t.render(kMessages, ojson(), false, {{"enable_thinking", false}}) + kAnswerStart;
+    const std::string want = ref.render(kMessages, ojson(), false, {{"enable_thinking", false}}) + kAnswerStart;
     CHECK(f.engine.last_prompt == f.tok.encode(want));
     CHECK_EQ(r.finish, std::string("stop"));
     CHECK(r.reasoning.empty());
@@ -239,6 +247,99 @@ int main(int argc, char** argv) {
     CHECK(ip.media && ip.media->pos.empty() && ip.media->shift == 0);
     CHECK_EQ(ip.media->rows.size(), size_t(1));
     CHECK_EQ(ip.media->rows[0].at, 3u);  // index 3 = first <|patch|> right after <|image_start|>
+  }
+
+  // 6. Byte-for-byte parity between native server::muse_prompt and chat_template.jinja across rich edge cases.
+  {
+    auto check_parity = [&](const char* label, const ojson& msgs, const ojson& tools, const json& kwargs,
+                            const json& top_effort = nullptr, bool think = true,
+                            std::vector<std::string>* imgs = nullptr) {
+      const server::MuseControls ctrl = server::muse_controls(kwargs, top_effort, think);
+      const std::string got = server::muse_prompt(msgs, tools, ctrl, imgs);
+      json jkw = kwargs.is_object() ? kwargs : json::object();
+      if ((!jkw.contains("reasoning_effort") || jkw.at("reasoning_effort").is_null()) && !top_effort.is_null())
+        jkw["reasoning_effort"] = top_effort;
+      const std::string want = ref.render(msgs, tools, ctrl.enable_thinking, jkw) +
+                               (ctrl.enable_thinking ? std::string() : kAnswerStart);
+      if (got != want) {
+        size_t at = 0;
+        while (at < got.size() && at < want.size() && got[at] == want[at]) ++at;
+        std::fprintf(stderr, "parity mismatch [%s] at byte %zu (got %zu vs want %zu):\n  got : %.120s\n  want: %.120s\n",
+                     label, at, got.size(), want.size(), got.substr(at > 20 ? at - 20 : 0).c_str(),
+                     want.substr(at > 20 ? at - 20 : 0).c_str());
+        CHECK(false);
+      }
+    };
+
+    // 6a. System effort rewrite, escaping (<|, <image>, <video>, XML attr chars), multi-turn tool calls without name,
+    // duplicate tool_call_id (last wins), unmatched tool_call_id fallback, consecutive assistant turns, custom
+    // recipient/end_turn, user timestamp, ATEM scalar/bool/null/float/array/object args, multimodal image+video.
+    const ojson rich_msgs = ojson::parse(R"([
+      {"role":"system","content":"Use Reasoning effort high, reasoning effort low, REASONING EFFORT xhigh, and literal <|eot|> <image> <video>."},
+      {"role":"user","render_timestamp":true,"timestamp":"2026-12-20\n14:00","content":[
+        {"type":"text","text":"Inspect <|start|> and <image>"},
+        {"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}},
+        {"type":"video","video_url":{"url":"https://example.invalid/v.mp4"}}
+      ]},
+      {"role":"assistant","reasoning_content":"Plan <|eom|> step.","content":"Running tools now.","tool_calls":[
+        {"id":"call_1","type":"function","function":{"name":"ns.run&\"<>'","arguments":{
+          "flag_t":true,"flag_f":false,"empty":null,"n":42,"f":1e15,"f2":1.5,
+          "arr":[1,"a<|b",{"k":2.0}],"obj":{"x":"  keep spaces  "},"s":"<image> & <video>"
+        }}},
+        {"id":"call_2","type":"function","function":{"name":"read","arguments":{"path":"src/a.cc"}}}
+      ]},
+      {"role":"tool","tool_call_id":"call_1","content":"ok 1"},
+      {"role":"tool","tool_call_id":"call_2","content":"ok 2"},
+      {"role":"tool","tool_call_id":"unknown_id","content":"fallback id"},
+      {"role":"assistant","content":"","reasoning":"Only reasoning, no body"},
+      {"role":"assistant","recipient":"commentary","content":"Intermediate update"},
+      {"role":"assistant","recipient":"custom_dest","end_turn":true,"content":"Custom eot"},
+      {"role":"assistant","content":"Final user reply."},
+      {"role":"developer","content":"Mid-dialog developer note."}
+    ])");
+    const ojson rich_tools = ojson::parse(R"([
+      {"type":"function","function":{"name":"empty_fn","description":"No params","parameters":{}}},
+      {"type":"function","function":{"name":"keep_ap","description":"Has AP","parameters":{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":true}}},
+      {"type":"function","function":{"name":"def_fn","description":"Deferred loose","defer_loading":true,"parameters":{"type":"object"}}},
+      {"type":"namespace","name":"zeta","description":"Zeta ns","defer_loading":true,"tools":[
+        {"type":"function","function":{"name":"eager_op","description":"Eager","defer_loading":false,"parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}},
+        {"type":"function","function":{"name":"lazy_op","description":"Lazy","parameters":{"type":"object"}}}
+      ]},
+      {"type":"namespace","name":"alpha","description":"Alpha ns","tools":[
+        {"type":"function","function":{"name":"op1","description":"Op 1","parameters":{"type":"object","properties":{"p":{"type":"string"}}}}}
+      ]}
+    ])");
+    std::vector<std::string> imgs;
+    check_parity("rich_default", rich_msgs, rich_tools, json::object(), "medium", true, &imgs);
+    CHECK_EQ(imgs.size(), size_t(1));
+    CHECK_EQ(imgs[0], std::string("https://example.invalid/a.png"));
+    check_parity("rich_tool_name_only", rich_msgs, rich_tools,
+                 {{"deferred_render_mode", "tool_name_only"}, {"current_date", ""}, {"cutoff_date", "2026-01-01"}},
+                 "high", false);
+    check_parity("rich_null_date", rich_msgs, rich_tools, {{"current_date", nullptr}}, "xhigh", true);
+    check_parity("rich_response_format", rich_msgs, rich_tools,
+                 {{"current_date", "2026-12-20"},
+                  {"response_format",
+                   {{"type", "json_schema"},
+                    {"json_schema", {{"schema", {{"type", "object"}, {"properties", {{"ok", {{"type", "boolean"}}}}}}}}}}}},
+                 "xhigh", true);
+
+    // 6b. Explicit "reasoning strength:" in system instructions suppresses default strength line.
+    const ojson explicit_strength = ojson::parse(R"([
+      {"role":"system","content":"Reasoning strength: 128."},
+      {"role":"user","content":"Hi"}
+    ])");
+    check_parity("explicit_strength", explicit_strength, ojson(), json::object(), "low", true);
+
+    // 6c. Tool message with neither name nor tool_call_id raises std::invalid_argument.
+    bool threw = false;
+    try {
+      const ojson bad_tool = ojson::parse(R"([{"role":"tool","content":"orphan"}])");
+      (void)server::muse_prompt(bad_tool, ojson(), server::muse_controls(json::object(), nullptr, true));
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
   }
 
   std::puts("muse_server_test OK");

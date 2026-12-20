@@ -33,12 +33,13 @@
 //               (no newline) and the output opens with reasoning, or in "<think></think>" with effort off; tool calls
 //               are Qwen XML (server/toolcall.h).
 
-//   Muse        Muse Glimmer 1.5 (model_type muse_glimmer): harmony-like template ending "<|start|>assistant";
-//               chat_template_kwargs carries reasoning_effort (low | medium | high | xhigh, default xhigh). With
-//               enable_thinking false, the server appends " to=user<|message|>" so the reply starts in content;
-//               otherwise the model writes " to=self<|message|>...<|eom|>" reasoning, " to=user" / " to=commentary"
-//               content, and " to=NAME<|message|><atem:function_calls>..." tool calls (server/toolcall_muse.h).
-//               EOS [200001, 200008] and sampling defaults (generation_config.json) are b70-serve's.
+//   Muse        Muse Glimmer 1.5 (model_type muse_glimmer): native C++ renderer (server/chat_muse.h), not the Jinja
+//               template; harmony-like format ending "<|start|>assistant" with reasoning_effort (low | medium | high |
+//               xhigh, default xhigh). With enable_thinking false, the prompt ends with " to=user<|message|>" so the
+//               reply starts in content; otherwise the model writes " to=self<|message|>...<|eom|>" reasoning,
+//               " to=user" / " to=commentary" content, and " to=NAME<|message|><atem:function_calls>..." tool calls
+//               (server/toolcall_muse.h). EOS [200001, 200008] and sampling defaults (generation_config.json) are
+//               b70-serve's.
 
 #include <memory>
 #include <string>
@@ -61,7 +62,7 @@ struct ChatFormat {
   static ChatFormat muse() { return ChatFormat{Kind::Muse}; }
   const char* name() const;
   // The request's chat_template_kwargs reach the template beside enable_thinking.
-  bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling || kind == Kind::Muse; }
+  bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling; }
   // The template reads every message's content as a string (Kolibri-1).
   bool string_content() const { return kind == Kind::Kolibri; }
 };

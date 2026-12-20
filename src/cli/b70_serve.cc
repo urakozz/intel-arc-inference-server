@@ -693,7 +693,7 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   }
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
-  TemplateAdapter chat_template(snapshot_dir);
+  NoTemplate chat_template;
   (void)cli::hardware_gate();
   l0::Context d0(cli::active_pair[0]);
   const VisionHeld vision_held{options};
