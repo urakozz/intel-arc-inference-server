@@ -466,7 +466,7 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
   record_rows(L, 1, b, prof);
 }
 
-void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof) {
+void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, uint32_t shared_rg) {
   auto launch = [&](l0::Kernel& k, const char* fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
@@ -547,8 +547,9 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, b.g);
     launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, M);
-    l0::Kernel& dec = kernel(sl ? attn_s : attn_g, "muse_attn_decode");
-    dec.group_size(32);
+    const bool use_shared = !sl && shared_rg > 1u;
+    l0::Kernel& dec = kernel(sl ? attn_s : attn_g, use_shared ? "muse_attn_decode_shared" : "muse_attn_decode");
+    dec.group_size(use_shared ? 32u * shared_rg : 32u);
     dec.arg_ptr(0, ctrl_->ptr());
     dec.arg_ptr(1, b.qv);
     dec.arg_ptr(2, ly.k->ptr());
@@ -561,7 +562,8 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
       dec.arg_ptr(5, b.attn_acc);
       dec.arg_ptr(6, b.attn_ms);
     }
-    launch(dec, sl ? "attn sliding" : "attn global", d_.kv_heads, sl ? kSlidingTgt : kFullTgt, M);
+    launch(dec, sl ? "attn sliding" : "attn global", d_.kv_heads, sl ? kSlidingTgt : kFullTgt,
+           use_shared ? M / shared_rg : M);
     l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce_gate_q");
     red.group_size(1024);
     red.arg_ptr(0, ctrl_->ptr());
@@ -715,10 +717,12 @@ void* MuseEngine::slot_kv_so(uint32_t l, uint32_t s) const {
   return static_cast<uint8_t*>(ly.kv_so->ptr()) + size_t(s) * max_len_ * d_.kv_heads * 8 * 4;
 }
 
-l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M) {
+l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M, bool shared) {
   ensure_verify_scratch();
-  auto it = verify_lists_.find(M);
-  if (it != verify_lists_.end()) return it->second;
+  const uint32_t rg = (shared && !deterministic_) ? shared_rg_for(M) : 0u;
+  auto& cache = rg > 1u ? verify_lists_ : batch_verify_lists_;
+  auto it = cache.find(M);
+  if (it != cache.end()) return it->second;
   l0::CmdList L = l0::CmdList::regular(ctx_);
   const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),          verify_bufs_->part->ptr(),
                   verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),           verify_bufs_->attn_acc->ptr(),
@@ -726,8 +730,8 @@ l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M) {
                   verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
                   verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
                   verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
-  record_rows(L, M, b, nullptr);
-  return verify_lists_.emplace(M, std::move(L)).first->second;
+  record_rows(L, M, b, nullptr, rg);
+  return cache.emplace(M, std::move(L)).first->second;
 }
 
 const dflash::DFlashDraftOut& MuseEngine::propose(uint32_t anchor, uint32_t k, float temperature, uint64_t seed) {
@@ -760,7 +764,8 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  l0::CmdList& vl = ensure_verify_list(M);
+  const uint32_t rg = deterministic_ ? 0u : shared_rg_for(M);
+  l0::CmdList& vl = ensure_verify_list(M, rg > 1u);
   Control c{};
   c.pos = cur().pos;
   c.n_active = n;
@@ -778,6 +783,7 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
     }
     c.deep_cur[32] = max_len_;
   }
+  c.deep_cur[33] = rg;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   q_.execute(vl, &fence_);
   fence_.wait();
@@ -809,7 +815,8 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  l0::CmdList& vl = ensure_verify_list(M);
+  const uint32_t rg = deterministic_ ? 0u : shared_rg_for(M);
+  l0::CmdList& vl = ensure_verify_list(M, rg > 1u);
   Control c{};
   c.pos = cur().pos;
   c.n_active = n;
@@ -827,6 +834,7 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
     }
     c.deep_cur[32] = max_len_;
   }
+  c.deep_cur[33] = rg;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   q_.execute(vl, &fence_);
   fence_.wait();
@@ -859,7 +867,6 @@ std::vector<uint32_t> MuseEngine::verify_rows(const std::vector<RowRun>& runs, s
   if (total == 0 || total > 16) throw std::invalid_argument("muse: verify_rows expects 1..16 total rows");
   uint32_t M = 2;
   while (M < total) M <<= 1;
-  l0::CmdList& vl = ensure_verify_list(M);
   Control c{};
   c.n_active = total;
   uint32_t* tok_dst = M > 8 ? c.wide_cur : c.cur_token;
@@ -880,6 +887,15 @@ std::vector<uint32_t> MuseEngine::verify_rows(const std::vector<RowRun>& runs, s
     c.deep_cur[16 + i] = c.deep_cur[16];
   }
   c.deep_cur[32] = max_len_;
+  const uint32_t cand_rg = deterministic_ ? 0u : shared_rg_for(M);
+  bool can_share = cand_rg > 1u;
+  for (uint32_t g0 = 0; can_share && g0 < total; g0 += cand_rg) {
+    const uint32_t gend = std::min(g0 + cand_rg, total);
+    for (uint32_t r = g0 + 1; r < gend; ++r)
+      if (c.deep_cur[16 + r] != c.deep_cur[16 + g0]) can_share = false;
+  }
+  c.deep_cur[33] = can_share ? cand_rg : 0u;
+  l0::CmdList& vl = ensure_verify_list(M, can_share);
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   q_.execute(vl, &fence_);
   fence_.wait();

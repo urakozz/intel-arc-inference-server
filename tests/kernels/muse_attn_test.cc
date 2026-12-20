@@ -410,6 +410,90 @@ int main() {
       bad += s_bad;
     }
   }
+
+  // Shared-KV multi-row global decode (M = 16, SHARED_RG = 8) straddling the 8,192 block-stride boundary:
+  // compares muse_attn_decode_shared against per-row muse_attn_decode over all 16 x 32 x 128 outputs.
+  {
+    constexpr uint32_t M = 16, RG = 8, TGT = 256, POS = 8184;
+    const uint32_t kv_rows = POS + M;
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::vector<uint16_t> q16(size_t(M) * QH * HD);
+    for (auto& x : q16) x = common::f32_to_bf16(u(rng));
+    std::vector<uint32_t> kq(size_t(kv_rows) * KVH * 16), vq(size_t(kv_rows) * KVH * 16),
+        kv_so(size_t(kv_rows) * KVH * 8);
+    for (uint32_t p = 0; p < kv_rows; ++p) {
+      for (uint32_t j = 0; j < KVH; ++j) {
+        const size_t base = (size_t(p) * KVH + j) * 16;
+        const size_t sbase = (size_t(p) * KVH + j) * 8;
+        for (uint32_t i = 0; i < 16; ++i) {
+          kq[base + i] = uint32_t(rng());
+          vq[base + i] = uint32_t(rng());
+        }
+        const uint16_t sc = common::f32_to_f16(0.08f), off = common::f32_to_f16(-7.5f);
+        const uint32_t so_word = uint32_t(sc) | (uint32_t(off) << 16);
+        for (uint32_t i = 0; i < 8; ++i) kv_so[sbase + i] = so_word;
+      }
+    }
+    l0::Module mod(ctx, kernels::path("muse_attn_M16_T256_Q32KV2_F"));
+    l0::Mem d_ctrl(ctx, l0::MemKind::Device, 832);
+    l0::Mem d_q(ctx, l0::MemKind::Device, q16.size() * 2);
+    l0::Mem d_k(ctx, l0::MemKind::Device, kq.size() * 4);
+    l0::Mem d_v(ctx, l0::MemKind::Device, vq.size() * 4);
+    l0::Mem d_so(ctx, l0::MemKind::Device, kv_so.size() * 4);
+    l0::Mem d_acc(ctx, l0::MemKind::Device, size_t(QH) * TGT * M * HD * 4);
+    l0::Mem d_ms(ctx, l0::MemKind::Device, size_t(QH) * TGT * M * 8);
+    l0::Mem d_out_ref(ctx, l0::MemKind::Device, q16.size() * 2);
+    l0::Mem d_out_sh(ctx, l0::MemKind::Device, q16.size() * 2);
+    imm.copy(d_q.ptr(), q16.data(), q16.size() * 2);
+    imm.copy(d_k.ptr(), kq.data(), kq.size() * 4);
+    imm.copy(d_v.ptr(), vq.data(), vq.size() * 4);
+    imm.copy(d_so.ptr(), kv_so.data(), kv_so.size() * 4);
+
+    auto run = [&](bool shared, void* dst) {
+      std::vector<uint32_t> ctrl(208, 0u);
+      ctrl[0] = POS;
+      ctrl[1] = M;
+      ctrl[97] = shared ? RG : 0u;
+      imm.copy(d_ctrl.ptr(), ctrl.data(), ctrl.size() * 4);
+      l0::Kernel dec(mod, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
+      dec.group_size(shared ? 32u * RG : 32u);
+      dec.arg_ptr(0, d_ctrl.ptr());
+      dec.arg_ptr(1, d_q.ptr());
+      dec.arg_ptr(2, d_k.ptr());
+      dec.arg_ptr(3, d_v.ptr());
+      dec.arg_ptr(4, d_so.ptr());
+      dec.arg_ptr(5, d_acc.ptr());
+      dec.arg_ptr(6, d_ms.ptr());
+      l0::Kernel red(mod, "muse_attn_reduce");
+      red.group_size(HD);
+      red.arg_ptr(0, d_ctrl.ptr());
+      red.arg_ptr(1, d_acc.ptr());
+      red.arg_ptr(2, d_ms.ptr());
+      red.arg_ptr(3, dst);
+      l0::CmdList L = l0::CmdList::regular(ctx);
+      L.launch(dec, KVH, TGT, shared ? M / RG : M);
+      L.launch(red, QH, M, 1);
+      L.close();
+      q.execute(L, &fence);
+      fence.wait();
+    };
+    run(false, d_out_ref.ptr());
+    run(true, d_out_sh.ptr());
+    std::vector<uint16_t> href(q16.size()), hsh(q16.size());
+    imm.copy(href.data(), d_out_ref.ptr(), href.size() * 2);
+    imm.copy(hsh.data(), d_out_sh.ptr(), hsh.size() * 2);
+    size_t sh_bad = 0;
+    for (size_t i = 0; i < href.size(); ++i) {
+      const float r = common::bf16_to_f32(href[i]), g = common::bf16_to_f32(hsh[i]);
+      const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(double(r)), 0x1p-8)) - 7);
+      if (std::fabs(double(g) - double(r)) > ulp && sh_bad++ < 5)
+        std::fprintf(stderr, "shared global M=16 pos %u idx %zu: shared %.6g, base %.6g\n", POS, i, g, r);
+    }
+    std::printf("shared global M=16 pos %u (RG=%u, straddling 8192): %zu of %zu outside one bf16 ulp\n", POS, RG, sh_bad,
+                href.size());
+    bad += sh_bad;
+  }
+
   CHECK_EQ(bad, size_t(0));
   std::puts("muse_attn_test OK");
   return 0;

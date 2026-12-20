@@ -169,7 +169,7 @@ class MuseEngine {
     size_t bytes;
   };
   void record(l0::CmdList& L, Prof* prof);
-  void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof);
+  void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, uint32_t shared_rg = 0);
   void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices,
                     uint32_t tap_row0 = 0, uint32_t tap_rows = 0);
   void ensure_verify_scratch();
@@ -186,7 +186,8 @@ class MuseEngine {
   void* slot_k(uint32_t l, uint32_t s) const;
   void* slot_v(uint32_t l, uint32_t s) const;
   void* slot_kv_so(uint32_t l, uint32_t s) const;
-  l0::CmdList& ensure_verify_list(uint32_t M);
+  static uint32_t shared_rg_for(uint32_t M) { return M >= 8 ? 8u : (M >= 4 ? 4u : 0u); }
+  l0::CmdList& ensure_verify_list(uint32_t M, bool shared = true);
 
   l0::Context& ctx_;
   l0::Queue q_;
@@ -227,6 +228,7 @@ class MuseEngine {
   };
   std::unique_ptr<VerifyBufs> verify_bufs_;
   std::map<uint32_t, l0::CmdList> verify_lists_;
+  std::map<uint32_t, l0::CmdList> batch_verify_lists_;
   std::unique_ptr<MuseDFlash> drafter_;
   std::unique_ptr<l0::CmdList> tap_list_;
 };
