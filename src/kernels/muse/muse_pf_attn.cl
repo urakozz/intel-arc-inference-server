@@ -67,6 +67,12 @@
 #ifndef PIPE_PV
 #define PIPE_PV 0
 #endif
+#ifndef I8_QK
+#define I8_QK 0
+#endif
+#if I8_QK && SLIDING
+#error "muse_pf_attn: I8_QK=1 is for global layers only (WINDOW 0)"
+#endif
 #define GQA 16
 #define SG 16
 #define HD 128
@@ -94,13 +100,22 @@ inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (fl
 
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global const ushort* restrict Kc,
+__kernel void muse_pf_flash_attn(
+#if I8_QK
+                                 __global const ushort* restrict Q, __global const float* restrict Q_sc,
+                                 __global const uint* restrict Kc, __global const float* restrict K_sc,
+#else
+                                 __global const ushort* restrict Q, __global const ushort* restrict Kc,
+#endif
                                  __global const ushort* restrict Vc,
 #if SPLIT
                                  __global float* restrict Op, __global float* restrict ML,
                                  uint pos, uint C, uint span
 #else
                                  __global ushort* restrict out, uint pos, uint C
+#endif
+#if I8_QK
+                                 , uint ksc_stride
 #endif
 ) {
   // SLM per pair (KT=64 PV_ONE=0 or KT=128 PV_ONE=1 -> 8.75 KB total, fits 8 WGs/Xe-core at 32/32 thread slots):
@@ -132,8 +147,17 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
   const uint depth = pos + C;
   const uint p0 = pos + row_safe;
   const int kv_w = KV_HEADS * HD * 2, kv_p = KV_HEADS * HD * 2;
+#if I8_QK
+  const int q_w = HD, q_h = GQA, q_p = HD;
+  const int k_w = KV_HEADS * HD, k_p = k_w;
+  __global const ushort* restrict Q_row = Q + ((size_t)row_safe * Q_HEADS + h0) * (HD / 2);
+  __global const float* restrict Ksc_j = K_sc + (size_t)j * ksc_stride;
+  const float8 qsc0 = vload8(0, Q_sc + (size_t)row_safe * Q_HEADS + h0) * SSCALE_E;
+  const float8 qsc1 = vload8(0, Q_sc + (size_t)row_safe * Q_HEADS + h0 + 8u) * SSCALE_E;
+#else
   __global const ushort* restrict Q_row = Q + ((size_t)row_safe * Q_HEADS + h0) * HD;
   const int q_w = HD * 2, q_h = GQA, q_p = HD * 2;
+#endif
   const uint last_row = min(pos + row0 + (uint)RPW, depth);
 #if SLIDING
   const int rows_h = RING;
@@ -163,7 +187,19 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
   m[0] = (float8)(-INFINITY); m[1] = (float8)(-INFINITY);
   lsum[0] = (float8)(0.0f);   lsum[1] = (float8)(0.0f);
 
-#if Q_REG
+#if I8_QK
+  short8 qreg[2][4];
+#pragma unroll
+  for (uint kk2 = 0; kk2 < 2u; ++kk2) {
+    ushort qf[32];
+    intel_sub_group_2d_block_read_16b_16r16x2c((__global void*)Q_row, q_w, q_h, q_p, (int2)((int)(32u * kk2), 0), qf);
+#pragma unroll
+    for (uint c = 0; c < 2u; ++c) {
+      qreg[0][2u * kk2 + c] = as_short8(vload8(0, qf + c * 16u));
+      qreg[1][2u * kk2 + c] = as_short8(vload8(0, qf + c * 16u + 8u));
+    }
+  }
+#elif Q_REG
   short8 qreg[2][NDA];
 #pragma unroll
   for (uint kk2 = 0; kk2 < NDA / 2; ++kk2) {
@@ -180,6 +216,64 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
   for (uint t0 = tstart; t0 < last; t0 += KT) {
     const uint kr = KROW(t0);
     float8 sacc[2][HKA];
+#if I8_QK
+    int8 iacc[2][HKA];
+#pragma unroll
+    for (uint rb = 0; rb < 2u; ++rb)
+#pragma unroll
+      for (uint b = 0; b < HKA; ++b) iacc[rb][b] = (int8)(0);
+#pragma unroll
+    for (uint kk = 0; kk < 4u; ++kk) {
+      uint kb[HKA][8];
+#pragma unroll
+      for (uint b = 0; b < HKA; ++b)
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (__global void*)Kc, k_w, rows_h, k_p,
+            (int2)((int)((j * HD + 32u * kk) / 4u), (int)(kr + 16u * (HKA * k + b))), kb[b]);
+      const short8 qa0 = qreg[0][kk];
+      const short8 qa1 = qreg[1][kk];
+#pragma unroll
+      for (uint b = 0; b < HKA; ++b) {
+        const int8 km = as_int8(vload8(0, kb[b]));
+        iacc[0][b] = intel_sub_group_i8_i8_matrix_mad_k32(qa0, km, iacc[0][b]);
+        iacc[1][b] = intel_sub_group_i8_i8_matrix_mad_k32(qa1, km, iacc[1][b]);
+      }
+    }
+    float ksv[HKA];
+#if HKA == 4
+    const uint4 ksu = intel_sub_group_block_read4((__global const uint*)(Ksc_j + t0 + 64u * k));
+    ksv[0] = as_float(ksu.s0); ksv[1] = as_float(ksu.s1); ksv[2] = as_float(ksu.s2); ksv[3] = as_float(ksu.s3);
+#else
+    const uint2 ksu = intel_sub_group_block_read2((__global const uint*)(Ksc_j + t0 + 32u * k));
+    ksv[0] = as_float(ksu.s0); ksv[1] = as_float(ksu.s1);
+#endif
+    const bool full_tile = (t0 + (uint)KT <= pos + row0);
+#pragma unroll
+    for (uint b = 0; b < HKA; ++b) {
+      if (full_tile) {
+        sacc[0][b] = convert_float8(iacc[0][b]) * (qsc0 * ksv[b]);
+        sacc[1][b] = convert_float8(iacc[1][b]) * (qsc1 * ksv[b]);
+      } else {
+        const uint key = t0 + 16u * (HKA * k + b) + l;
+        const bool vis = (key <= p0);
+        sacc[0][b] = vis ? convert_float8(iacc[0][b]) * (qsc0 * ksv[b]) : (float8)(-INFINITY);
+        sacc[1][b] = vis ? convert_float8(iacc[1][b]) * (qsc1 * ksv[b]) : (float8)(-INFINITY);
+      }
+    }
+    float8 lm[2];
+#pragma unroll
+    for (uint rb = 0; rb < 2u; ++rb) {
+      float8 tmax = sacc[rb][0];
+#pragma unroll
+      for (uint b = 1; b < HKA; ++b) tmax = fmax(tmax, sacc[rb][b]);
+      lm[rb].s0 = sub_group_reduce_max(tmax.s0); lm[rb].s1 = sub_group_reduce_max(tmax.s1);
+      lm[rb].s2 = sub_group_reduce_max(tmax.s2); lm[rb].s3 = sub_group_reduce_max(tmax.s3);
+      lm[rb].s4 = sub_group_reduce_max(tmax.s4); lm[rb].s5 = sub_group_reduce_max(tmax.s5);
+      lm[rb].s6 = sub_group_reduce_max(tmax.s6); lm[rb].s7 = sub_group_reduce_max(tmax.s7);
+      if (l == 0u) vstore8(lm[rb], 0, &sm_m[p][k][rb][0]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+#else
 #pragma unroll
     for (uint rb = 0; rb < 2u; ++rb)
 #pragma unroll
@@ -276,6 +370,7 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
       if (l == 0u) vstore8(lm[rb], 0, &sm_m[p][k][rb][0]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+#endif
 
     // Step 2: Online softmax on SG k's HKA key atoms, rescale O[rb][0..3], exchange P + psum through SLM.
     float8 corr[2];

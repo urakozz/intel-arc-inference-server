@@ -1043,6 +1043,11 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     linear(ly.lin[0], H, "q|k|v|g");
     void* k_ptr = slot_k(l, cur_slot_);
     void* v_ptr = slot_v(l, cur_slot_);
+    void* const q_sc_ptr = static_cast<char*>(pf_q_->ptr()) + size_t(kPfC) * d_.q_n();
+    const uint32_t depth = pos + C;
+    const uint32_t ksc_stride = (depth + 127u) & ~127u;
+    void* const k_sc_ptr =
+        static_cast<char*>(pf_wk_->ptr()) + ((size_t(max_len_) * d_.kv_n() + 255u) & ~size_t(255u));
     if (use_w4a8 && sl) {
       l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
       ap.group_size(128);
@@ -1054,6 +1059,19 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       ap.arg_ptr(5, v_ptr);
       ap.arg_ptr(6, pf_g_->ptr());
       launch(ap, "attn prep", (2 * d_.q_heads + 2 * d_.kv_heads) / 4, C);
+    } else if (use_w4a8 && !sl) {
+      l0::Kernel& ap = kernel(prep_g, "muse_attn_prep_i8q");
+      ap.group_size(128);
+      ap.arg_ptr(0, ctrl_->ptr());
+      ap.arg_ptr(1, pf_part_->ptr());
+      ap.arg(2, one);
+      ap.arg_ptr(3, slot_kv_so(l, cur_slot_));
+      ap.arg_ptr(4, pf_q_->ptr());
+      ap.arg_ptr(5, q_sc_ptr);
+      ap.arg_ptr(6, k_ptr);
+      ap.arg_ptr(7, v_ptr);
+      ap.arg_ptr(8, pf_g_->ptr());
+      launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
     } else {
       l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
       ap.group_size(128);
@@ -1068,24 +1086,38 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
     }
     if (!sl) {
-      // One-pass widen of this global layer's packed 4-bit K/V [0..pos+C) into reusable bf16 scratch (1 KiB/pos).
-      const uint32_t depth = pos + C;
-      l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
-      wd.group_size(256);
-      wd.arg_ptr(0, k_ptr);
-      wd.arg_ptr(1, v_ptr);
-      wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
-      wd.arg_ptr(3, pf_wk_->ptr());
-      wd.arg_ptr(4, pf_wv_->ptr());
-      wd.arg(5, depth);
-      launch(wd, "kv widen", (depth + 15) / 16, d_.kv_heads, 1);
+      if (use_w4a8) {
+        // One-pass widen of packed 4-bit K -> int8 + coalesced scale (reusing pf_wk_) and V -> bf16 (pf_wv_).
+        l0::Kernel& wd = kernel(prep_g, "muse_kv_widen_i8k");
+        wd.group_size(256);
+        wd.arg_ptr(0, k_ptr);
+        wd.arg_ptr(1, v_ptr);
+        wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
+        wd.arg_ptr(3, pf_wk_->ptr());
+        wd.arg_ptr(4, k_sc_ptr);
+        wd.arg_ptr(5, pf_wv_->ptr());
+        wd.arg(6, depth);
+        wd.arg(7, ksc_stride);
+        launch(wd, "kv widen", (ksc_stride + 15) / 16, d_.kv_heads, 1);
+      } else {
+        // One-pass widen of this global layer's packed 4-bit K/V [0..pos+C) into reusable bf16 scratch (1 KiB/pos).
+        l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
+        wd.group_size(256);
+        wd.arg_ptr(0, k_ptr);
+        wd.arg_ptr(1, v_ptr);
+        wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
+        wd.arg_ptr(3, pf_wk_->ptr());
+        wd.arg_ptr(4, pf_wv_->ptr());
+        wd.arg(5, depth);
+        launch(wd, "kv widen", (depth + 15) / 16, d_.kv_heads, 1);
+      }
     }
     // Global short chunks at deep context split the key range across grid.z into dead pf_part_ scratch (zero extra
     // VRAM); --deterministic stays on the single-pass walk for bit-identical chunk-width invariance.
-    const uint32_t depth = pos + C;
     if (!sl && !deterministic_ && C <= 192u && depth >= 4096u) {
       const uint32_t nsp_tgt = std::clamp(256u / std::max(C, 1u), 2u, 16u);
-      const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
+      const uint32_t align = use_w4a8 ? 128u : 64u;
+      const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + align - 1u) / align * align;
       const uint32_t nsp = (depth + span - 1u) / span;
       const size_t op_bytes = size_t(nsp) * C * d_.q_n() * 4;
       const size_t ml_off = (op_bytes + 255u) & ~size_t(255u);
@@ -1093,14 +1125,18 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       void* ml_ptr = static_cast<char*>(pf_part_->ptr()) + ml_off;
       l0::Kernel& fa = kernel(flash_g_split, "muse_pf_flash_attn");
       fa.group_size(64);
-      fa.arg_ptr(0, pf_q_->ptr());
-      fa.arg_ptr(1, pf_wk_->ptr());
-      fa.arg_ptr(2, pf_wv_->ptr());
-      fa.arg_ptr(3, op_ptr);
-      fa.arg_ptr(4, ml_ptr);
-      fa.arg(5, pos);
-      fa.arg(6, C);
-      fa.arg(7, span);
+      uint32_t ai = 0;
+      fa.arg_ptr(ai++, pf_q_->ptr());
+      if (use_w4a8) fa.arg_ptr(ai++, q_sc_ptr);
+      fa.arg_ptr(ai++, pf_wk_->ptr());
+      if (use_w4a8) fa.arg_ptr(ai++, k_sc_ptr);
+      fa.arg_ptr(ai++, pf_wv_->ptr());
+      fa.arg_ptr(ai++, op_ptr);
+      fa.arg_ptr(ai++, ml_ptr);
+      fa.arg(ai++, pos);
+      fa.arg(ai++, C);
+      fa.arg(ai++, span);
+      if (use_w4a8) fa.arg(ai++, ksc_stride);
       launch(fa, "flash global", (C + 1) / 2, d_.kv_heads, nsp);
       l0::Kernel& mg = kernel(flash_g_split, "muse_pf_attn_merge");
       mg.group_size(d_.head_dim);
@@ -1113,18 +1149,24 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       mg.arg(6, span);
       launch(mg, "flash global", d_.q_heads, C, 1);
     } else {
-      // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): split global layers into 2048-row sub-launches to keep L2 hot.
-      const uint32_t sub_rows = sl ? C : 2048u;
+      // Split global layers into 256-row sub-launches (= 1 full GPU wave of 256 WGs) so every WG walks KV tiles in
+      // lockstep inside L2 (-10% at 128k, -16% at 336k on BF16; -27% / -34% combined with I8 Q*K^T under l0-int8).
+      const uint32_t sub_rows = sl ? C : 256u;
       for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
         const uint32_t rc = std::min(sub_rows, C - r0);
         l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
         fa.group_size(64);
-        fa.arg_ptr(0, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * 2);
-        fa.arg_ptr(1, sl ? k_ptr : pf_wk_->ptr());
-        fa.arg_ptr(2, sl ? v_ptr : pf_wv_->ptr());
-        fa.arg_ptr(3, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2);
-        fa.arg(4, pos + r0);
-        fa.arg(5, rc);
+        uint32_t ai = 0;
+        const bool i8qk = !sl && use_w4a8;
+        fa.arg_ptr(ai++, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * (i8qk ? 1u : 2u));
+        if (i8qk) fa.arg_ptr(ai++, static_cast<char*>(q_sc_ptr) + size_t(r0) * d_.q_heads * 4u);
+        fa.arg_ptr(ai++, sl ? k_ptr : pf_wk_->ptr());
+        if (i8qk) fa.arg_ptr(ai++, k_sc_ptr);
+        fa.arg_ptr(ai++, sl ? v_ptr : pf_wv_->ptr());
+        fa.arg_ptr(ai++, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2);
+        fa.arg(ai++, pos + r0);
+        fa.arg(ai++, rc);
+        if (i8qk) fa.arg(ai++, ksc_stride);
         launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, d_.kv_heads, 1);
       }
     }

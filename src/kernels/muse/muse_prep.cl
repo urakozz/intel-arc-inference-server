@@ -488,6 +488,101 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
 #endif
 }
 
+#if WINDOW == 0 && PART_BF16
+// Global prefill attn_prep with fused per-head int8 Q quantization (writes Q_i8 [M][Q_HEADS][128] + Q_sc [M][Q_HEADS],
+// plus identical 4-bit K/V packing and gate copy; zero extra launches or VRAM).
+__attribute__((reqd_work_group_size(HD, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void muse_attn_prep_i8q(__global const uint* restrict ctrl, __global const PART_T* restrict part, uint ns,
+                                 __global uint* restrict kv_so, __global char* restrict q_i8,
+                                 __global float* restrict q_sc, __global uint* restrict kc,
+                                 __global uint* restrict vc, __global ushort* restrict g) {
+  __local float t[HD];
+  __local uint qc[HD];
+  const uint w = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
+  if (m >= min(ctrl[CTRL_NACT], (uint)M)) return;
+  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
+  const uint pos = kv_stride ? ctrl[CTRL_ROW_POS + m] : (ctrl[CTRL_POS] + m);
+  const uint slot = kv_stride ? ctrl[CTRL_ROW_SLOT + m] : 0u;
+  if (w >= Q_HEADS + 2 * KV_HEADS) {
+    const uint n = Q_N + 2 * KV_N + (w - Q_HEADS - 2 * KV_HEADS) * HD + d;
+    g[(size_t)m * Q_N + n - Q_N - 2 * KV_N] = rne_bf16(lin_out(part, ns, QKVG_N, m, n));
+    return;
+  }
+  const bool is_q = w < Q_HEADS, is_k = !is_q && w < Q_HEADS + KV_HEADS;
+  const uint col = is_q ? w * HD : is_k ? Q_N + (w - Q_HEADS) * HD : Q_N + KV_N + (w - Q_HEADS - KV_HEADS) * HD;
+  float x = lin_out(part, ns, QKVG_N, m, col + d);
+  if (!(is_q || is_k)) {
+    t[d] = x;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  } else {
+    t[d] = x * x;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (d < 64u) t[d] += t[d + 64u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (d < 32u) t[d] += t[d + 32u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_sub_group_id() == 0) {
+      float r = t[d];
+      for (uint s = 16; s > 0; s >>= 1) r += intel_sub_group_shuffle_down(r, r, s);
+      if (d == 0) t[0] = r;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float rstd = 1.0f / sqrt(t[0] / (float)HD + RMS_EPS);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    x = rf(x * rstd);
+    if (is_q) x = rf(x * QK_SCALE);
+    t[d] = x;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (is_q) {
+    const float sg_am = sub_group_reduce_max(fabs(x));
+    if (get_sub_group_local_id() == 0u) t[get_sub_group_id()] = sg_am;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float am = fmax(fmax(t[0], t[1]), fmax(t[2], t[3]));
+    const float sc = fmax(am * (1.0f / 127.0f), 0x1p-24f);
+    if (d == 0u) q_sc[(size_t)m * Q_HEADS + w] = sc;
+    q_i8[((size_t)m * Q_HEADS + w) * HD + d] = (char)clamp(rint(x / sc), -127.0f, 127.0f);
+    return;
+  }
+  const uint j = is_k ? (d % 64u) / 16u : d / 32u;
+  float lo = INFINITY, hi = -INFINITY;
+  for (uint e = 0; e < 32u; ++e) {
+    const uint dd = is_k ? (e < 16u ? 16u * j + e : 64u + 16u * j + e - 16u) : 32u * j + e;
+    lo = fmin(lo, t[dd]);
+    hi = fmax(hi, t[dd]);
+  }
+  float span = hi - lo;
+  if (!(span > 0.0f)) span = fabs(hi);
+  half hs, ho;
+  vstore_half_rte(fmax(span * (1.0f / 15.0f), 0x1p-24f), 0, &hs);
+  const float s = vload_half(0, &hs);
+  vstore_half_rte(lo / s, 0, &ho);
+  const float o = vload_half(0, &ho);
+  qc[d] = (uint)clamp(rint(x / s - o), 0.0f, 15.0f);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const size_t row = (size_t)slot * kv_stride + pos;
+  const size_t kh = is_k ? (w - Q_HEADS) : (w - Q_HEADS - KV_HEADS);
+  if (d < 16u) {
+    const uint b = d * 8u;
+    const uint packed =
+        qc[b] | (qc[b + 1u] << 4) | (qc[b + 2u] << 8) | (qc[b + 3u] << 12) |
+        (qc[b + 4u] << 16) | (qc[b + 5u] << 20) | (qc[b + 6u] << 24) | (qc[b + 7u] << 28);
+    if (is_k)
+      kc[(row * KV_HEADS + kh) * 16u + d] = packed;
+    else
+      vc[(row * KV_HEADS + kh) * 16u + d] = packed;
+  }
+  if (is_k) {
+    if (d < 64u && (d & 15u) == 0u)
+      kv_so[(row * KV_HEADS + kh) * 8u + (d >> 4)] = (uint)as_ushort(hs) | ((uint)as_ushort(ho) << 16);
+  } else {
+    if ((d & 31u) == 0u)
+      kv_so[(row * KV_HEADS + kh) * 8u + 4u + (d >> 5)] = (uint)as_ushort(hs) | ((uint)as_ushort(ho) << 16);
+  }
+}
+#endif
+
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_gate_q(__global const ushort* restrict o, __global const ushort* restrict g,
@@ -1011,6 +1106,63 @@ __kernel void muse_kv_widen(__global const uint* restrict kc, __global const uin
 #pragma unroll
   for (uint i = 0; i < 8u; ++i) vo8[i] = rne_bf16(((float)((vw >> (4u * i)) & 0xFu) + vo) * vs);
   vstore8(vload8(0, vo8), 0, wv + base * HD + l * 8u);
+}
+
+// One-pass widen of packed 4-bit global K -> int8 [depth][KV_HEADS][128] + coalesced scale [KV_HEADS][ksc_stride]
+// (half the K footprint/bandwidth, feeding i8 x i8 k32 Q*K^T) and packed 4-bit V -> bf16 [depth][KV_HEADS][128].
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void muse_kv_widen_i8k(__global const uint* restrict kc, __global const uint* restrict vc,
+                                __global const uint* restrict kv_so, __global uint2* restrict wk_i8,
+                                __global float* restrict wk_sc, __global uint4* restrict wv,
+                                uint depth, uint ksc_stride) {
+  __local float sm_sc[16];
+  const uint sg = get_sub_group_id(), l = get_sub_group_local_id();
+  const uint row0 = get_group_id(0) * 16u;
+  const uint row = row0 + sg;
+  const uint j = get_group_id(1);
+  if (row < depth) {
+    const size_t base = (size_t)row * KV_HEADS + j;
+    const uint kw = kc[base * 16u + l];
+    const uint kso = kv_so[base * 8u + ((l >> 1) & 3u)];
+    const float ks = (float)as_half((ushort)(kso & 0xFFFFu)), ko = (float)as_half((ushort)(kso >> 16));
+    float kf[8];
+    float am = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+      kf[i] = ((float)((kw >> (4u * i)) & 0xFu) + ko) * ks;
+      am = fmax(am, fabs(kf[i]));
+    }
+    const float sc = fmax(sub_group_reduce_max(am) * (1.0f / 127.0f), 0x1p-24f);
+    const float inv = 1.0f / sc;
+    if (l == 0u) sm_sc[sg] = sc;
+    char8 ki8 = (char8)((char)clamp(rint(kf[0] * inv), -127.0f, 127.0f),
+                        (char)clamp(rint(kf[1] * inv), -127.0f, 127.0f),
+                        (char)clamp(rint(kf[2] * inv), -127.0f, 127.0f),
+                        (char)clamp(rint(kf[3] * inv), -127.0f, 127.0f),
+                        (char)clamp(rint(kf[4] * inv), -127.0f, 127.0f),
+                        (char)clamp(rint(kf[5] * inv), -127.0f, 127.0f),
+                        (char)clamp(rint(kf[6] * inv), -127.0f, 127.0f),
+                        (char)clamp(rint(kf[7] * inv), -127.0f, 127.0f));
+    wk_i8[base * 16u + l] = as_uint2(ki8);
+
+    const uint vw = vc[base * 16u + l];
+    const uint vso = kv_so[base * 8u + 4u + (l >> 2)];
+    const float vs = (float)as_half((ushort)(vso & 0xFFFFu)), vo = (float)as_half((ushort)(vso >> 16));
+    ushort8 vo8 = (ushort8)(rne_bf16(((float)((vw >> 0u) & 0xFu) + vo) * vs),
+                            rne_bf16(((float)((vw >> 4u) & 0xFu) + vo) * vs),
+                            rne_bf16(((float)((vw >> 8u) & 0xFu) + vo) * vs),
+                            rne_bf16(((float)((vw >> 12u) & 0xFu) + vo) * vs),
+                            rne_bf16(((float)((vw >> 16u) & 0xFu) + vo) * vs),
+                            rne_bf16(((float)((vw >> 20u) & 0xFu) + vo) * vs),
+                            rne_bf16(((float)((vw >> 24u) & 0xFu) + vo) * vs),
+                            rne_bf16(((float)((vw >> 28u) & 0xFu) + vo) * vs));
+    wv[base * 16u + l] = as_uint4(vo8);
+  } else if (l == 0u) {
+    sm_sc[sg] = 0.0f;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0u && row0 + l < ksc_stride) wk_sc[(size_t)j * ksc_stride + row0 + l] = sm_sc[l];
 }
 #endif
 #endif
