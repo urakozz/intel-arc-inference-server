@@ -75,16 +75,20 @@ l0::Kernel& MuseEngine::kernel(const std::string& bin, const char* entry) {
 }
 
 MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps, bool pf_w4a8,
-                       bool deterministic)
+                       bool deterministic, uint32_t max_num_seqs)
     : ctx_(ctx),
       q_(ctx),
       fence_(q_),
       imm_(l0::CmdList::immediate(ctx)),
       d_(model::muse15_desc(common::json::parse(slurp(snapshot + "/config.json")))),
       max_len_(max_len),
+      seqs_(max_num_seqs),
+      slots_(max_num_seqs),
       pf_w4a8_(pf_w4a8),
       deterministic_(deterministic),
       list_(l0::CmdList::regular(ctx)) {
+  if (seqs_ == 0 || seqs_ > kMaxSeqs)
+    throw std::invalid_argument("muse: max_num_seqs must be in 1.." + std::to_string(kMaxSeqs));
   const auto load_t0 = std::chrono::steady_clock::now();
   const std::string dir = snapshot.ends_with("/") ? snapshot : snapshot + "/";
   if (std::filesystem::exists(dir + "qat_quantization_spec.json"))
@@ -266,14 +270,14 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
     repack_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
     dma.submit(slot, std::move(ops));
     if (d_.is_sliding(l)) {
-      L.k = up(nullptr, size_t(kRing) * d_.kv_n() * 2);
-      L.v = up(nullptr, size_t(kRing) * d_.kv_n() * 2);
+      L.k = up(nullptr, size_t(seqs_) * kRing * d_.kv_n() * 2);
+      L.v = up(nullptr, size_t(seqs_) * kRing * d_.kv_n() * 2);
     } else {
-      // Packed 4-bit global K/V (320 B/pos): K, V u32 [max_len][kv_heads][16],
-      // kv_so u32 [max_len][kv_heads][8] (4 K + 4 V packed f16 {scale, offset}).
-      L.k = up(nullptr, size_t(max_len) * d_.kv_heads * 16 * 4);
-      L.v = up(nullptr, size_t(max_len) * d_.kv_heads * 16 * 4);
-      L.kv_so = up(nullptr, size_t(max_len) * d_.kv_heads * 8 * 4);
+      // Packed 4-bit global K/V (320 B/pos): K, V u32 [seqs][max_len][kv_heads][16],
+      // kv_so u32 [seqs][max_len][kv_heads][8] (4 K + 4 V packed f16 {scale, offset}).
+      L.k = up(nullptr, size_t(seqs_) * max_len * d_.kv_heads * 16 * 4);
+      L.v = up(nullptr, size_t(seqs_) * max_len * d_.kv_heads * 16 * 4);
+      L.kv_so = up(nullptr, size_t(seqs_) * max_len * d_.kv_heads * 8 * 4);
     }
   }
   {
@@ -393,8 +397,12 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   const auto fin0 = std::chrono::steady_clock::now();
   dma.finish();
   const double fin_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fin0).count();
-  kv_dirty_pos_ = max_len_;
-  reset();
+  for (uint32_t s = 0; s < seqs_; ++s) {
+    select_slot(s);
+    cur().kv_dirty_pos = max_len_;
+    reset();
+  }
+  select_slot(0);
   load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
   {
     char buf[640];
@@ -674,7 +682,7 @@ void MuseEngine::attach_drafter(const std::string& draft_snapshot) {
   tv.head_K = head_.K;
   tv.head_N = head_.N;
   tv.mask_row = std::move(mask_row);
-  drafter_ = std::make_unique<MuseDFlash>(ctx_, q_, imm_, dir, tv);
+  drafter_ = std::make_unique<MuseDFlash>(ctx_, q_, imm_, dir, tv, seqs_);
   vram_used_ += drafter_->device_bytes();
   // Record dedicated M=1 step list with tap copies and clear cached verify lists so tap copies are included.
   verify_lists_.clear();
@@ -682,119 +690,226 @@ void MuseEngine::attach_drafter(const std::string& draft_snapshot) {
   record(*tap_list_, nullptr);
 }
 
+void MuseEngine::select_slot(uint32_t slot) {
+  if (slot >= seqs_) throw std::out_of_range("muse: slot out of range");
+  cur_slot_ = slot;
+  if (drafter_) drafter_->select_slot(slot);
+}
+
+void* MuseEngine::slot_k(uint32_t l, uint32_t s) const {
+  const Layer& ly = layers_[l];
+  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * d_.kv_n() * 2
+                                      : size_t(s) * max_len_ * d_.kv_heads * 16 * 4;
+  return static_cast<uint8_t*>(ly.k->ptr()) + off;
+}
+
+void* MuseEngine::slot_v(uint32_t l, uint32_t s) const {
+  const Layer& ly = layers_[l];
+  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * d_.kv_n() * 2
+                                      : size_t(s) * max_len_ * d_.kv_heads * 16 * 4;
+  return static_cast<uint8_t*>(ly.v->ptr()) + off;
+}
+
+void* MuseEngine::slot_kv_so(uint32_t l, uint32_t s) const {
+  const Layer& ly = layers_[l];
+  return static_cast<uint8_t*>(ly.kv_so->ptr()) + size_t(s) * max_len_ * d_.kv_heads * 8 * 4;
+}
+
+l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M) {
+  ensure_verify_scratch();
+  auto it = verify_lists_.find(M);
+  if (it != verify_lists_.end()) return it->second;
+  l0::CmdList L = l0::CmdList::regular(ctx_);
+  const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),          verify_bufs_->part->ptr(),
+                  verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),           verify_bufs_->attn_acc->ptr(),
+                  verify_bufs_->attn_ms->ptr(),  verify_bufs_->attn_out->ptr(),    verify_bufs_->logits->ptr(),
+                  verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
+                  verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
+                  verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
+  record_rows(L, M, b, nullptr);
+  return verify_lists_.emplace(M, std::move(L)).first->second;
+}
+
 const dflash::DFlashDraftOut& MuseEngine::propose(uint32_t anchor, uint32_t k, float temperature, uint64_t seed) {
   if (!drafter_) throw std::runtime_error("muse: propose called without attached drafter");
-  return drafter_->draft(anchor, pos_, k, temperature, seed);
+  return drafter_->draft(anchor, cur().pos, k, temperature, seed);
 }
 
 void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float>& logits_out) {
   const uint32_t n = uint32_t(ids.size());
   if (n == 0 || n > 16) throw std::invalid_argument("muse: verify expects 1..16 ids");
-  if (pos_ + n > max_len_) throw std::out_of_range("muse: verify past max_len");
+  if (cur().pos + n > max_len_) throw std::out_of_range("muse: verify past max_len");
   logits_out.resize(size_t(n) * d_.vocab);
-  spec_verified_n_ = n;
+  cur().spec_verified_n = n;
   if (n == 1) {
     Control c{};
-    c.pos = pos_;
+    c.pos = cur().pos;
     c.n_active = 1;
     c.cur_token[0] = ids[0];
+    if (seqs_ > 1) {
+      c.deep_cur[0] = cur().pos;
+      c.deep_cur[16] = cur_slot_;
+      c.deep_cur[32] = max_len_;
+    }
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
     q_.execute(tap_list_ ? *tap_list_ : list_, &fence_);
     fence_.wait();
     read_logits(logits_out);
-    kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_ + 1);
+    cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + 1);
     return;
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  ensure_verify_scratch();
-  auto it = verify_lists_.find(M);
-  if (it == verify_lists_.end()) {
-    l0::CmdList L = l0::CmdList::regular(ctx_);
-    const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),          verify_bufs_->part->ptr(),
-                    verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),           verify_bufs_->attn_acc->ptr(),
-                    verify_bufs_->attn_ms->ptr(),  verify_bufs_->attn_out->ptr(),    verify_bufs_->logits->ptr(),
-                    verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
-                    verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
-                    verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
-    record_rows(L, M, b, nullptr);
-    it = verify_lists_.emplace(M, std::move(L)).first;
-  }
+  l0::CmdList& vl = ensure_verify_list(M);
   Control c{};
-  c.pos = pos_;
+  c.pos = cur().pos;
   c.n_active = n;
   uint32_t* tok_dst = M > 8 ? c.wide_cur : c.cur_token;
   for (uint32_t i = 0; i < n; ++i) tok_dst[i] = ids[i];
   for (uint32_t i = n; i < M; ++i) tok_dst[i] = ids[0];
+  if (seqs_ > 1) {
+    for (uint32_t i = 0; i < n; ++i) {
+      c.deep_cur[i] = cur().pos + i;
+      c.deep_cur[16 + i] = cur_slot_;
+    }
+    for (uint32_t i = n; i < M; ++i) {
+      c.deep_cur[i] = cur().pos;
+      c.deep_cur[16 + i] = cur_slot_;
+    }
+    c.deep_cur[32] = max_len_;
+  }
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-  q_.execute(it->second, &fence_);
+  q_.execute(vl, &fence_);
   fence_.wait();
   imm_.copy(logits_out.data(), verify_bufs_->logits->ptr(), size_t(n) * d_.vocab * sizeof(float));
-  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_ + n);
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + n);
 }
 
 std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>& ids) {
   const uint32_t n = uint32_t(ids.size());
   if (n == 0 || n > 16) throw std::invalid_argument("muse: verify expects 1..16 ids");
-  if (pos_ + n > max_len_) throw std::out_of_range("muse: verify past max_len");
-  spec_verified_n_ = n;
+  if (cur().pos + n > max_len_) throw std::out_of_range("muse: verify past max_len");
+  cur().spec_verified_n = n;
   if (n == 1) {
     Control c{};
-    c.pos = pos_;
+    c.pos = cur().pos;
     c.n_active = 1;
     c.cur_token[0] = ids[0];
+    if (seqs_ > 1) {
+      c.deep_cur[0] = cur().pos;
+      c.deep_cur[16] = cur_slot_;
+      c.deep_cur[32] = max_len_;
+    }
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
     q_.execute(tap_list_ ? *tap_list_ : list_, &fence_);
     fence_.wait();
     imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
-    kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_ + 1);
+    cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + 1);
     return {c.out_token[0]};
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  ensure_verify_scratch();
-  auto it = verify_lists_.find(M);
-  if (it == verify_lists_.end()) {
-    l0::CmdList L = l0::CmdList::regular(ctx_);
-    const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),          verify_bufs_->part->ptr(),
-                    verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),           verify_bufs_->attn_acc->ptr(),
-                    verify_bufs_->attn_ms->ptr(),  verify_bufs_->attn_out->ptr(),    verify_bufs_->logits->ptr(),
-                    verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
-                    verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
-                    verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
-    record_rows(L, M, b, nullptr);
-    it = verify_lists_.emplace(M, std::move(L)).first;
-  }
+  l0::CmdList& vl = ensure_verify_list(M);
   Control c{};
-  c.pos = pos_;
+  c.pos = cur().pos;
   c.n_active = n;
   uint32_t* tok_dst = M > 8 ? c.wide_cur : c.cur_token;
   for (uint32_t i = 0; i < n; ++i) tok_dst[i] = ids[i];
   for (uint32_t i = n; i < M; ++i) tok_dst[i] = ids[0];
+  if (seqs_ > 1) {
+    for (uint32_t i = 0; i < n; ++i) {
+      c.deep_cur[i] = cur().pos + i;
+      c.deep_cur[16 + i] = cur_slot_;
+    }
+    for (uint32_t i = n; i < M; ++i) {
+      c.deep_cur[i] = cur().pos;
+      c.deep_cur[16 + i] = cur_slot_;
+    }
+    c.deep_cur[32] = max_len_;
+  }
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-  q_.execute(it->second, &fence_);
+  q_.execute(vl, &fence_);
   fence_.wait();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
-  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_ + n);
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + n);
   const uint32_t* out_src = M > 8 ? c.wide_out : c.out_token;
   return std::vector<uint32_t>(out_src, out_src + n);
 }
 
 void MuseEngine::commit_spec(uint32_t keep_n) {
-  if (keep_n == 0 || keep_n > spec_verified_n_)
+  if (keep_n == 0 || keep_n > cur().spec_verified_n)
     throw std::invalid_argument("muse: commit_spec keep_n out of range");
-  if (drafter_) drafter_->project_commit(pos_, keep_n);
-  pos_ += keep_n;
-  spec_verified_n_ = 0;
+  if (drafter_) drafter_->project_commit(cur().pos, keep_n);
+  cur().pos += keep_n;
+  cur().spec_verified_n = 0;
   Control c{};
-  c.pos = pos_;
+  c.pos = cur().pos;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+}
+
+std::vector<uint32_t> MuseEngine::verify_rows(const std::vector<RowRun>& runs, std::vector<float>* logits_out) {
+  uint32_t total = 0;
+  for (const RowRun& r : runs) {
+    if (r.slot >= seqs_) throw std::out_of_range("muse: verify_rows slot out of range");
+    if (r.ids.empty()) throw std::invalid_argument("muse: verify_rows empty run");
+    if (slots_[r.slot].pos + uint32_t(r.ids.size()) > max_len_)
+      throw std::out_of_range("muse: verify_rows past max_len");
+    total += uint32_t(r.ids.size());
+  }
+  if (total == 0 || total > 16) throw std::invalid_argument("muse: verify_rows expects 1..16 total rows");
+  uint32_t M = 2;
+  while (M < total) M <<= 1;
+  l0::CmdList& vl = ensure_verify_list(M);
+  Control c{};
+  c.n_active = total;
+  uint32_t* tok_dst = M > 8 ? c.wide_cur : c.cur_token;
+  uint32_t row = 0;
+  for (const RowRun& r : runs) {
+    SlotState& st = slots_[r.slot];
+    for (uint32_t j = 0; j < uint32_t(r.ids.size()); ++j, ++row) {
+      tok_dst[row] = r.ids[j];
+      c.deep_cur[row] = st.pos + j;
+      c.deep_cur[16 + row] = r.slot;
+    }
+    st.kv_dirty_pos = std::max(st.kv_dirty_pos, st.pos + uint32_t(r.ids.size()));
+    st.spec_verified_n = uint32_t(r.ids.size());
+  }
+  for (uint32_t i = total; i < M; ++i) {
+    tok_dst[i] = tok_dst[0];
+    c.deep_cur[i] = c.deep_cur[0];
+    c.deep_cur[16 + i] = c.deep_cur[16];
+  }
+  c.deep_cur[32] = max_len_;
+  imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+  q_.execute(vl, &fence_);
+  fence_.wait();
+  imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
+  if (logits_out) {
+    logits_out->resize(size_t(total) * d_.vocab);
+    imm_.copy(logits_out->data(), verify_bufs_->logits->ptr(), size_t(total) * d_.vocab * sizeof(float));
+  }
+  const uint32_t* out_src = M > 8 ? c.wide_out : c.out_token;
+  return std::vector<uint32_t>(out_src, out_src + total);
+}
+
+void MuseEngine::commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off) {
+  if (slot >= seqs_) throw std::out_of_range("muse: commit_slot slot out of range");
+  SlotState& st = slots_[slot];
+  if (keep_n == 0 || (st.spec_verified_n > 0 && keep_n > st.spec_verified_n))
+    throw std::invalid_argument("muse: commit_slot keep_n out of range");
+  if (drafter_) {
+    drafter_->select_slot(slot);
+    drafter_->project_commit(st.pos, keep_n, row_off);
+    drafter_->select_slot(cur_slot_);
+  }
+  st.pos += keep_n;
+  st.spec_verified_n = 0;
 }
 
 void MuseEngine::set_media(std::shared_ptr<const PromptMedia> m) {
   if (m && (!m->pos.empty() || m->shift != 0))
     throw std::invalid_argument("muse: PromptMedia must carry 1D image rows only (no M-RoPE positions)");
-  media_ = std::move(m);
+  cur().media = std::move(m);
 }
 
 void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof,
@@ -910,6 +1025,8 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     Layer& ly = layers_[l];
     const bool sl = d_.is_sliding(l);
     linear(ly.lin[0], H, "q|k|v|g");
+    void* k_ptr = slot_k(l, cur_slot_);
+    void* v_ptr = slot_v(l, cur_slot_);
     if (use_w4a8 && sl) {
       l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
       ap.group_size(128);
@@ -917,8 +1034,8 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       ap.arg_ptr(1, pf_part_->ptr());
       ap.arg_ptr(2, rope_->ptr());
       ap.arg_ptr(3, pf_q_->ptr());
-      ap.arg_ptr(4, ly.k->ptr());
-      ap.arg_ptr(5, ly.v->ptr());
+      ap.arg_ptr(4, k_ptr);
+      ap.arg_ptr(5, v_ptr);
       ap.arg_ptr(6, pf_g_->ptr());
       launch(ap, "attn prep", (2 * d_.q_heads + 2 * d_.kv_heads) / 4, C);
     } else {
@@ -927,10 +1044,10 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       ap.arg_ptr(0, ctrl_->ptr());
       ap.arg_ptr(1, pf_part_->ptr());
       ap.arg(2, one);
-      ap.arg_ptr(3, sl ? rope_->ptr() : ly.kv_so->ptr());
+      ap.arg_ptr(3, sl ? rope_->ptr() : slot_kv_so(l, cur_slot_));
       ap.arg_ptr(4, pf_q_->ptr());
-      ap.arg_ptr(5, ly.k->ptr());
-      ap.arg_ptr(6, ly.v->ptr());
+      ap.arg_ptr(5, k_ptr);
+      ap.arg_ptr(6, v_ptr);
       ap.arg_ptr(7, pf_g_->ptr());
       launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
     }
@@ -939,9 +1056,9 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       const uint32_t depth = pos + C;
       l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
       wd.group_size(256);
-      wd.arg_ptr(0, ly.k->ptr());
-      wd.arg_ptr(1, ly.v->ptr());
-      wd.arg_ptr(2, ly.kv_so->ptr());
+      wd.arg_ptr(0, k_ptr);
+      wd.arg_ptr(1, v_ptr);
+      wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
       wd.arg_ptr(3, pf_wk_->ptr());
       wd.arg_ptr(4, pf_wv_->ptr());
       wd.arg(5, depth);
@@ -987,8 +1104,8 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
         l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
         fa.group_size(64);
         fa.arg_ptr(0, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * 2);
-        fa.arg_ptr(1, sl ? ly.k->ptr() : pf_wk_->ptr());
-        fa.arg_ptr(2, sl ? ly.v->ptr() : pf_wv_->ptr());
+        fa.arg_ptr(1, sl ? k_ptr : pf_wk_->ptr());
+        fa.arg_ptr(2, sl ? v_ptr : pf_wv_->ptr());
         fa.arg_ptr(3, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2);
         fa.arg(4, pos + r0);
         fa.arg(5, rc);
@@ -1080,7 +1197,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
 uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
                              std::map<std::string, double>* profile, uint32_t chunk_rows) {
   const uint32_t P = uint32_t(ids.size());
-  const uint32_t start = pos_;
+  const uint32_t start = cur().pos;
   const uint32_t end = start + P;
   if (P == 0 || end > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
   const uint32_t chunk_limit = std::clamp(chunk_rows ? chunk_rows : kPfC, 1u, kPfC);
@@ -1155,9 +1272,10 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
     c.n_active = C;
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
     std::vector<MediaSlice> media_slices;
-    if (media_ && !media_->rows.empty()) {
+    const auto& media = cur().media;
+    if (media && !media->rows.empty()) {
       size_t total_bytes = 0;
-      for (const PromptMedia::Rows& img : media_->rows) {
+      for (const PromptMedia::Rows& img : media->rows) {
         if (img.bf16.size() % d_.hidden != 0)
           throw std::invalid_argument("muse: image feature buffer is not a multiple of hidden_size");
         const uint32_t img_rows = uint32_t(img.bf16.size() / d_.hidden);
@@ -1173,7 +1291,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
         if (!media_stage_ || media_stage_->size() < total_bytes)
           media_stage_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, total_bytes);
         size_t idx = 0;
-        for (const PromptMedia::Rows& img : media_->rows) {
+        for (const PromptMedia::Rows& img : media->rows) {
           const uint32_t img_rows = uint32_t(img.bf16.size() / d_.hidden);
           const uint32_t a = std::max(c0, img.at);
           const uint32_t b = std::min(c0 + C, img.at + img_rows);
@@ -1212,10 +1330,10 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
     if (drafter_ && tap_rows > 0) drafter_->project_prefill(c0 + tap_row0, tap_rows);
     if (prof)
       for (size_t i = 0; i < prof->ev.size(); ++i) (*profile)[prof->fam[i]] += prof->ev[i].duration_us();
-    pos_ = c0 + C;
-    kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
-    if (block_hook_ && pos_ < end && runtime::prefill_hook_point(pos_, end, kBlock, grid_on))
-      block_hook_(pos_, pos_ % kBlock == 0);
+    cur().pos = c0 + C;
+    cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos);
+    if (block_hook_ && cur().pos < end && runtime::prefill_hook_point(cur().pos, end, kBlock, grid_on))
+      block_hook_(cur().pos, cur().pos % kBlock == 0);
   }
   // the last row's head: its activation row through lm_head, the cap and argmax (which leaves pos = end and the id)
   Control c{};
@@ -1245,32 +1363,31 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
   fence_.wait();
   if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
-  head_id_ = c.out_token[0];
-  pos_ = end;
-  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
+  cur().head_id = c.out_token[0];
+  cur().pos = end;
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos);
   if (block_hook_) block_hook_(end, end % kBlock == 0);
-  return head_id_;
+  return cur().head_id;
 }
 
 void MuseEngine::reset() {
   Control c{};
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   const size_t ring_bytes = size_t(kRing) * d_.kv_n() * 2;
-  const uint32_t g_rows = std::min(kv_dirty_pos_, max_len_);
+  const uint32_t g_rows = std::min(cur().kv_dirty_pos, max_len_);
   for (uint32_t l = 0; l < d_.layers; ++l) {
-    Layer& ly = layers_[l];
     if (d_.is_sliding(l)) {
-      imm_.fill(ly.k->ptr(), 0u, ring_bytes);
-      imm_.fill(ly.v->ptr(), 0u, ring_bytes);
+      imm_.fill(slot_k(l, cur_slot_), 0u, ring_bytes);
+      imm_.fill(slot_v(l, cur_slot_), 0u, ring_bytes);
     } else if (g_rows > 0) {
-      imm_.fill(ly.k->ptr(), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
-      imm_.fill(ly.v->ptr(), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
-      imm_.fill(ly.kv_so->ptr(), 0u, size_t(g_rows) * d_.kv_heads * 8 * 4);
+      imm_.fill(slot_k(l, cur_slot_), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
+      imm_.fill(slot_v(l, cur_slot_), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
+      imm_.fill(slot_kv_so(l, cur_slot_), 0u, size_t(g_rows) * d_.kv_heads * 8 * 4);
     }
   }
-  pos_ = 0;
-  kv_dirty_pos_ = 0;
-  spec_verified_n_ = 0;
+  cur().pos = 0;
+  cur().kv_dirty_pos = 0;
+  cur().spec_verified_n = 0;
   if (drafter_) drafter_->reset();
 }
 
@@ -1287,19 +1404,18 @@ void MuseEngine::save_state(void* host) {
   auto* dst = static_cast<uint8_t*>(host);
   const size_t row_bytes = size_t(d_.kv_n()) * 2;
   const size_t layer_half = size_t(kRingKeep) * row_bytes;
-  const uint32_t keep = std::min(pos_, kRingKeep);
-  const uint32_t p0 = pos_ - keep;
+  const uint32_t keep = std::min(cur().pos, kRingKeep);
+  const uint32_t p0 = cur().pos - keep;
   const size_t pad_bytes = size_t(kRingKeep - keep) * row_bytes;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (!d_.is_sliding(l)) continue;
-    const Layer& ly = layers_[l];
-    for (const auto* buf : {ly.k.get(), ly.v.get()}) {
+    for (const void* buf : {slot_k(l, cur_slot_), slot_v(l, cur_slot_)}) {
       if (pad_bytes) std::memset(dst, 0, pad_bytes);
       if (keep > 0) {
         const uint32_t s0 = p0 % kRing;
         const uint32_t first = std::min(keep, kRing - s0);
         const uint32_t second = keep - first;
-        const auto* src = static_cast<const uint8_t*>(buf->ptr());
+        const auto* src = static_cast<const uint8_t*>(buf);
         imm_.copy(dst + pad_bytes, src + size_t(s0) * row_bytes, size_t(first) * row_bytes);
         if (second > 0) imm_.copy(dst + pad_bytes + size_t(first) * row_bytes, src, size_t(second) * row_bytes);
       }
@@ -1322,14 +1438,13 @@ void MuseEngine::load_state(const void* host, uint32_t pos) {
   const size_t pad_bytes = size_t(kRingKeep - keep) * row_bytes;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (!d_.is_sliding(l)) continue;
-    Layer& ly = layers_[l];
-    for (auto* buf : {ly.k.get(), ly.v.get()}) {
-      imm_.fill(buf->ptr(), 0u, ring_bytes);
+    for (void* buf : {slot_k(l, cur_slot_), slot_v(l, cur_slot_)}) {
+      imm_.fill(buf, 0u, ring_bytes);
       if (keep > 0) {
         const uint32_t s0 = p0 % kRing;
         const uint32_t first = std::min(keep, kRing - s0);
         const uint32_t second = keep - first;
-        auto* dst = static_cast<uint8_t*>(buf->ptr());
+        auto* dst = static_cast<uint8_t*>(buf);
         imm_.copy(dst + size_t(s0) * row_bytes, src + pad_bytes, size_t(first) * row_bytes);
         if (second > 0) imm_.copy(dst, src + pad_bytes + size_t(first) * row_bytes, size_t(second) * row_bytes);
       }
@@ -1340,9 +1455,9 @@ void MuseEngine::load_state(const void* host, uint32_t pos) {
   Control c{};
   c.pos = pos;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-  pos_ = pos;
-  spec_verified_n_ = 0;
-  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos);
+  cur().pos = pos;
+  cur().spec_verified_n = 0;
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, pos);
 }
 
 void MuseEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
@@ -1354,12 +1469,12 @@ void MuseEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   const size_t so_row = size_t(d_.kv_heads) * 8 * 4;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (d_.is_sliding(l)) continue;
-    const Layer& ly = layers_[l];
-    imm_.copy(dst, static_cast<const uint8_t*>(ly.k->ptr()) + size_t(begin) * k_row, size_t(count) * k_row);
+    imm_.copy(dst, static_cast<const uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
     dst += size_t(count) * k_row;
-    imm_.copy(dst, static_cast<const uint8_t*>(ly.v->ptr()) + size_t(begin) * k_row, size_t(count) * k_row);
+    imm_.copy(dst, static_cast<const uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
     dst += size_t(count) * k_row;
-    imm_.copy(dst, static_cast<const uint8_t*>(ly.kv_so->ptr()) + size_t(begin) * so_row, size_t(count) * so_row);
+    imm_.copy(dst, static_cast<const uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row,
+              size_t(count) * so_row);
     dst += size_t(count) * so_row;
   }
 }
@@ -1373,15 +1488,14 @@ void MuseEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
   const size_t so_row = size_t(d_.kv_heads) * 8 * 4;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (d_.is_sliding(l)) continue;
-    Layer& ly = layers_[l];
-    imm_.copy(static_cast<uint8_t*>(ly.k->ptr()) + size_t(begin) * k_row, src, size_t(count) * k_row);
+    imm_.copy(static_cast<uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
     src += size_t(count) * k_row;
-    imm_.copy(static_cast<uint8_t*>(ly.v->ptr()) + size_t(begin) * k_row, src, size_t(count) * k_row);
+    imm_.copy(static_cast<uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
     src += size_t(count) * k_row;
-    imm_.copy(static_cast<uint8_t*>(ly.kv_so->ptr()) + size_t(begin) * so_row, src, size_t(count) * so_row);
+    imm_.copy(static_cast<uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row, src, size_t(count) * so_row);
     src += size_t(count) * so_row;
   }
-  kv_dirty_pos_ = std::max(kv_dirty_pos_, end);
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, end);
 }
 
 void MuseEngine::read_linear_device(uint32_t layer, model::MuseLinearId id, std::vector<uint32_t>& codes,
@@ -1407,11 +1521,11 @@ void MuseEngine::read_embed_device(std::vector<uint8_t>& codes, std::vector<uint
 
 void MuseEngine::read_persistent_state(std::vector<uint8_t>& out) {
   const size_t sb = state_bytes();
-  const size_t kb = kv_bytes(pos_);
+  const size_t kb = kv_bytes(cur().pos);
   out.resize(sizeof(Control) + sb + kb);
   imm_.copy(out.data(), ctrl_->ptr(), sizeof(Control));
   save_state(out.data() + sizeof(Control));
-  save_kv(0, pos_, out.data() + sizeof(Control) + sb);
+  save_kv(0, cur().pos, out.data() + sizeof(Control) + sb);
 }
 
 void MuseEngine::poison_scratch() {
@@ -1433,15 +1547,20 @@ uint32_t MuseEngine::step(uint32_t id, uint32_t pos) {
   c.pos = pos;
   c.n_active = 1;
   c.cur_token[0] = id;
+  if (seqs_ > 1) {
+    c.deep_cur[0] = pos;
+    c.deep_cur[16] = cur_slot_;
+    c.deep_cur[32] = max_len_;
+  }
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   q_.execute(tap_list_ ? *tap_list_ : list_, &fence_);
   fence_.wait();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
   if (drafter_) drafter_->project_commit(pos, 1);
-  head_id_ = c.out_token[0];
-  pos_ = pos + 1;
-  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
-  return head_id_;
+  cur().head_id = c.out_token[0];
+  cur().pos = pos + 1;
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos);
+  return cur().head_id;
 }
 
 std::vector<uint32_t> MuseEngine::generate(uint32_t n, double* seconds) {
@@ -1456,8 +1575,8 @@ std::vector<uint32_t> MuseEngine::generate(uint32_t n, double* seconds) {
     imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
     out.push_back(c.out_token[0]);
   }
-  pos_ = c.pos;
-  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
+  cur().pos = c.pos;
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos);
   if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return out;
 }

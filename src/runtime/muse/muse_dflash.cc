@@ -79,14 +79,15 @@ void MuseDFlash::upload_fq4(const std::string&, const std::vector<uint32_t>& cod
 }
 
 MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const std::string& draft_snapshot,
-                       const TargetView& target)
+                       const TargetView& target, uint32_t seqs)
     : ctx_(ctx),
       q_(q),
       imm_(imm),
       target_(target),
-      draft_list_(l0::CmdList::regular(ctx)),
-      project_list_(l0::CmdList::regular(ctx)),
+      seqs_(seqs),
       fence_(q) {
+  if (seqs_ == 0 || seqs_ > kMaxSeqs)
+    throw std::invalid_argument("muse dflash: seqs must be in 1.." + std::to_string(kMaxSeqs));
   const auto t0 = std::chrono::steady_clock::now();
   const std::string dir = loader::resolve_snapshot(draft_snapshot);
   const common::json::Value cfg = loader::read_json(dir + "config.json");
@@ -221,10 +222,15 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
   std::memset(dctl_->ptr(), 0, dctl_->size());
   std::memset(out_->ptr(), 0, out_->size());
 
-  // Persistent KV rings & tap staging
-  ring_k_ = alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n * 2);
-  ring_v_ = alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n * 2);
+  // Persistent KV rings (one pair per slot) & tap staging
+  ring_k_.reserve(seqs_);
+  ring_v_.reserve(seqs_);
+  for (uint32_t s = 0; s < seqs_; ++s) {
+    ring_k_.push_back(alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n * 2));
+    ring_v_.push_back(alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n * 2));
+  }
   step_taps_ = alloc_dev(nullptr, size_t(kM) * fc_k * 2);
+  if (seqs_ > 1) commit_taps_ = alloc_dev(nullptr, size_t(kM) * fc_k * 2);
   pf_taps_ = alloc_dev(nullptr, size_t(kDflashRing) * fc_k * 2);
 
   // Scratch (M = 16)
@@ -251,10 +257,23 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
   pf_f32_ = alloc_dev(nullptr, size_t(kPfBatch) * std::max(H, 2 * kv_n) * 4);
   pf_x_ = alloc_dev(nullptr, size_t(kPfBatch) * H * 2);
 
-  reset();
-  record_draft_list();
-  record_project_list();
+  draft_lists_.reserve(seqs_);
+  project_lists_.reserve(seqs_);
+  for (uint32_t s = 0; s < seqs_; ++s) {
+    slot_ = s;
+    reset();
+    draft_lists_.push_back(l0::CmdList::regular(ctx_));
+    project_lists_.push_back(l0::CmdList::regular(ctx_));
+    record_draft_list(s);
+    record_project_list(s);
+  }
+  slot_ = 0;
   load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void MuseDFlash::select_slot(uint32_t slot) {
+  if (slot >= seqs_) throw std::out_of_range("muse dflash: slot out of range");
+  slot_ = slot;
 }
 
 void MuseDFlash::launch_sm_fq4_raw(l0::CmdList& L, const void* codes, const void* scale, const void* offset,
@@ -293,8 +312,8 @@ void MuseDFlash::launch_sm_bf16(l0::CmdList& L, const void* B, const void* A, vo
   L.launch(k, N / 16, 1, 1);
 }
 
-void MuseDFlash::record_draft_list() {
-  l0::CmdList& L = draft_list_;
+void MuseDFlash::record_draft_list(uint32_t slot) {
+  l0::CmdList& L = draft_lists_[slot];
   const uint32_t H = d_.hidden, I = d_.inter, kv_n = d_.kv_n(), qkv_n = d_.qkv_n();
   const uint32_t kproj_n = d_.kproj_n(), rank = d_.sel_rank;
   const uint32_t h_groups = (H + 255u) / 256u;
@@ -359,8 +378,8 @@ void MuseDFlash::record_draft_list() {
       k.arg_ptr(0, target_.ctrl);
       k.arg_ptr(1, dctl_->ptr());
       k.arg_ptr(2, qbuf_->ptr());
-      k.arg_ptr(3, static_cast<const char*>(ring_k_->ptr()) + size_t(l) * ring_layer_bytes);
-      k.arg_ptr(4, static_cast<const char*>(ring_v_->ptr()) + size_t(l) * ring_layer_bytes);
+      k.arg_ptr(3, static_cast<const char*>(ring_k_[slot]->ptr()) + size_t(l) * ring_layer_bytes);
+      k.arg_ptr(4, static_cast<const char*>(ring_v_[slot]->ptr()) + size_t(l) * ring_layer_bytes);
       k.arg(5, attn_scale);
       k.arg_ptr(6, part_->ptr());
       L.launch(k, d_.kv_heads, kDflashRing / kAttnPb, 1);
@@ -459,11 +478,11 @@ void MuseDFlash::record_draft_list() {
   L.close();
 }
 
-void MuseDFlash::record_project_list() {
-  l0::CmdList& L = project_list_;
+void MuseDFlash::record_project_list(uint32_t slot) {
+  l0::CmdList& L = project_lists_[slot];
   const uint32_t H = d_.hidden, q_n = d_.q_n(), kv_n = d_.kv_n();
-  // 1. fc over step_taps [16][5 * 6656] -> gout [16][6656] fp32 -> hidden_norm -> x [16][6656] bf16
-  launch_sm_fq4(L, fc_, step_taps_->ptr(), gout_->ptr(), kM, H);
+  // 1. fc over step_taps (or commit_taps_ for seqs > 1) [16][5 * 6656] -> gout [16][6656] fp32 -> hidden_norm -> x [16][6656] bf16
+  launch_sm_fq4(L, fc_, commit_taps_ ? commit_taps_->ptr() : step_taps_->ptr(), gout_->ptr(), kM, H);
   {
     l0::Kernel& k = kernel("muse_df_prep_M16", "df_norm");
     k.group_size(256);
@@ -487,8 +506,8 @@ void MuseDFlash::record_project_list() {
     k.arg_ptr(1, kv_->ptr());
     k.arg_ptr(2, qk_norm_->ptr());
     k.arg_ptr(3, inv_freq_->ptr());
-    k.arg_ptr(4, ring_k_->ptr());
-    k.arg_ptr(5, ring_v_->ptr());
+    k.arg_ptr(4, ring_k_[slot]->ptr());
+    k.arg_ptr(5, ring_v_[slot]->ptr());
     L.launch(k, d_.layers * 2 * d_.kv_heads, kM, 1);
   }
   L.close();
@@ -508,18 +527,23 @@ const dflash::DFlashDraftOut& MuseDFlash::draft(uint32_t anchor, uint32_t pos, u
   dc->temperature = temperature;
   dc->seed_lo = uint32_t(seed);
   dc->seed_hi = uint32_t(seed >> 32);
-  q_.execute(draft_list_, &fence_);
+  q_.execute(draft_lists_[slot_], &fence_);
   fence_.wait();
   return *static_cast<const dflash::DFlashDraftOut*>(out_->ptr());
 }
 
-void MuseDFlash::project_commit(uint32_t pos, uint32_t n) {
+void MuseDFlash::project_commit(uint32_t pos, uint32_t n, uint32_t row_off) {
   if (n == 0) return;
-  if (n > kM) throw std::invalid_argument("muse dflash: project_commit n > 16");
+  if (n > kM || row_off + n > kM) throw std::invalid_argument("muse dflash: project_commit range > 16");
+  if (commit_taps_) {
+    const size_t row_bytes = size_t(d_.fc_k(d_.hidden)) * 2;
+    imm_.copy(commit_taps_->ptr(), static_cast<const char*>(step_taps_->ptr()) + size_t(row_off) * row_bytes,
+              size_t(n) * row_bytes);
+  }
   auto* dc = static_cast<dflash::DFlashCtl*>(dctl_->ptr());
   dc->proj_pos = pos;
   dc->proj_n = n;
-  q_.execute(project_list_, &fence_);
+  q_.execute(project_lists_[slot_], &fence_);
   fence_.wait();
 }
 
@@ -608,8 +632,8 @@ void MuseDFlash::project_prefill(uint32_t pos0, uint32_t n) {
       cs.arg_ptr(1, null_ptr);
       cs.arg_ptr(2, static_cast<const char*>(qk_norm_->ptr()) + (size_t(l) * 2 + 1) * d_.head_dim * 4);
       cs.arg_ptr(3, inv_freq_->ptr());
-      cs.arg_ptr(4, static_cast<char*>(ring_k_->ptr()) + size_t(l) * ring_layer_bytes);
-      cs.arg_ptr(5, static_cast<char*>(ring_v_->ptr()) + size_t(l) * ring_layer_bytes);
+      cs.arg_ptr(4, static_cast<char*>(ring_k_[slot_]->ptr()) + size_t(l) * ring_layer_bytes);
+      cs.arg_ptr(5, static_cast<char*>(ring_v_[slot_]->ptr()) + size_t(l) * ring_layer_bytes);
       cs.arg(6, pos0 + off);
       cs.arg(7, unscaled);
       L.launch(cs, 2 * d_.kv_heads, rows, 1);
@@ -621,20 +645,20 @@ void MuseDFlash::project_prefill(uint32_t pos0, uint32_t n) {
 }
 
 void MuseDFlash::reset() {
-  imm_.fill(ring_k_->ptr(), 0u, ring_k_->size());
-  imm_.fill(ring_v_->ptr(), 0u, ring_v_->size());
+  imm_.fill(ring_k_[slot_]->ptr(), 0u, ring_k_[slot_]->size());
+  imm_.fill(ring_v_[slot_]->ptr(), 0u, ring_v_[slot_]->size());
 }
 
 void MuseDFlash::save_ring(void* host) {
   auto* dst = static_cast<uint8_t*>(host);
-  imm_.copy(dst, ring_k_->ptr(), ring_k_->size());
-  imm_.copy(dst + ring_k_->size(), ring_v_->ptr(), ring_v_->size());
+  imm_.copy(dst, ring_k_[slot_]->ptr(), ring_k_[slot_]->size());
+  imm_.copy(dst + ring_k_[slot_]->size(), ring_v_[slot_]->ptr(), ring_v_[slot_]->size());
 }
 
 void MuseDFlash::load_ring(const void* host) {
   const auto* src = static_cast<const uint8_t*>(host);
-  imm_.copy(ring_k_->ptr(), src, ring_k_->size());
-  imm_.copy(ring_v_->ptr(), src + ring_k_->size(), ring_v_->size());
+  imm_.copy(ring_k_[slot_]->ptr(), src, ring_k_[slot_]->size());
+  imm_.copy(ring_v_[slot_]->ptr(), src + ring_k_[slot_]->size(), ring_v_[slot_]->size());
 }
 
 }  // namespace runtime::muse

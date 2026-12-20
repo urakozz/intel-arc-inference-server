@@ -73,6 +73,19 @@
 #define KV_N (KV_HEADS * HD)
 #define QKVG_N (2 * Q_N + 2 * KV_N)
 #define WG 512
+// Multi-slot batched decode/verify words in Control::deep_cur (0 on single-slot lists):
+//   CTRL_ROW_POS + m   -> position of row m
+//   CTRL_ROW_SLOT + m  -> sequence slot of row m
+//   CTRL_KV_STRIDE     -> global KV rows per slot (max_len); non-zero activates per-row slot/pos indexing
+#ifndef CTRL_ROW_POS
+#define CTRL_ROW_POS 64
+#endif
+#ifndef CTRL_ROW_SLOT
+#define CTRL_ROW_SLOT 80
+#endif
+#ifndef CTRL_KV_STRIDE
+#define CTRL_KV_STRIDE 96
+#endif
 
 #include "bf16.h"
 // Hardware fp32 -> bf16 convert (round to nearest even): 1 instruction, same word as bf16.h for every finite value.
@@ -379,7 +392,9 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
 #endif
   const uint w = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
   if (m >= min(ctrl[CTRL_NACT], (uint)M)) return;
-  const uint pos = ctrl[CTRL_POS] + m;
+  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
+  const uint pos = kv_stride ? ctrl[CTRL_ROW_POS + m] : (ctrl[CTRL_POS] + m);
+  const uint slot = kv_stride ? ctrl[CTRL_ROW_SLOT + m] : 0u;
   if (w >= Q_HEADS + 2 * KV_HEADS) {   // the gate
     const uint n = Q_N + 2 * KV_N + (w - Q_HEADS - 2 * KV_HEADS) * HD + d;
     g[(size_t)m * Q_N + n - Q_N - 2 * KV_N] = rne_bf16(lin_out(part, ns, QKVG_N, m, n));
@@ -443,7 +458,7 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
   const float o = vload_half(0, &ho);
   qc[d] = (uint)clamp(rint(x / s - o), 0.0f, 15.0f);
   barrier(CLK_LOCAL_MEM_FENCE);
-  const size_t row = pos;
+  const size_t row = (size_t)slot * kv_stride + pos;
   const size_t kh = is_k ? (w - Q_HEADS) : (w - Q_HEADS - KV_HEADS);
   if (d < 16u) {
     const uint b = d * 8u;
@@ -463,7 +478,7 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
       kv_so[(row * KV_HEADS + kh) * 8u + 4u + (d >> 5)] = (uint)as_ushort(hs) | ((uint)as_ushort(ho) << 16);
   }
 #else
-  const size_t row = pos & (RING - 1);
+  const size_t row = (size_t)slot * RING + (pos & (RING - 1));
   if (is_q)
     q[((size_t)m * Q_HEADS + w) * HD + d] = rne_bf16(x);
   else if (is_k)

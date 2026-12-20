@@ -94,8 +94,24 @@ int main() {
   }
   CHECK(refused_small);
 
-  std::printf("muse_plan_test OK (1M total: l0 %.2f GB, l0-int8 %.2f GB)\n",
+  // Multi-slot single-card batching (--max-num-seqs 2, 4, 8) across l0 and l0-int8 with optional vision + DFlash 2.
+  for (uint32_t seqs : {2u, 4u, 8u}) {
+    const size_t df_s = rm::muse_dflash_bytes(d, seqs);
+    for (bool pf_w4a8 : {false, true}) {
+      for (size_t vbytes : {size_t(0), vision_2g}) {
+        const uint32_t len_plain = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes, 0, seqs);
+        CHECK(len_plain >= 200000u && len_plain <= d.trained_max_len);
+        CHECK(rm::sizes(d, len_plain, pf_w4a8, seqs).total() <= card_32g - reserve - vbytes);
+        const uint32_t len_df = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes, df_s, seqs);
+        CHECK(len_df >= 150000u && len_df <= d.trained_max_len);
+        CHECK(rm::sizes(d, len_df, pf_w4a8, seqs).total() <= card_32g - reserve - vbytes - df_s);
+      }
+    }
+  }
+
+  std::printf("muse_plan_test OK (1M total: l0 %.2f GB, l0-int8 %.2f GB; 4-slot auto: %u tok/slot)\n",
               double(rm::sizes(d, d.trained_max_len, false).total()) / 1e9,
-              double(rm::sizes(d, d.trained_max_len, true).total()) / 1e9);
+              double(rm::sizes(d, d.trained_max_len, true).total()) / 1e9,
+              rm::served_max_len(d, card_32g, reserve, true, 0, true, vision_2g, rm::muse_dflash_bytes(d, 4), 4));
   return 0;
 }

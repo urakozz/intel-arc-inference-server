@@ -50,7 +50,21 @@ class MuseEngine {
   // every chunk width instead of switching to direct FQ4 bf16 on short chunks (<= 320 rows) so prefix-cache tail
   // chunks match cold runs bit for bit.
   MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps = false, bool pf_w4a8 = false,
-             bool deterministic = false);
+             bool deterministic = false, uint32_t max_num_seqs = 1);
+
+  void select_slot(uint32_t slot);
+  uint32_t slots() const { return seqs_; }
+  uint32_t active_slot() const { return cur_slot_; }
+  uint32_t position_of(uint32_t slot) const { return slots_.at(slot).pos; }
+
+  // Multi-slot batched decode/verify: packs arbitrary slots and per-slot token runs (total 1..16 rows) into ONE
+  // forward pass (M in {2, 4, 8, 16}), returning GPU argmax per row and optionally copying fp32 logits.
+  struct RowRun {
+    uint32_t slot = 0;
+    std::vector<uint32_t> ids;
+  };
+  std::vector<uint32_t> verify_rows(const std::vector<RowRun>& runs, std::vector<float>* logits_out = nullptr);
+  void commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off = 0);
 
   // Runs `id` at position `pos` through the model; returns the greedy next id.
   uint32_t step(uint32_t id, uint32_t pos);
@@ -94,7 +108,7 @@ class MuseEngine {
   // True when a hooked prefill cuts at kRestoreGrid (64) before the prompt end: always on l0, and on l0-int8 under
   // --deterministic (matching Qwen3.8's rule in runtime/prefill_chunks.h).
   bool restore_grid_on() const { return !pf_w4a8_ || deterministic_; }
-  uint32_t position() const { return pos_; }
+  uint32_t position() const { return cur().pos; }
   uint32_t max_len() const { return max_len_; }
   // Prefix-cache snapshot/restore hooks (sliding rings' last kRingKeep rows + global 4-bit KV [begin, end)).
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
@@ -120,7 +134,7 @@ class MuseEngine {
   void read_persistent_state(std::vector<uint8_t>& out);
   void poison_scratch();
   const model::Muse15Desc& desc() const { return d_; }
-  uint32_t head_id() const { return head_id_; }
+  uint32_t head_id() const { return cur().head_id; }
   size_t weight_bytes() const { return weight_bytes_; }
   size_t vision_skipped() const { return vision_skipped_; }
   double load_seconds() const { return load_seconds_; }
@@ -160,15 +174,29 @@ class MuseEngine {
                     uint32_t tap_row0 = 0, uint32_t tap_rows = 0);
   void ensure_verify_scratch();
 
+  struct SlotState {
+    uint32_t pos = 0;
+    uint32_t head_id = 0;
+    uint32_t kv_dirty_pos = 0;
+    uint32_t spec_verified_n = 0;
+    std::shared_ptr<const PromptMedia> media;
+  };
+  SlotState& cur() { return slots_[cur_slot_]; }
+  const SlotState& cur() const { return slots_[cur_slot_]; }
+  void* slot_k(uint32_t l, uint32_t s) const;
+  void* slot_v(uint32_t l, uint32_t s) const;
+  void* slot_kv_so(uint32_t l, uint32_t s) const;
+  l0::CmdList& ensure_verify_list(uint32_t M);
+
   l0::Context& ctx_;
   l0::Queue q_;
   l0::Fence fence_;
   l0::CmdList imm_;
   model::Muse15Desc d_;
   uint32_t max_len_;
-  uint32_t pos_ = 0;
-  uint32_t head_id_ = 0;
-  uint32_t kv_dirty_pos_ = 0;
+  uint32_t seqs_ = 1;
+  uint32_t cur_slot_ = 0;
+  std::vector<SlotState> slots_;
   size_t weight_bytes_ = 0;
   size_t vision_skipped_ = 0;
   size_t vram_used_ = 0;
@@ -185,7 +213,6 @@ class MuseEngine {
   // attention's output - each kPfC rows - and one linear's bf16 weights
   std::unique_ptr<l0::Mem> pf_ids_, pf_h_, pf_xq_, pf_part_, pf_q_, pf_g_, pf_attn_, pf_w_, pf_wk_, pf_wv_, pf_silu_tab_,
       pf_sig_tab_, pf_xq_i8_, pf_xs_, pf_xsum_;
-  std::shared_ptr<const PromptMedia> media_;
   std::unique_ptr<l0::Mem> media_stage_;
   BlockHook block_hook_;
   bool pf_w4a8_ = false;
@@ -202,7 +229,6 @@ class MuseEngine {
   std::map<uint32_t, l0::CmdList> verify_lists_;
   std::unique_ptr<MuseDFlash> drafter_;
   std::unique_ptr<l0::CmdList> tap_list_;
-  uint32_t spec_verified_n_ = 0;
 };
 
 }  // namespace runtime::muse

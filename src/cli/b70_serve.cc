@@ -627,9 +627,11 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One)
     throw std::runtime_error("--parallel " + std::string(common::enum_name(f.parallel)) +
                              ": Muse Glimmer 1.5 currently serves on one card (--parallel 1 or auto)");
-  if (f.max_num_seqs.value > 1)
-    throw std::runtime_error("--max-num-seqs " + std::to_string(f.max_num_seqs.value) +
-                             ": Muse Glimmer 1.5 currently serves one request at a time (--max-num-seqs 1)");
+  const uint32_t seqs = f.max_num_seqs.value;
+  if (seqs == 0 || seqs > runtime::muse::kMaxSeqs)
+    throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) +
+                             ": Muse Glimmer 1.5 serves 1.." + std::to_string(runtime::muse::kMaxSeqs) +
+                             " concurrent requests on one card");
   if (!f.kv_cache.empty())
     throw std::runtime_error("--kv-cache " + f.kv_cache +
                              ": Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache; drop the flag");
@@ -657,7 +659,7 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
                                  std::string(cli::muse::kDflashRepo));
     }
   }
-  const size_t drafter_bytes = dflash_dir.empty() ? 0 : runtime::muse::muse_dflash_bytes(desc);
+  const size_t drafter_bytes = dflash_dir.empty() ? 0 : runtime::muse::muse_dflash_bytes(desc, seqs);
   std::string vision_dir;
   size_t vision_bytes = 0;
   uint32_t image_token_id = 0;
@@ -696,8 +698,8 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   l0::Context d0(cli::active_pair[0]);
   const VisionHeld vision_held{options};
   const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
-                                                         pf_w4a8, vision_bytes, drafter_bytes);
-  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic);
+                                                         pf_w4a8, vision_bytes, drafter_bytes, seqs);
+  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic, seqs);
   std::print(stderr, "load: {:.2f} s ({:.2f} GB read/token, {:.2f} GB text weights, {} vision tensors skipped, 1 card)\n",
              engine.load_seconds(), double(engine.weight_bytes()) / 1e9, double(desc.text_weight_bytes()) / 1e9,
              engine.vision_skipped());
@@ -719,6 +721,36 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
                double(vision->device_bytes()) / 1e9, f.vision_max_pixels.value);
     options.vision = vision;
   }
+  options.chat_format = server::ChatFormat::muse();
+  options.eos_ids = eos;
+  options.sampling_defaults = defaults;
+  if (seqs > 1) {
+    const bool hooked = options.prefix_cache_bytes != 0;
+    cli::muse::MuseSlotsEngineT<runtime::muse::MuseEngine> slots(engine, desc.vocab, draft ? spec_max : 0, hooked);
+    std::optional<server::LiveCost> live;
+    if (draft) {
+      options.mtp_auto = true;
+      options.mtp_adaptive.max_k = spec_max;
+      options.mtp_adaptive.fixed = f.spec_fixed_k;
+      options.mtp_adaptive.cost = server::MtpCost::muse_dflash();
+      options.mtp_adaptive.probe_max = 128;
+      options.mtp_adaptive.probe_backoff = true;
+      fixed_round_costs(live, slots.adapter(0), options, options.mtp_adaptive.cost, server::RowCost{true});
+      slots.set_live_costs(&*live);
+    }
+    options.parallel_desc = "1 card, " + std::to_string(seqs) + " requests";
+    server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
+    std::print(stderr,
+               "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, {:d} requests at once, "
+               "max_len {:d} per slot, eos ",
+               options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), seqs,
+               max_len);
+    print_eos(eos);
+    std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}{}\n",
+               pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC,
+               f.deterministic ? ", deterministic" : "", draft ? ", spec dflash" : "", vision ? ", vision on" : "");
+    return listen_until_stopped(server, options);
+  }
   cli::muse::MuseEngineAdapterT<runtime::muse::MuseEngine> adapter(engine, desc.vocab, draft ? spec_max : 0);
   std::optional<server::LiveCost> live;
   if (draft) {
@@ -730,9 +762,6 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
     options.mtp_adaptive.probe_backoff = true;
     fixed_round_costs(live, adapter, options, options.mtp_adaptive.cost, server::RowCost{true});
   }
-  options.chat_format = server::ChatFormat::muse();
-  options.eos_ids = eos;
-  options.sampling_defaults = defaults;
   options.parallel_desc = "1 card";
   server::Server server({tokenizer, chat_template, adapter}, options);
   std::print(stderr, "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, max_len {:d}, eos ",

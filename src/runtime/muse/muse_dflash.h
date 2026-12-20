@@ -43,22 +43,26 @@ class MuseDFlash {
   };
 
   MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const std::string& draft_snapshot,
-             const TargetView& target);
+             const TargetView& target, uint32_t seqs = 1);
+
+  void select_slot(uint32_t slot);
+  uint32_t slots() const { return seqs_; }
 
   // Runs one captured M=16 draft pass at position `pos` with anchor token `anchor`, proposing `k` (1..15) drafts.
   // Writes drafts into ctrl->wide_cur[1..k] (and ctrl->cur_token[1..min(k, 7)]) and returns the host-visible readback.
   const dflash::DFlashDraftOut& draft(uint32_t anchor, uint32_t pos, uint32_t k, float temperature = 0.0f,
                                       uint64_t seed = 0);
 
-  // Projects `n` (1..16) committed tap rows from step_taps_ into the 5 sliding KV rings at positions [pos, pos + n).
-  void project_commit(uint32_t pos, uint32_t n);
+  // Projects `n` (1..16) committed tap rows starting at `row_off` in step_taps_ into the active slot's 5 sliding KV
+  // rings at positions [pos, pos + n).
+  void project_commit(uint32_t pos, uint32_t n, uint32_t row_off = 0);
 
-  // Projects `n` (1..2048) prefill tap rows from pf_taps_ into the 5 sliding KV rings at positions [pos0, pos0 + n).
+  // Projects `n` (1..2048) prefill tap rows from pf_taps_ into the active slot's 5 sliding KV rings at [pos0, pos0 + n).
   void project_prefill(uint32_t pos0, uint32_t n);
 
   void reset();
 
-  size_t ring_bytes() const { return ring_k_->size() + ring_v_->size(); }
+  size_t ring_bytes() const { return ring_k_[0]->size() + ring_v_[0]->size(); }
   void save_ring(void* host);
   void load_ring(const void* host);
 
@@ -86,8 +90,8 @@ class MuseDFlash {
   std::unique_ptr<l0::Mem> alloc_dev(const void* src, size_t bytes);
   void upload_fq4(const std::string& bin_name, const std::vector<uint32_t>& codes, const std::vector<uint16_t>& scale,
                   const std::vector<uint16_t>& offset, uint32_t K, uint32_t N, Fq4Linear& dst);
-  void record_draft_list();
-  void record_project_list();
+  void record_draft_list(uint32_t slot);
+  void record_project_list(uint32_t slot);
   void launch_sm_fq4(l0::CmdList& L, const Fq4Linear& w, const void* A, void* C, uint32_t M, uint32_t N,
                      uint32_t n_off = 0);
   void launch_sm_fq4_raw(l0::CmdList& L, const void* codes, const void* scale, const void* offset, uint32_t K,
@@ -109,10 +113,12 @@ class MuseDFlash {
   std::vector<Layer> layers_;
   std::unique_ptr<l0::Mem> sel_proj_, pred_, succ_, mask_row_, inv_freq_;
 
-  // Persistent state & shared control/readback
+  // Persistent state & shared control/readback (one KV ring pair per slot)
+  uint32_t seqs_ = 1;
+  uint32_t slot_ = 0;
   std::unique_ptr<l0::Mem> dctl_, out_;
-  std::unique_ptr<l0::Mem> ring_k_, ring_v_;
-  std::unique_ptr<l0::Mem> step_taps_, pf_taps_;
+  std::vector<std::unique_ptr<l0::Mem>> ring_k_, ring_v_;
+  std::unique_ptr<l0::Mem> step_taps_, commit_taps_, pf_taps_;
 
   // Scratch (M = 16)
   std::unique_ptr<l0::Mem> resid_, h_, x_, xa_, gout_, co_, qbuf_, kb_, vb_, part_, kv_;
@@ -120,7 +126,7 @@ class MuseDFlash {
   // Prefill context projection scratch (up to 64 rows per batch)
   std::unique_ptr<l0::Mem> pf_bf16_, pf_f32_, pf_x_;
 
-  l0::CmdList draft_list_, project_list_;
+  std::vector<l0::CmdList> draft_lists_, project_lists_;
   l0::Fence fence_;
   uint64_t key_ = 0;
   size_t device_bytes_ = 0;

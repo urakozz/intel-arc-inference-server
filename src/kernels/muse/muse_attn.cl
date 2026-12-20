@@ -35,6 +35,16 @@
 #if !defined(CTRL_POS) || !defined(CTRL_NACT)
 #error "muse_attn: CTRL_POS / CTRL_NACT must be defined (src/kernels/CMakeLists.txt)"
 #endif
+// Multi-slot batched decode/verify words in Control::deep_cur (0 on single-slot lists):
+#ifndef CTRL_ROW_POS
+#define CTRL_ROW_POS 64
+#endif
+#ifndef CTRL_ROW_SLOT
+#define CTRL_ROW_SLOT 80
+#endif
+#ifndef CTRL_KV_STRIDE
+#define CTRL_KV_STRIDE 96
+#endif
 #if !defined(TGT) || !defined(Q_HEADS) || !defined(KV_HEADS) || !defined(WINDOW) || !defined(RING)
 #error "muse_attn: TGT, Q_HEADS, KV_HEADS, WINDOW and RING must be defined"
 #endif
@@ -122,6 +132,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
   const uint l = get_sub_group_local_id();
 
   const uint pos = ctrl[CTRL_POS];
+  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (n_act == 0) return;
@@ -138,7 +149,16 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
   const uint m = get_group_id(2);
   if (m >= n_act) return;
   {
-    const uint bound = pos + m;
+    const uint bound = kv_stride ? ctrl[CTRL_ROW_POS + m] : (pos + m);
+    const uint slot = kv_stride ? ctrl[CTRL_ROW_SLOT + m] : 0u;
+#if SLIDING
+    kv_k += (size_t)slot * RING * KV_HEADS * HD;
+    kv_v += (size_t)slot * RING * KV_HEADS * HD;
+#else
+    kv_k += (size_t)slot * kv_stride * KV_HEADS * 16u;
+    kv_v += (size_t)slot * kv_stride * KV_HEADS * 16u;
+    kv_so += (size_t)slot * kv_stride * KV_HEADS * 8u;
+#endif
     const uint lo = key_lo(bound);
 #if SLIDING
     const uint base = lo & ~63u;
@@ -353,12 +373,11 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
   }
 }
 
-inline uint reduce_nb(uint pos, uint m) {
+inline uint reduce_nb(uint bound) {
 #if SLIDING
-  const uint bound = pos + m;
   uint nb = (bound - (key_lo(bound) & ~63u)) / 64u + 1u;
 #else
-  uint nb = (pos + m) / blk_keys(pos + m + 1u) + 1u;
+  uint nb = bound / blk_keys(bound + 1u) + 1u;
 #endif
   return nb > TGT ? TGT : nb;
 }
@@ -403,10 +422,12 @@ __kernel void muse_attn_reduce(__global const uint* restrict ctrl, __global cons
   const uint h = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
   __local float hmx[TGT], hsm[TGT], hw[TGT];
   const uint pos = ctrl[CTRL_POS];
+  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (m >= n_act) return;
-  const float o = reduce_head(h, m, d, reduce_nb(pos, m), attn_acc, attn_ms, hmx, hsm, hw);
+  const uint bound = kv_stride ? ctrl[CTRL_ROW_POS + m] : (pos + m);
+  const float o = reduce_head(h, m, d, reduce_nb(bound), attn_acc, attn_ms, hmx, hsm, hw);
   attn_out[(size_t)m * OUT_N + (size_t)h * HD + d] = rne_bf16(o);
 }
 
@@ -420,10 +441,12 @@ __kernel void muse_attn_reduce_gate(__global const uint* restrict ctrl, __global
   const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
   __local float hmx[TGT], hsm[TGT], hw[TGT], tam[WG / SG];
   const uint pos = ctrl[CTRL_POS];
+  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (m >= n_act) return;
-  const float o = rf(reduce_head(h, m, d, reduce_nb(pos, m), attn_acc, attn_ms, hmx, hsm, hw));
+  const uint bound = kv_stride ? ctrl[CTRL_ROW_POS + m] : (pos + m);
+  const float o = rf(reduce_head(h, m, d, reduce_nb(bound), attn_acc, attn_ms, hmx, hsm, hw));
   const size_t idx = (size_t)m * OUT_N + (size_t)h * HD + d;
   const float y = rf(rf(sigmoid_f(bf16f(g[idx]))) * o);
   attn_out[idx] = rne_bf16(y);
@@ -449,9 +472,11 @@ __kernel void muse_attn_reduce_gate_q(__global const uint* restrict ctrl, __glob
   __local float slm[32];
   const uint h = get_sub_group_id(), lane = get_sub_group_local_id(), m = get_group_id(1);
   const uint pos = ctrl[CTRL_POS];
+  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
   const uint n_act = min(ctrl[CTRL_NACT], (uint)M);
   if (m >= n_act) return;
-  const uint nb = reduce_nb(pos, m);
+  const uint bound = kv_stride ? ctrl[CTRL_ROW_POS + m] : (pos + m);
+  const uint nb = reduce_nb(bound);
 
   float4 sum;
   float inv;

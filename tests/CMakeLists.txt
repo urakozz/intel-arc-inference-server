@@ -6170,6 +6170,16 @@ add_test(NAME muse_dflash_test
                  "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
 set_tests_properties(muse_dflash_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
 
+add_executable(muse_slots_test runtime/muse_slots_test.cc)
+target_include_directories(muse_slots_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_slots_test PRIVATE b70_muse_runtime b70_server)
+b70_target_kernel_dir(muse_slots_test)
+add_dependencies(muse_slots_test ${B70_MUSE_ENGINE_KERNELS} ${B70_MUSE_VERIFY_KERNELS} ${B70_MUSE_DFLASH_KERNELS})
+add_test(NAME muse_slots_test
+         COMMAND muse_slots_test "${B70_MUSE15_SNAPSHOT}" "${B70_MUSE15_DFLASH_SNAPSHOT}"
+                 "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
+set_tests_properties(muse_slots_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 add_executable(muse_golden_test golden/muse_golden_test.cc)
 target_include_directories(muse_golden_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_golden_test PRIVATE b70_muse_runtime b70_loader)
@@ -6556,8 +6566,8 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
     EXPECT "--parallel tp: Muse Glimmer 1.5 currently serves on one card")
   b70_serve_reject(cli_reject_serve_muse_kv ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --kv-cache int8
     EXPECT "--kv-cache int8: Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache")
-  b70_serve_reject(cli_reject_serve_muse_seqs ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --max-num-seqs 2
-    EXPECT "--max-num-seqs 2: Muse Glimmer 1.5 currently serves one request at a time")
+  b70_serve_reject(cli_reject_serve_muse_seqs ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --max-num-seqs 9
+    EXPECT "--max-num-seqs 9: Muse Glimmer 1.5 serves 1..8 concurrent requests on one card")
   set_tests_properties(cli_reject_serve_muse_spec cli_reject_serve_muse_parallel
     cli_reject_serve_muse_kv cli_reject_serve_muse_seqs PROPERTIES LABELS "muse;host")
 endif()

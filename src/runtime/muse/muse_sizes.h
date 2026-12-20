@@ -22,6 +22,7 @@ inline constexpr uint32_t kSlidingTgt = 34;
 inline constexpr uint32_t kFullTgt = 256;
 inline constexpr uint32_t kPrefillChunk = 4096;
 inline constexpr uint32_t kMaxLenQuantum = 256;
+inline constexpr uint32_t kMaxSeqs = 8;
 
 enum class SnapTensor : uint32_t { RingK, RingV, GlobalK, GlobalV, GlobalKvSo };
 using Snap = gs::Snapshot<SnapTensor>;
@@ -112,9 +113,9 @@ inline constexpr uint32_t kDflashRing = 2048;
 inline constexpr uint32_t kDflashLayers = 5;
 inline constexpr uint32_t kDflashTaps = 5;
 
-// Device VRAM of Muse Glimmer 1.5's DFlash 2 drafter (fractional_q4 g256 linears + bf16 conv/selector + 5 x 2048-slot
-// bf16 KV rings + M=16 draft/verify/project scratch + 5-tap staging up to kPrefillChunk rows).
-inline size_t muse_dflash_bytes(const model::Muse15Desc& d) {
+// Device VRAM of Muse Glimmer 1.5's DFlash 2 drafter (fractional_q4 g256 linears + bf16 conv/selector + seqs x 5 x
+// 2048-slot bf16 KV rings + M=16 draft/verify/project scratch + 5-tap staging up to kDflashRing rows).
+inline size_t muse_dflash_bytes(const model::Muse15Desc& d, uint32_t seqs = 1) {
   auto fq4 = [](size_t K, size_t N) { return K * N / 2 + (K / 256) * N * 4; };
   const size_t H = d.hidden, I = d.inter, q_n = 32u * 128u, kv_n = 8u * 128u, qkv_n = q_n + 2 * kv_n;
   const size_t kproj_n = 2u * 2u * (H / 16u), rank = 256u;
@@ -123,12 +124,12 @@ inline size_t muse_dflash_bytes(const model::Muse15Desc& d) {
   w += kDflashLayers * (fq4(H, qkv_n) + fq4(q_n, H) + fq4(H, 2 * I) + fq4(I, H) +
                         2 * H * kproj_n * 2 + 2 * 4 * H * 4 + 2 * H * 4 + 2 * 128 * 4);
   w += H * rank * 2 + 2 * size_t(d.vocab) * rank * 2 + H * 4;  // sel_proj + pred/succ + mask_row
-  // Persistent rings: 5 layers x 2048 x 1024 bf16 K and V.
-  const size_t rings = size_t(2) * kDflashLayers * kDflashRing * kv_n * 2;
+  // Persistent rings: seqs x 5 layers x 2048 x 1024 bf16 K and V.
+  const size_t rings = size_t(seqs) * 2 * kDflashLayers * kDflashRing * kv_n * 2;
   // Draft/project scratch (M = 16) + target verify M=16 scratch + staged prefill taps (up to kDflashRing rows).
   const size_t m = kDflashM;
   size_t sc = 64 + 16384 + 64 * 4;                                           // dctl + out + inv_freq
-  sc += m * kDflashTaps * H * 2;                                             // step taps
+  sc += (seqs > 1 ? 2 : 1) * m * kDflashTaps * H * 2;                        // step taps (+ commit taps for seqs > 1)
   sc += size_t(kDflashRing) * kDflashTaps * H * 2;                           // prefill tap staging (last 2048 rows)
   sc += m * H * (4 + 4 + 2) + m * I * 2;                                     // resid, h, x, xa
   sc += m * (2 * I) * 4 + m * kproj_n * 4;                                   // gout, co
@@ -153,7 +154,7 @@ inline size_t max_linear_kn(const model::Muse15Desc& d) {
   return m;
 }
 
-inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
+inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, uint32_t seqs = 1) {
   Plan p{};
   const uint32_t n_global = d.global_before(d.layers);
   const uint32_t n_sliding = d.sliding_before(d.layers);
@@ -162,12 +163,12 @@ inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
   p.weight.norms = size_t(d.layers) * 4 * d.hidden * 4 + size_t(d.hidden) * 4;
   p.weight.rope = size_t(max_len) * d.head_dim * 4;
 
-  p.persistent.ctrl = 256u;
-  p.persistent.ring_k = size_t(n_sliding) * kRing * d.kv_n() * 2;
-  p.persistent.ring_v = size_t(n_sliding) * kRing * d.kv_n() * 2;
-  p.persistent.global_k = size_t(n_global) * max_len * (d.kv_n() / 2);
-  p.persistent.global_v = size_t(n_global) * max_len * (d.kv_n() / 2);
-  p.persistent.global_kv_so = size_t(n_global) * max_len * (d.kv_n() / d.kv_group) * 8;
+  p.persistent.ctrl = 832u;
+  p.persistent.ring_k = size_t(seqs) * n_sliding * kRing * d.kv_n() * 2;
+  p.persistent.ring_v = size_t(seqs) * n_sliding * kRing * d.kv_n() * 2;
+  p.persistent.global_k = size_t(seqs) * n_global * max_len * (d.kv_n() / 2);
+  p.persistent.global_v = size_t(seqs) * n_global * max_len * (d.kv_n() / 2);
+  p.persistent.global_kv_so = size_t(seqs) * n_global * max_len * (d.kv_n() / d.kv_group) * 8;
 
   const uint32_t argmax_groups = (d.vocab + 1023u) / 1024u;
   const size_t part_elems = std::max({size_t(2) * d.qkvg_n(), size_t(4) * d.hidden, size_t(1) * 2 * d.inter,
@@ -212,30 +213,36 @@ inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
   return p;
 }
 
-inline Sizes sizes(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8) {
-  const Plan p = plan(d, max_len, pf_w4a8);
+inline Sizes sizes(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, uint32_t seqs = 1) {
+  const Plan p = plan(d, max_len, pf_w4a8, seqs);
   Sizes s;
   s.weights = gs::bytes(p.weight);
   s.kv = gs::bytes(p.persistent, gs::Group::Kv);
   s.decode = gs::bytes(p.persistent, gs::Group::State) + gs::bytes(p.decode);
   s.prefill = gs::bytes(p.prefill);
+  // Multi-slot batched decode uses M = 16 verify scratch even without a drafter.
+  if (seqs > 1) {
+    const size_t m = kDflashM, q_n = d.q_n(), H = d.hidden, I = d.inter;
+    s.decode += m * (H * 2 + I * 2 + 4 * size_t(d.vocab) * 4 + 3 * q_n * 2 + size_t(d.vocab) * 4 + I * 2 + H * 2) +
+                size_t(d.q_heads) * kFullTgt * m * (d.head_dim * 4 + 8);
+  }
   return s;
 }
 
-inline size_t bytes_per_pos(const model::Muse15Desc& d) {
+inline size_t bytes_per_pos(const model::Muse15Desc& d, uint32_t seqs = 1) {
   const uint32_t n_global = d.global_before(d.layers);
-  // global 4-bit KV + widened global bf16 scratch (pf_wk_/pf_wv_) + fp32 RoPE table.
-  return size_t(n_global) * d.global_kv_bytes() + size_t(d.kv_n()) * 4 + size_t(d.head_dim) * 4;
+  // seqs x global 4-bit KV + shared widened global bf16 scratch (pf_wk_/pf_wv_) + shared fp32 RoPE table.
+  return size_t(seqs) * n_global * d.global_kv_bytes() + size_t(d.kv_n()) * 4 + size_t(d.head_dim) * 4;
 }
 
 inline uint32_t max_len_that_fits(const model::Muse15Desc& d, size_t capacity, size_t reserve, bool pf_w4a8,
-                                  size_t vision_bytes = 0, size_t drafter_bytes = 0) {
+                                  size_t vision_bytes = 0, size_t drafter_bytes = 0, uint32_t seqs = 1) {
   const size_t hold = reserve + vision_bytes + drafter_bytes;
   if (capacity <= hold) return 0;
   const size_t avail = capacity - hold;
-  const size_t fixed = sizes(d, 0, pf_w4a8).total();
+  const size_t fixed = sizes(d, 0, pf_w4a8, seqs).total();
   if (fixed >= avail) return 0;
-  const size_t per = bytes_per_pos(d);
+  const size_t per = bytes_per_pos(d, seqs);
   const size_t raw = (avail - fixed) / per;
   const uint32_t capped = uint32_t(std::min<size_t>(raw, d.trained_max_len));
   return capped / kMaxLenQuantum * kMaxLenQuantum;
@@ -243,14 +250,15 @@ inline uint32_t max_len_that_fits(const model::Muse15Desc& d, size_t capacity, s
 
 inline uint32_t served_max_len(const model::Muse15Desc& d, size_t capacity, size_t reserve, bool is_auto,
                                uint32_t explicit_len, bool pf_w4a8, size_t vision_bytes = 0,
-                               size_t drafter_bytes = 0) {
-  const uint32_t fit = max_len_that_fits(d, capacity, reserve, pf_w4a8, vision_bytes, drafter_bytes);
+                               size_t drafter_bytes = 0, uint32_t seqs = 1) {
+  const uint32_t fit = max_len_that_fits(d, capacity, reserve, pf_w4a8, vision_bytes, drafter_bytes, seqs);
   const uint32_t len = is_auto ? fit : explicit_len;
   const size_t hold = reserve + vision_bytes + drafter_bytes;
-  if (len == 0 || capacity <= hold || sizes(d, len, pf_w4a8).total() > capacity - hold) {
+  if (len == 0 || capacity <= hold || sizes(d, len, pf_w4a8, seqs).total() > capacity - hold) {
     throw std::runtime_error("Muse Glimmer 1.5 does not fit one card at --max-len " +
                              std::to_string(len ? len : explicit_len) + " (" +
-                             (pf_w4a8 ? "l0-int8" : "l0") + "): max_len that fits is " + std::to_string(fit) + ".");
+                             (pf_w4a8 ? "l0-int8" : "l0") + ", --max-num-seqs " + std::to_string(seqs) +
+                             "): max_len that fits is " + std::to_string(fit) + ".");
   }
   return len;
 }
