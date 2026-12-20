@@ -806,13 +806,13 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   const std::string prep_i8 = "muse_prep_M4096_I8";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp128 = (C + 127) / 128 * 128,
                  Mp64 = (C + 63) / 64 * 64;
-  // Short chunks (C <= 320): direct on-the-fly FQ4 GEMM (zero dequant, zero pf_w_), unless l0-int8 --deterministic
-  // keeps W4A8 at every chunk width so prefix-cache tail chunks match cold runs bit for bit.
-  // Long chunks (C > 320): opt-in W4A8 (366.9 TIOP/s i8_i4_k32, zero dequant) or exact muse_dequant + pf_gemm_T0_B16_RG8.
-  const bool direct_fq4 = (C <= 320) && !(pf_w4a8_ && deterministic_);
-  const bool use_w4a8 = !direct_fq4 && pf_w4a8_;
+  // Short chunks (C <= 320) under l0: direct on-the-fly FQ4 GEMM (zero dequant, zero pf_w_). Under l0-int8, W4A8
+  // runs at every chunk width (2.1-2.5x faster than direct FQ4 on C = 32..320 and chunk-width deterministic).
+  const bool direct_fq4 = (C <= 320) && !pf_w4a8_;
+  const bool use_w4a8 = pf_w4a8_;
   const std::string flash_s = use_w4a8 ? "muse_pf_attn_Q32KV2_W2048_R8192_FAST" : "muse_pf_attn_Q32KV2_W2048_R8192";
   const std::string flash_g = use_w4a8 ? "muse_pf_attn_Q32KV2_F_FAST" : "muse_pf_attn_Q32KV2_F";
+  const std::string flash_g_split = use_w4a8 ? "muse_pf_attn_Q32KV2_F_FAST_SPLIT" : "muse_pf_attn_Q32KV2_F_SPLIT";
   const uint32_t Mp_i8 = Mp128;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto linear = [&](Linear& w, uint32_t lda, const std::string& name) {
@@ -947,19 +947,53 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       wd.arg(5, depth);
       launch(wd, "kv widen", (depth + 15) / 16, d_.kv_heads, 1);
     }
-    // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): split global layers into 2048-row sub-launches to keep L2 hot.
-    const uint32_t sub_rows = sl ? C : 2048u;
-    for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
-      const uint32_t rc = std::min(sub_rows, C - r0);
-      l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+    // Global short chunks at deep context split the key range across grid.z into dead pf_part_ scratch (zero extra
+    // VRAM); --deterministic stays on the single-pass walk for bit-identical chunk-width invariance.
+    const uint32_t depth = pos + C;
+    if (!sl && !deterministic_ && C <= 192u && depth >= 4096u) {
+      const uint32_t nsp_tgt = std::clamp(256u / std::max(C, 1u), 2u, 16u);
+      const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
+      const uint32_t nsp = (depth + span - 1u) / span;
+      const size_t op_bytes = size_t(nsp) * C * d_.q_n() * 4;
+      const size_t ml_off = (op_bytes + 255u) & ~size_t(255u);
+      void* op_ptr = pf_part_->ptr();
+      void* ml_ptr = static_cast<char*>(pf_part_->ptr()) + ml_off;
+      l0::Kernel& fa = kernel(flash_g_split, "muse_pf_flash_attn");
       fa.group_size(64);
-      fa.arg_ptr(0, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * 2);
-      fa.arg_ptr(1, sl ? ly.k->ptr() : pf_wk_->ptr());
-      fa.arg_ptr(2, sl ? ly.v->ptr() : pf_wv_->ptr());
-      fa.arg_ptr(3, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2);
-      fa.arg(4, pos + r0);
-      fa.arg(5, rc);
-      launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, d_.kv_heads, 1);
+      fa.arg_ptr(0, pf_q_->ptr());
+      fa.arg_ptr(1, pf_wk_->ptr());
+      fa.arg_ptr(2, pf_wv_->ptr());
+      fa.arg_ptr(3, op_ptr);
+      fa.arg_ptr(4, ml_ptr);
+      fa.arg(5, pos);
+      fa.arg(6, C);
+      fa.arg(7, span);
+      launch(fa, "flash global", (C + 1) / 2, d_.kv_heads, nsp);
+      l0::Kernel& mg = kernel(flash_g_split, "muse_pf_attn_merge");
+      mg.group_size(d_.head_dim);
+      mg.arg_ptr(0, op_ptr);
+      mg.arg_ptr(1, ml_ptr);
+      mg.arg_ptr(2, pf_attn_->ptr());
+      mg.arg(3, pos);
+      mg.arg(4, C);
+      mg.arg(5, nsp);
+      mg.arg(6, span);
+      launch(mg, "flash global", d_.q_heads, C, 1);
+    } else {
+      // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): split global layers into 2048-row sub-launches to keep L2 hot.
+      const uint32_t sub_rows = sl ? C : 2048u;
+      for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
+        const uint32_t rc = std::min(sub_rows, C - r0);
+        l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+        fa.group_size(64);
+        fa.arg_ptr(0, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * 2);
+        fa.arg_ptr(1, sl ? ly.k->ptr() : pf_wk_->ptr());
+        fa.arg_ptr(2, sl ? ly.v->ptr() : pf_wv_->ptr());
+        fa.arg_ptr(3, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2);
+        fa.arg(4, pos + r0);
+        fa.arg(5, rc);
+        launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, d_.kv_heads, 1);
+      }
     }
     l0::Kernel& gq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_gate_q_tab");
     gq.group_size(512);
@@ -1082,7 +1116,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
       fence_.wait();
     }
   }
-  if (pf_w4a8_ && !pf_xq_i8_ && (P > 320 || deterministic_)) {
+  if (pf_w4a8_ && !pf_xq_i8_) {
     pf_xq_i8_ = up(nullptr, size_t(kPfC) * d_.inter);
     imm_.fill(pf_xq_i8_->ptr(), 0u, size_t(kPfC) * d_.inter);
     pf_xs_ = up(nullptr, size_t(kPfC) * 4);

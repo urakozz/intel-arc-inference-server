@@ -1744,16 +1744,25 @@ add_ocloc_kernel(muse_prep_M4096_I8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse
                  DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 OUT_I8=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2
                          VOCAB=202048 RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=2048 RING=8192)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192 EXP2=1 Q_REG=1 PIPE_QK=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 EXP2=1 Q_REG=1 PIPE_QK=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                 DEFINES KT=128 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                         PIPE_QK=1 PIPE_PV=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=128 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                         PIPE_QK=1 PIPE_PV=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_F_SPLIT SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 EXP2=1 Q_REG=1 PIPE_QK=1 SPLIT=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_F_FAST_SPLIT SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                         PIPE_QK=1 SPLIT=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_gemm_fq4_A8_B1_S4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm.cl
                  DEFINES NA=8 NB=1 SN=4 PFD=2 OPTIONS -cl-intel-256-GRF-per-thread)

@@ -342,6 +342,73 @@ int main() {
     std::printf("pf %s pos %u C %u: %zu of %u outside one bf16 ulp\n", c.sliding ? "sliding" : "global", c.pos, C,
                 n_bad, C * QH * HD);
     bad += n_bad;
+
+    if (!c.sliding) {
+      // Split-K global flash attention + merge against the same exact fp64 reference.
+      const uint32_t nsp = 4, span = ((c.pos + C + nsp - 1) / nsp + 63u) / 64u * 64u;
+      const uint32_t actual_nsp = (c.pos + C + span - 1) / span;
+      l0::Mem d_op(ctx, l0::MemKind::Device, size_t(actual_nsp) * C * QH * HD * 4);
+      l0::Mem d_ml(ctx, l0::MemKind::Device, size_t(2) * actual_nsp * C * QH * 4);
+      l0::Module smod(ctx, kernels::path("muse_pf_attn_Q32KV2_F_SPLIT"));
+      l0::Kernel sfa = smod.kernel("muse_pf_flash_attn"), smg = smod.kernel("muse_pf_attn_merge");
+      sfa.group_size(64);
+      sfa.arg_ptr(0, d_q.ptr());
+      sfa.arg_ptr(1, d_k.ptr());
+      sfa.arg_ptr(2, d_v.ptr());
+      sfa.arg_ptr(3, d_op.ptr());
+      sfa.arg_ptr(4, d_ml.ptr());
+      sfa.arg(5, c.pos);
+      sfa.arg(6, C);
+      sfa.arg(7, span);
+      smg.group_size(HD);
+      smg.arg_ptr(0, d_op.ptr());
+      smg.arg_ptr(1, d_ml.ptr());
+      smg.arg_ptr(2, d_out.ptr());
+      smg.arg(3, c.pos);
+      smg.arg(4, C);
+      smg.arg(5, actual_nsp);
+      smg.arg(6, span);
+      l0::CmdList slist = l0::CmdList::regular(ctx);
+      slist.launch(sfa, (C + 1) / 2, KVH, actual_nsp);
+      slist.launch(smg, QH, C, 1);
+      slist.close();
+      q.execute(slist, &fence);
+      fence.wait();
+      std::vector<uint16_t> sgot(size_t(C) * QH * HD);
+      imm.copy(sgot.data(), d_out.ptr(), sgot.size() * 2);
+      size_t s_bad = 0;
+      for (uint32_t r = 0; r < C; ++r) {
+        const uint32_t pos_r = c.pos + r;
+        for (uint32_t h = 0; h < QH; ++h) {
+          const uint32_t j = h / (QH / KVH);
+          std::vector<double> s;
+          double mx = -1e300;
+          for (uint32_t p = 0; p <= pos_r; ++p) {
+            double a = 0;
+            for (uint32_t d = 0; d < HD; ++d)
+              a += double(common::bf16_to_f32(qv[(size_t(r) * QH + h) * HD + d])) *
+                   common::bf16_to_f32(kc[(size_t(p) * KVH + j) * HD + d]);
+            s.push_back(a / std::sqrt(128.0));
+            mx = std::max(mx, s.back());
+          }
+          double z = 0;
+          for (auto& x : s) z += (x = std::exp(x - mx));
+          for (uint32_t d = 0; d < HD; ++d) {
+            double o = 0;
+            for (uint32_t p = 0; p <= pos_r; ++p) o += s[p] * common::bf16_to_f32(vc[(size_t(p) * KVH + j) * HD + d]);
+            o /= z;
+            const float g = common::bf16_to_f32(sgot[(size_t(r) * QH + h) * HD + d]);
+            const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(o), 0x1p-8)) - 7);
+            if (std::fabs(g - o) > ulp && s_bad++ < 5)
+              std::fprintf(stderr, "pf split global pos %u row %u head %u dim %u: card %.6g, host %.6g\n", c.pos, r, h,
+                           d, g, o);
+          }
+        }
+      }
+      std::printf("pf split global pos %u C %u (nsp %u): %zu of %u outside one bf16 ulp\n", c.pos, C, actual_nsp, s_bad,
+                  C * QH * HD);
+      bad += s_bad;
+    }
   }
   CHECK_EQ(bad, size_t(0));
   std::puts("muse_attn_test OK");

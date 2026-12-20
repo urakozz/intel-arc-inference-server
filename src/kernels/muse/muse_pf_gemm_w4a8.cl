@@ -21,6 +21,9 @@
 #ifndef RASTER_G
 #define RASTER_G 8
 #endif
+#ifndef PFD
+#define PFD 3
+#endif
 
 #define SG 16
 #define WG_M 128
@@ -86,7 +89,7 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
            intel_sub_group_shuffle((src), (base) + 6), intel_sub_group_shuffle((src), (base) + 7))
 
 #pragma unroll
-  for (uint pf = 0; pf < 2u; ++pf) W4A8_PREFETCH(pf * SUB);
+  for (uint pf = 0; pf < (uint)PFD; ++pf) W4A8_PREFETCH(pf * SUB);
 
   for (uint g = 0; g < G; ++g) {
     int8 acci[NA][NB];
@@ -113,7 +116,7 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
         intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)qw, q_w, q_h, q_p,
                                                   (int2)((int)(nb + 16u * (uint)b), (int)(k0 / 8u)), wv[b]);
 
-      if (st + 2u < NSUB) W4A8_PREFETCH((st + 2u) * SUB);
+      if (st + (uint)PFD < NSUB) W4A8_PREFETCH((st + (uint)PFD) * SUB);
 
       // Issue group metadata loads before sub=3's 16 DPAS so memory latency hides behind XMX execution.
       if (sub == 3u) {

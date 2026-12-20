@@ -786,7 +786,8 @@ target_include_directories(muse_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAK
 target_link_libraries(muse_attn_test PRIVATE b70_l0)
 b70_target_kernel_dir(muse_attn_test)
 add_dependencies(muse_attn_test kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T256_Q32KV2_F
-                 kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_muse_prep_M1_W2048_R8192)
+                 kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_muse_pf_attn_Q32KV2_F_SPLIT
+                 kernel_muse_prep_M1_W2048_R8192)
 add_test(NAME muse_attn_test COMMAND muse_attn_test)
 set_tests_properties(muse_attn_test PROPERTIES LABELS muse_gpu)
 # The whole model on one card (runtime::muse::MuseEngine): run by hand with the checkpoint and a prompt's ids.
@@ -798,8 +799,9 @@ set(B70_MUSE_ENGINE_KERNELS ${B70_MUSE_GEMV_KERNELS} kernel_muse_sm_fq4 kernel_m
   kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
   kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T256_Q32KV2_F kernel_muse_argmax_stage1_M1
   kernel_muse_argmax_stage2 kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W0 kernel_muse_prep_M4096_I8
-  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F
-  kernel_muse_pf_attn_Q32KV2_W2048_R8192_FAST kernel_muse_pf_attn_Q32KV2_F_FAST kernel_pf_gemm_T0_B16
+  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_muse_pf_attn_Q32KV2_F_SPLIT
+  kernel_muse_pf_attn_Q32KV2_W2048_R8192_FAST kernel_muse_pf_attn_Q32KV2_F_FAST kernel_muse_pf_attn_Q32KV2_F_FAST_SPLIT
+  kernel_pf_gemm_T0_B16
   kernel_pf_gemm_T0_B16_RG8 kernel_muse_pf_gemm_fq4_A8_B1_S4 kernel_muse_pf_gemm_w4a8_RG8)
 add_dependencies(muse_decode_test ${B70_MUSE_ENGINE_KERNELS})
 

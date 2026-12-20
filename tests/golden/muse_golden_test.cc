@@ -173,8 +173,7 @@ int main(int argc, char** argv) {
                         launched.count("pf_gemm_T0_B16_RG8:pf_gemm") ||
                         launched.count("muse_pf_gemm_w4a8_RG8:muse_pf_gemm_w4a8");
     CHECK(ran_pf);
-    if (w4a8 && (prompt.size() > 320 || deterministic))
-      CHECK(launched.count("muse_pf_gemm_w4a8_RG8:muse_pf_gemm_w4a8") == 1);
+    if (w4a8) CHECK(launched.count("muse_pf_gemm_w4a8_RG8:muse_pf_gemm_w4a8") == 1);
   } else {
     CHECK(launched.count("muse_attn_M1_T256_Q32KV2_F:muse_attn_decode") == 1);
   }

@@ -88,8 +88,23 @@ inline float f16r(float f) {
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 // Exact original pairwise tree over WG = 512 (strides 256..32 in SLM, then 16..1 via SIMD32 shuffle_down in sg 0):
-// bit-identical to the flat tree with half the barriers. wg_max uses the 2-barrier two-level tree (max is associative).
+// bit-identical to the flat tree with half the barriers. Under OUT_I8=1 (l0-int8 prefill), use a 2-barrier two-level
+// sub-group reduction (matching wg_max) to cut RMSNorm barrier overhead from 7 to 2 per reduction.
 inline float wg_sum(float v, __local float* t) {
+#if OUT_I8
+  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  v = sub_group_reduce_add(v);
+  if (lane == 0u) t[sg] = v;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0u) {
+    const float r = sub_group_reduce_add(lane < 16u ? t[lane] : 0.0f);
+    if (lane == 0u) t[0] = r;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float res = t[0];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return res;
+#else
   const uint l = get_local_id(0);
   t[l] = v;
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -106,6 +121,7 @@ inline float wg_sum(float v, __local float* t) {
   const float res = t[0];
   barrier(CLK_LOCAL_MEM_FENCE);
   return res;
+#endif
 }
 inline float wg_max(float v, __local float* t) {
   const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
@@ -231,7 +247,7 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_norm_q(__global const ushort* restrict h, __global const float* restrict gain,
                           __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
                           uint Mp) {
-  __local float tmp[WG];
+  __local float tmp[16];
   __local int gsum[VPT4_H * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
   __global const ushort* restrict hr = h + (size_t)m * HIDDEN;
@@ -540,7 +556,7 @@ __kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __g
                               __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
                               uint Mp) {
   (void)ns;
-  __local float tmp[WG];
+  __local float tmp[16];
   __local int gsum[VPT4_H * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
   __global const ushort* restrict pr = part + (size_t)m * HIDDEN;
