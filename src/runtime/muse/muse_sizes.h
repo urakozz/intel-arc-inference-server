@@ -148,8 +148,8 @@ inline size_t muse_dflash_bytes(const model::Muse15Desc& d, uint32_t seqs = 1, u
   sc += (m - 1) * ((vocab_loc + 4095) / 4096) * 16 * 8 + (m - 1) * 16 * 8;   // topk part + cand/unary
   sc += m * rank * 4;                                                        // selector hid
   if (tp_world > 1u) {
-    // 2-slot fp32 P2P mailbox + (H/256 x 16) WG counters + 2-slot top-16 merge box + counters.
-    sc += size_t(2) * m * H * 4 + (H / 256) * m * 4 + size_t(2) * (m - 1) * 32 * 4 + (m - 1) * 4;
+    // 2-slot bf16-packed P2P mailbox + (H/256 x 16) WG counters + 2-slot top-16 merge box + counters.
+    sc += size_t(2) * m * (H / 2) * 4 + (H / 256) * m * 4 + size_t(2) * (m - 1) * 32 * 4 + (m - 1) * 4;
   }
   // Target verify M=16 scratch (VerifyBufs, per-card local widths; max(8*512, 16*256) == 16*256).
   sc += size_t(m) * (H * 2 + t_inter * 2 + 4 * vocab_loc * 4 + 3 * t_q_n * 2 + vocab_loc * 4 + t_inter * 2 + H * 2);

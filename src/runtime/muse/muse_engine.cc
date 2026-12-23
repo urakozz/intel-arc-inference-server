@@ -603,7 +603,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
   auto post_add = [&](uint32_t ns, const void* post_w, const void* next_w) {
     if (is_tp()) {
       l0::Kernel& ka = kernel(prep_s, "muse_post_a_tp");
-      ka.group_size(256);
+      ka.group_size(128);
       ka.arg_ptr(0, b.part);
       ka.arg(1, ns);
       ka.arg_ptr(2, peer_tp_landing_);

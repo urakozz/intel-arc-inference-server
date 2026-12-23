@@ -7,7 +7,7 @@
 //   muse_df_bf16_to_f32 grid (N / 256, n_rows), WG 256: widens bf16 [n_rows][N] to fp32 [n_rows][N] for prefill
 //                    context projection (df_w_norm / df_w_ctx_store take fp32 inputs).
 // When TP_WORLD == 2, also defines:
-//   muse_df_mail_sum      grid (H / 256, 16), WG 256: parallel fp32 P2P mailbox all-reduce of o_proj /
+//   muse_df_mail_sum      grid (H / 256, 16), WG 128: parallel bf16-packed P2P mailbox all-reduce of o_proj /
 //                    down_proj in place across all 16 rows before df_conv_add.
 //   muse_df_topk_send     grid (15, 1), WG 16: Card 1 pushes its 15 x 16 (cand, unary) pairs into Card 0's box.
 //   muse_df_topk_merge    grid (15, 1), WG 16: Card 0 receives Card 1's 15 x 16 pairs and merges into top-16 in place.
@@ -31,7 +31,7 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #define M 16
 #define TP_MROWS 16u
-#define DATA_WORDS (16u * H)
+#define DATA_WORDS (16u * (H / 2))
 #define J_CHUNKS ((H / 256) * 16)
 #define DF_NO_IDX 0x7FFFFFFFu
 #include "tp_wire.h"
@@ -107,16 +107,16 @@ __kernel void muse_df_bf16_to_f32(__global const ushort* restrict src, __global 
 }
 
 #if TP_WORLD == 2
-// Parallel TP=2 DFlash 2 exact fp32 P2P mailbox all-reduce in place across all 16 rows before df_conv_add.
-// Grid (H / 256, 16), WG 256 (16 SGs of 16 -> 416 WGs saturating PCIe P2P writes/reads like muse_post_a_tp).
+// Parallel TP=2 DFlash 2 bf16-packed P2P mailbox all-reduce in place across all 16 rows before df_conv_add.
+// Grid (H / 256, 16), WG 128 (8 SGs of 16 -> 416 WGs saturating PCIe P2P writes/reads like muse_post_a_tp).
 // Both cards sum in fixed card-0 + card-1 order so part[16][H] stays bit-identical across ranks.
-__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void muse_df_mail_sum(__global float* restrict part, __global uint* peer_land, __global uint* land,
                                __global uint* ctr, __global uint* state, uint spin_limit, uint rank) {
   __local uint s_n;
   const uint g = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
-  const uint k = g * 256u + lid;
+  const uint k0 = g * 256u + 2u * lid;
   const uint j = g * 16u + r;
   if (lid == 0u) {
     const uint n = ctr[j] + 1u;
@@ -124,12 +124,18 @@ __kernel void muse_df_mail_sum(__global float* restrict part, __global uint* pee
     s_n = n;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  const size_t slot_off = (size_t)(s_n & 1u) * (size_t)DATA_WORDS + (size_t)r * H;
-  const size_t off = (size_t)r * H + k;
-  const float loc = part[off];
-  mail_put_u32(peer_land + slot_off + k, as_uint(loc));
-  const float rem = as_float(mail_take_u32(land, slot_off + k, state, spin_limit, j));
-  part[off] = (rank == 0u) ? ((0.0f + loc) + rem) : ((0.0f + rem) + loc);
+  const size_t slot_off = (size_t)(s_n & 1u) * (size_t)DATA_WORDS + (size_t)r * (H / 2u);
+  const size_t off = (size_t)r * H + k0;
+  const ushort b0 = rne_bf16(part[off]);
+  const ushort b1 = rne_bf16(part[off + 1u]);
+  const uint raw = (uint)b0 | ((uint)b1 << 16);
+  const uint p = (raw == ~0u) ? 0x7fc07fc0u : raw;
+  mail_put_u32(peer_land + slot_off + (k0 >> 1), p);
+  const uint w = mail_take_u32(land, slot_off + (k0 >> 1), state, spin_limit, j);
+  const float a0 = bf16f((ushort)(p & 0xFFFFu)), a1 = bf16f((ushort)(p >> 16));
+  const float r0 = bf16f((ushort)(w & 0xFFFFu)), r1 = bf16f((ushort)(w >> 16));
+  part[off] = (rank == 0u) ? ((0.0f + a0) + r0) : ((0.0f + r0) + a0);
+  part[off + 1u] = (rank == 0u) ? ((0.0f + a1) + r1) : ((0.0f + r1) + a1);
 }
 
 // Card 1 pushes its 15 x 16 (cand, unary) pairs (1,920 B) directly into Card 0's 2-slot box.
