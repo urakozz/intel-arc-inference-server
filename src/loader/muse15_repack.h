@@ -44,6 +44,12 @@ void muse_repack_rows(const common::Fq4Packed& part, uint32_t N, uint32_t n0, Mu
 // at row r0) and, when `dst_scale` and `dst_offset` are non-null, transposes all K/256 scale/offset groups into them.
 void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n0, uint32_t r0, uint32_t r1,
                            uint32_t* dst_codes, uint16_t* dst_scale, uint16_t* dst_offset);
+// General N- and K-sliced zero-bounce repack for tensor parallel sharding: transposes source rows
+// [src_n0, src_n0 + src_n_cnt) and K-word rows [r0, r1) / scale-offset groups [g0, g1) into destination columns
+// [dst_n0, dst_n0 + src_n_cnt) of a matrix pitched by `dst_N` columns.
+void muse_repack_slice_into(const common::Fq4Packed& part, uint32_t src_n0, uint32_t src_n_cnt, uint32_t dst_N,
+                            uint32_t dst_n0, uint32_t r0, uint32_t r1, uint32_t g0, uint32_t g1, uint32_t* dst_codes,
+                            uint16_t* dst_scale, uint16_t* dst_offset);
 
 // The sliding layers' RoPE table fp32 [max_len][2][head_dim / 2], cos at [p][0][i], sin at [p][1][i], NOT rounded to
 // bf16 (the qat recipe rotates in fp32): inv[i] = 1 / powf(theta, float(2i) / head_dim), ang = float(p) x inv[i].
@@ -70,6 +76,10 @@ class MuseCheckpoint {
   void check_names() const;
   void repack_layer(uint32_t layer, MuseHostLayer& out);
   void repack_layer_into(uint32_t layer, uint32_t* codes[4], uint16_t* scale[4], uint16_t* offset[4], float* norms);
+  // Tensor-parallel layer repack for card `rank` of `world` (1 or 2): splits QkvG/GateUp column-wise per part and
+  // OProj/Down row-wise along K/group boundaries; replicates the 4 layer norms.
+  void repack_layer_tp_into(uint32_t layer, uint32_t rank, uint32_t world, uint32_t* codes[4], uint16_t* scale[4],
+                            uint16_t* offset[4], float* norms);
   MuseEmbedSrc embed();
   std::vector<float> final_norm();   // plain w [hidden]
   void lm_head(MuseHostLinear& out);

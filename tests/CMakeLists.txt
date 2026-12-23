@@ -6180,6 +6180,16 @@ add_test(NAME muse_slots_test
                  "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
 set_tests_properties(muse_slots_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
 
+add_executable(muse_tp_test runtime/muse_tp_test.cc)
+target_include_directories(muse_tp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_tp_test PRIVATE b70_muse_runtime b70_server)
+b70_target_kernel_dir(muse_tp_test)
+add_dependencies(muse_tp_test ${B70_MUSE_ENGINE_KERNELS} ${B70_MUSE_VERIFY_KERNELS} ${B70_MUSE_DFLASH_KERNELS}
+                 ${B70_MUSE_TP_KERNELS})
+add_test(NAME muse_tp_test
+         COMMAND muse_tp_test "${B70_MUSE15_SNAPSHOT}" "${B70_MUSE15_DFLASH_SNAPSHOT}")
+set_tests_properties(muse_tp_test PROPERTIES LABELS "muse_gpu;two_cards;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 add_executable(muse_golden_test golden/muse_golden_test.cc)
 target_include_directories(muse_golden_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_golden_test PRIVATE b70_muse_runtime b70_loader)

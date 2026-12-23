@@ -139,8 +139,9 @@ void muse_linear_init(uint32_t K, uint32_t N, MuseHostLinear& out) {
   out.offset.resize(G * N);
 }
 
-void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n0, uint32_t r0, uint32_t r1,
-                           uint32_t* dst_codes, uint16_t* dst_scale, uint16_t* dst_offset) {
+void muse_repack_slice_into(const common::Fq4Packed& part, uint32_t src_n0, uint32_t src_n_cnt, uint32_t dst_N,
+                            uint32_t dst_n0, uint32_t r0, uint32_t r1, uint32_t g0, uint32_t g1, uint32_t* dst_codes,
+                            uint16_t* dst_scale, uint16_t* dst_offset) {
   const uint32_t K = part.K, G = K / 256;
   auto chunk = [&](uint32_t nb0, uint32_t nb1) {
     uint32_t ctile[32][32];
@@ -151,7 +152,7 @@ void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n
         for (uint32_t rb = r0; rb < r1; rb += 32) {
           const uint32_t rlen = std::min(32u, r1 - rb);
           for (uint32_t n = 0; n < nlen; ++n) {
-            const uint8_t* src = part.codes + size_t(nb + n) * (K / 2) + size_t(rb) * 4;
+            const uint8_t* src = part.codes + size_t(src_n0 + nb + n) * (K / 2) + size_t(rb) * 4;
             for (uint32_t r = 0; r < rlen; ++r) {
               uint32_t v;
               std::memcpy(&v, src + size_t(r) * 4, 4);
@@ -160,21 +161,21 @@ void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n
             }
           }
           for (uint32_t r = 0; r < rlen; ++r)
-            std::memcpy(&dst_codes[size_t(rb - r0 + r) * N + n0 + nb], ctile[r], size_t(nlen) * 4);
+            std::memcpy(&dst_codes[size_t(rb - r0 + r) * dst_N + dst_n0 + nb], ctile[r], size_t(nlen) * 4);
         }
       }
       if (dst_scale && dst_offset) {
-        for (uint32_t gb = 0; gb < G; gb += 32) {
-          const uint32_t glen = std::min(32u, G - gb);
+        for (uint32_t gb = g0; gb < g1; gb += 32) {
+          const uint32_t glen = std::min(32u, g1 - gb);
           for (uint32_t n = 0; n < nlen; ++n) {
-            const size_t base = size_t(nb + n) * G + gb;
+            const size_t base = size_t(src_n0 + nb + n) * G + gb;
             for (uint32_t g = 0; g < glen; ++g) {
               stile[g][n] = part.scale[base + g];
               otile[g][n] = part.offset[base + g];
             }
           }
           for (uint32_t g = 0; g < glen; ++g) {
-            const size_t dst = size_t(gb + g) * N + n0 + nb;
+            const size_t dst = size_t(gb - g0 + g) * dst_N + dst_n0 + nb;
             std::memcpy(&dst_scale[dst], stile[g], size_t(nlen) * 2);
             std::memcpy(&dst_offset[dst], otile[g], size_t(nlen) * 2);
           }
@@ -183,21 +184,26 @@ void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n
     }
   };
   const unsigned hw = std::min(12u, std::max(1u, std::thread::hardware_concurrency()));
-  const size_t work = dst_codes ? size_t(part.N) * (r1 - r0) : size_t(part.N) * G;
-  const unsigned nt = (work >= (1u << 20) && part.N >= 64) ? hw : 1u;
+  const size_t work = dst_codes ? size_t(src_n_cnt) * (r1 - r0) : size_t(src_n_cnt) * (g1 - g0);
+  const unsigned nt = (work >= (1u << 20) && src_n_cnt >= 64) ? hw : 1u;
   if (nt == 1u) {
-    chunk(0, part.N);
+    chunk(0, src_n_cnt);
     return;
   }
-  const uint32_t step = (((part.N + nt - 1) / nt) + 31u) & ~31u;
+  const uint32_t step = (((src_n_cnt + nt - 1) / nt) + 31u) & ~31u;
   std::vector<std::thread> pool;
   pool.reserve(nt - 1);
   for (unsigned t = 1; t < nt; ++t) {
-    const uint32_t lo = t * step, hi = std::min(part.N, lo + step);
+    const uint32_t lo = t * step, hi = std::min(src_n_cnt, lo + step);
     if (lo < hi) pool.emplace_back(chunk, lo, hi);
   }
-  chunk(0, std::min(part.N, step));
+  chunk(0, std::min(src_n_cnt, step));
   for (std::thread& th : pool) th.join();
+}
+
+void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n0, uint32_t r0, uint32_t r1,
+                           uint32_t* dst_codes, uint16_t* dst_scale, uint16_t* dst_offset) {
+  muse_repack_slice_into(part, 0, part.N, N, n0, r0, r1, 0, part.K / 256, dst_codes, dst_scale, dst_offset);
 }
 
 void muse_repack_rows(const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out) {
@@ -223,33 +229,53 @@ void MuseCheckpoint::linear(const std::string& prefix, const MuseLinear& w, Muse
                            " rows, the linear " + std::to_string(N));
 }
 
-void MuseCheckpoint::repack_layer_into(uint32_t layer, uint32_t* codes[4], uint16_t* scale[4],
-                                       uint16_t* offset[4], float* norms) {
+void MuseCheckpoint::repack_layer_tp_into(uint32_t layer, uint32_t rank, uint32_t world, uint32_t* codes[4],
+                                          uint16_t* scale[4], uint16_t* offset[4], float* norms) {
   if (layer >= d_.layers)
     throw std::out_of_range("load_muse15: layer " + std::to_string(layer) + " of " + std::to_string(d_.layers));
+  if ((world != 1u && world != 2u) || rank >= world)
+    throw std::invalid_argument("load_muse15: invalid TP rank/world");
   const std::string lp = Muse15Desc::layer_prefix(layer);
   const std::vector<MuseLinearId> ids = d_.layer_linears();
   for (size_t i = 0; i < ids.size(); ++i) {
     const MuseLinear w = d_.linear(ids[i]);
-    uint32_t n0 = 0;
+    const bool col_split = (w.id == MuseLinearId::QkvG || w.id == MuseLinearId::GateUp);
+    const bool row_split = (w.id == MuseLinearId::OProj || w.id == MuseLinearId::Down);
+    const uint32_t dst_N = col_split ? w.N / world : w.N;
+    const uint32_t k_loc = row_split ? w.K / world : w.K;
+    if (row_split && (k_loc % d_.group != 0u))
+      throw std::logic_error("load_muse15: K=" + std::to_string(w.K) + " cannot split into " + std::to_string(world) +
+                             " whole groups of " + std::to_string(d_.group));
+    const uint32_t r0 = row_split ? rank * (k_loc / 8u) : 0u;
+    const uint32_t r1 = r0 + k_loc / 8u;
+    const uint32_t g0 = row_split ? rank * (k_loc / d_.group) : 0u;
+    const uint32_t g1 = g0 + k_loc / d_.group;
+    uint32_t dst_n0 = 0;
     for (size_t pi = 0; pi < w.parts.size(); ++pi) {
       uint32_t pn = w.N;
       if (w.id == MuseLinearId::QkvG) pn = (pi == 1 || pi == 2) ? d_.kv_n() : d_.q_n();
       if (w.id == MuseLinearId::GateUp) pn = d_.inter;
       const Packed p = packed(lp + w.parts[pi], w.K, pn);
-      muse_repack_rows_into(common::Fq4Packed{w.K, pn, p.codes, p.scale, p.offset}, w.N, n0, 0, w.K / 8, codes[i],
-                            scale[i], offset[i]);
-      n0 += pn;
+      const uint32_t src_n_cnt = col_split ? pn / world : pn;
+      const uint32_t src_n0 = col_split ? rank * src_n_cnt : 0u;
+      muse_repack_slice_into(common::Fq4Packed{w.K, pn, p.codes, p.scale, p.offset}, src_n0, src_n_cnt, dst_N, dst_n0,
+                             r0, r1, g0, g1, codes[i], scale[i], offset[i]);
+      dst_n0 += src_n_cnt;
     }
-    if (n0 != w.N)
-      throw std::logic_error("load_muse15: '" + lp + w.parts[0] + "...' parts hold " + std::to_string(n0) +
-                             " rows, the linear " + std::to_string(w.N));
+    if (dst_n0 != dst_N)
+      throw std::logic_error("load_muse15: '" + lp + w.parts[0] + "...' parts hold " + std::to_string(dst_n0) +
+                             " rows, expected " + std::to_string(dst_N));
   }
   for (int j = 0; j < 4; ++j) {
     const uint16_t* w = bf16(lp + kNorms[j] + ".weight", d_.hidden);
     for (uint32_t i = 0; i < d_.hidden; ++i)
       norms[size_t(j) * d_.hidden + i] = common::bf16_to_f32(common::f32_to_bf16(common::bf16_to_f32(w[i]) + 1.0f));
   }
+}
+
+void MuseCheckpoint::repack_layer_into(uint32_t layer, uint32_t* codes[4], uint16_t* scale[4],
+                                       uint16_t* offset[4], float* norms) {
+  repack_layer_tp_into(layer, 0, 1, codes, scale, offset, norms);
 }
 
 void MuseCheckpoint::repack_layer(uint32_t layer, MuseHostLayer& out) {

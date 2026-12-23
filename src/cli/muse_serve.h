@@ -202,7 +202,9 @@ struct MuseEngineAdapterT : server::EngineIface {
   uint32_t restore_grid() override { return eng.restore_grid_on() ? runtime::kRestoreGrid : 1; }
   size_t state_bytes() override { return eng.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
-  uint64_t kv_form() override { return kMuse15StoreKey | (eng.pf_w4a8() ? 1ull : 0ull); }
+  uint64_t kv_form() override {
+    return kMuse15StoreKey | (eng.pf_w4a8() ? 1ull : 0ull) | (eng.is_tp() ? 2ull : 0ull);
+  }
   void save_state(void* host) override {
     flush_commit();
     eng.save_state(host);
@@ -570,7 +572,9 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   uint32_t restore_grid() override { return eng_.restore_grid_on() ? runtime::kRestoreGrid : 1; }
   size_t state_bytes() override { return eng_.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng_.kv_bytes(n); }
-  uint64_t kv_form() override { return kMuse15StoreKey | (eng_.pf_w4a8() ? 1ull : 0ull); }
+  uint64_t kv_form() override {
+    return kMuse15StoreKey | (eng_.pf_w4a8() ? 1ull : 0ull) | (eng_.is_tp() ? 2ull : 0ull);
+  }
   uint64_t drafter_key() override { return eng_.drafter_key(); }
 
   void save_state(uint32_t slot, void* host) override {

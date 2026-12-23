@@ -238,12 +238,115 @@ int main() {
   }
   CHECK_EQ(mismatches, size_t(0));
 
-  // 5. the real model on the card
+  // 5. the real model on the card (1-card and TP=2)
   const Muse15Desc& real = model::muse15();
   CHECK_EQ(loader::muse_layer_bytes(real), size_t(249626624));
   CHECK_EQ(loader::muse_weight_bytes(real), size_t(14367468544));
+  CHECK_EQ(loader::muse_layer_tp_bytes(real, 2), size_t(124866560));
+  CHECK_EQ(loader::muse_weight_tp_bytes(real, 2), size_t(7533230848));
+
+  // 6. TP=2 layer + lm_head split: rank 0 and rank 1 slices reconstruct every code, scale and offset of the 1-card
+  //    weights bit for bit.
+  {
+    Muse15Desc dt = d;
+    dt.q_heads = 8;
+    dt.kv_heads = 2;
+    dt.head_dim = 64;   // q_n = 512 -> 256/card (whole group), kv_n = 128 -> 64/card
+    dt.inter = 1024;    // 512/card (2 whole groups)
+    dt.vocab = 300;     // 150/card
+    sw::Tensors ts_tp = checkpoint(dt);
+    sw::write_checkpoint(dir / "tp", ts_tp);
+    const loader::SafetensorsSet set((dir / "tp").string() + "/");
+    loader::MuseCheckpoint ck_full(dt, set), ck0(dt, set), ck1(dt, set);
+    const std::vector<MuseLinearId> ids = dt.layer_linears();
+    for (uint32_t l = 0; l < dt.layers; ++l) {
+      loader::MuseHostLayer full;
+      ck_full.repack_layer(l, full);
+      loader::MuseHostLayer half[2];
+      for (uint32_t r = 0; r < 2; ++r) {
+        uint32_t* cp[4];
+        uint16_t *sp[4], *op[4];
+        for (size_t i = 0; i < ids.size(); ++i) {
+          const model::MuseLinear w = dt.linear(ids[i]);
+          const bool col = (w.id == MuseLinearId::QkvG || w.id == MuseLinearId::GateUp);
+          const uint32_t kl = col ? w.K : w.K / 2, nl = col ? w.N / 2 : w.N;
+          loader::muse_linear_init(kl, nl, half[r].lin[i]);
+          cp[i] = half[r].lin[i].codes.data();
+          sp[i] = half[r].lin[i].scale.data();
+          op[i] = half[r].lin[i].offset.data();
+        }
+        half[r].norms.resize(size_t(4) * dt.hidden);
+        (r == 0 ? ck0 : ck1).repack_layer_tp_into(l, r, 2, cp, sp, op, half[r].norms.data());
+        CHECK(half[r].norms == full.norms);
+      }
+      // Verify QkvG (per-part column split: q|k|v|g) and GateUp (gate|up)
+      for (size_t idx : {size_t(0), size_t(2)}) {
+        const model::MuseLinear w = dt.linear(ids[idx]);
+        const uint32_t rows = w.K / 8, G = w.K / 256, n_full = w.N, n_half = w.N / 2;
+        std::vector<uint32_t> part_ns = (idx == 0)
+                                            ? std::vector<uint32_t>{dt.q_n(), dt.kv_n(), dt.kv_n(), dt.q_n()}
+                                            : std::vector<uint32_t>{dt.inter, dt.inter};
+        uint32_t off_full = 0, off_half = 0;
+        for (uint32_t pn : part_ns) {
+          const uint32_t ph = pn / 2;
+          for (uint32_t r = 0; r < 2; ++r) {
+            for (uint32_t kr = 0; kr < rows; ++kr)
+              for (uint32_t c = 0; c < ph; ++c)
+                CHECK_EQ(half[r].lin[idx].codes[size_t(kr) * n_half + off_half + c],
+                         full.lin[idx].codes[size_t(kr) * n_full + off_full + r * ph + c]);
+            for (uint32_t g = 0; g < G; ++g)
+              for (uint32_t c = 0; c < ph; ++c) {
+                CHECK_EQ(half[r].lin[idx].scale[size_t(g) * n_half + off_half + c],
+                         full.lin[idx].scale[size_t(g) * n_full + off_full + r * ph + c]);
+                CHECK_EQ(half[r].lin[idx].offset[size_t(g) * n_half + off_half + c],
+                         full.lin[idx].offset[size_t(g) * n_full + off_full + r * ph + c]);
+              }
+          }
+          off_full += pn;
+          off_half += ph;
+        }
+      }
+      // Verify OProj and Down (row-parallel K-split)
+      for (size_t idx : {size_t(1), size_t(3)}) {
+        const model::MuseLinear w = dt.linear(ids[idx]);
+        const uint32_t r_half = (w.K / 2) / 8, g_half = (w.K / 2) / 256, N = w.N;
+        for (uint32_t r = 0; r < 2; ++r) {
+          for (uint32_t kr = 0; kr < r_half; ++kr)
+            for (uint32_t c = 0; c < N; ++c)
+              CHECK_EQ(half[r].lin[idx].codes[size_t(kr) * N + c],
+                       full.lin[idx].codes[size_t(r * r_half + kr) * N + c]);
+          for (uint32_t g = 0; g < g_half; ++g)
+            for (uint32_t c = 0; c < N; ++c) {
+              CHECK_EQ(half[r].lin[idx].scale[size_t(g) * N + c],
+                       full.lin[idx].scale[size_t(r * g_half + g) * N + c]);
+              CHECK_EQ(half[r].lin[idx].offset[size_t(g) * N + c],
+                       full.lin[idx].offset[size_t(r * g_half + g) * N + c]);
+            }
+        }
+      }
+    }
+    // Verify lm_head vocab shard slice
+    loader::MuseHostLinear hfull;
+    ck_full.lm_head(hfull);
+    const common::Fq4Packed hp = ck0.lm_head_packed();
+    const uint32_t vh = dt.vocab / 2, rows = dt.hidden / 8, G = dt.hidden / 256;
+    for (uint32_t r = 0; r < 2; ++r) {
+      loader::MuseHostLinear hh;
+      loader::muse_linear_init(dt.hidden, vh, hh);
+      loader::muse_repack_slice_into(hp, r * vh, vh, vh, 0, 0, rows, 0, G, hh.codes.data(), hh.scale.data(),
+                                     hh.offset.data());
+      for (uint32_t kr = 0; kr < rows; ++kr)
+        for (uint32_t c = 0; c < vh; ++c)
+          CHECK_EQ(hh.codes[size_t(kr) * vh + c], hfull.codes[size_t(kr) * dt.vocab + r * vh + c]);
+      for (uint32_t g = 0; g < G; ++g)
+        for (uint32_t c = 0; c < vh; ++c) {
+          CHECK_EQ(hh.scale[size_t(g) * vh + c], hfull.scale[size_t(g) * dt.vocab + r * vh + c]);
+          CHECK_EQ(hh.offset[size_t(g) * vh + c], hfull.offset[size_t(g) * dt.vocab + r * vh + c]);
+        }
+    }
+  }
 
   fs::remove_all(dir);
-  std::printf("muse15_repack_test: ok (%u layers, bit for bit)\n", d.layers);
+  std::printf("muse15_repack_test: ok (%u layers + TP=2 split, bit for bit)\n", d.layers);
   return 0;
 }

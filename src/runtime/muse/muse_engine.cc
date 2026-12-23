@@ -417,30 +417,138 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   }
 }
 
-// A profiled list: one timestamp event a launch and its family's name.
-struct MuseEngine::Prof {
-  uint32_t cap;
-  l0::EventPool pool;
-  std::vector<l0::Event> ev;
-  std::vector<std::string> fam;
-  explicit Prof(l0::Context& ctx, uint32_t max_events = 2048) : cap(max_events), pool(ctx, max_events) {
-    ev.reserve(max_events);
+// TP=2 per-card constructor: allocates weight, KV, decode scratch and TP mailbox buffers without opening the
+// checkpoint (MuseTpEngine streams both cards from one disk read, wires peer pointers, and calls finish_tp_init()).
+MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t max_len, bool taps, bool pf_w4a8,
+                       bool deterministic, uint32_t max_num_seqs, Tp tp)
+    : ctx_(ctx),
+      q_(ctx),
+      fence_(q_),
+      imm_(l0::CmdList::immediate(ctx)),
+      d_(d),
+      tp_(tp),
+      max_len_(max_len),
+      seqs_(max_num_seqs),
+      slots_(max_num_seqs),
+      pf_w4a8_(pf_w4a8),
+      deterministic_(deterministic),
+      list_(l0::CmdList::regular(ctx)) {
+  if (seqs_ == 0 || seqs_ > kMaxSeqs)
+    throw std::invalid_argument("muse: max_num_seqs must be in 1.." + std::to_string(kMaxSeqs));
+  if (tp_.world != 2u || tp_.rank >= tp_.world)
+    throw std::invalid_argument("muse: TP constructor expects world == 2 and rank in {0, 1}");
+  auto alloc_dev = [&](size_t bytes) {
+    const size_t sz = std::max<size_t>(bytes, 64);
+    vram_used_ += sz;
+    return std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, sz);
+  };
+  const std::vector<MuseLinearId> ids = d_.layer_linears();
+  layers_.resize(d_.layers);
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    Layer& L = layers_[l];
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const model::MuseLinear w = d_.linear(ids[i]);
+      const bool col = (w.id == MuseLinearId::QkvG || w.id == MuseLinearId::GateUp);
+      const uint32_t kl = col ? w.K : w.K / tp_.world;
+      const uint32_t nl = col ? w.N / tp_.world : w.N;
+      const LinearCfg cfg = linear_cfg(ids[i]);
+      const size_t cb = size_t(kl / 8) * nl * 4, sb = size_t(kl / 256) * nl * 2;
+      Linear& dl = L.lin[i];
+      dl.K = kl;
+      dl.N = nl;
+      dl.S = cfg.S;
+      dl.nc2 = cfg.nc2;
+      dl.codes = alloc_dev(cb);
+      dl.scale = alloc_dev(sb);
+      dl.offset = alloc_dev(sb);
+      weight_bytes_ += cb + 2 * sb;
+    }
+    L.norms = alloc_dev(size_t(4) * d_.hidden * 4);
+    if (d_.is_sliding(l)) {
+      L.k = up(nullptr, size_t(seqs_) * kRing * kv_n_loc() * 2);
+      L.v = up(nullptr, size_t(seqs_) * kRing * kv_n_loc() * 2);
+    } else {
+      L.k = up(nullptr, size_t(seqs_) * max_len * kv_heads_loc() * 16 * 4);
+      L.v = up(nullptr, size_t(seqs_) * max_len * kv_heads_loc() * 16 * 4);
+      L.kv_so = up(nullptr, size_t(seqs_) * max_len * kv_heads_loc() * 8 * 4);
+    }
   }
-  l0::Event* next(const std::string& f) {
-    if (ev.size() >= cap) throw std::overflow_error("muse: profile event pool exceeded (" + std::to_string(cap) + ")");
-    ev.emplace_back(pool, uint32_t(ev.size()));
-    fam.push_back(f);
-    return &ev.back();
+  {
+    const LinearCfg cfg = linear_cfg(MuseLinearId::LmHead);
+    const uint32_t hk = d_.hidden, hn = vocab_loc();
+    const size_t cb = size_t(hk / 8) * hn * 4, sb = size_t(hk / 256) * hn * 2;
+    head_.K = hk;
+    head_.N = hn;
+    head_.S = cfg.S;
+    head_.nc2 = cfg.nc2;
+    head_.codes = alloc_dev(cb);
+    head_.scale = alloc_dev(sb);
+    head_.offset = alloc_dev(sb);
+    weight_bytes_ += cb + 2 * sb;
   }
-};
+  emb_codes_ = alloc_dev(size_t(d_.vocab) * d_.hidden / 2);
+  emb_scale_ = alloc_dev(size_t(d_.vocab) * (d_.hidden / 256) * 2);
+  emb_offset_ = alloc_dev(size_t(d_.vocab) * (d_.hidden / 256) * 2);
+  final_norm_ = alloc_dev(size_t(d_.hidden) * 4);
+  rope_ = alloc_dev(size_t(max_len) * d_.head_dim * 4);
+
+  Control c{};
+  ctrl_ = up(&c, sizeof(Control));
+  h_ = up(nullptr, size_t(d_.hidden) * 2);
+  xq_ = up(nullptr, size_t(inter_loc()) * 2);
+  const size_t part = std::max({size_t(2) * qkvg_n_loc(), size_t(4) * d_.hidden, size_t(2) * inter_loc(),
+                                size_t(4) * vocab_loc()});
+  part_ = up(nullptr, part * 4);
+  qv_ = up(nullptr, size_t(q_n_loc()) * 2);
+  g_ = up(nullptr, size_t(q_n_loc()) * 2);
+  attn_acc_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * d_.head_dim * 4);
+  attn_ms_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * 8);
+  attn_out_ = up(nullptr, size_t(q_n_loc()) * 2);
+  logits_ = up(nullptr, size_t(vocab_loc()) * 4);
+  argmax_part_ = up(nullptr, size_t(argmax_groups()) * 2 * 4);
+  sw_h_ = up(nullptr, size_t(inter_loc()) * 2);
+  sw_amax_ = up(nullptr, size_t(inter_loc() / 256) * 4);
+  post_a_ = up(nullptr, size_t(d_.hidden) * 2);
+  post_ssa_ = up(nullptr, size_t(d_.hidden / 256) * 4);
+  post_ssh_ = up(nullptr, size_t(d_.hidden / 256) * 4);
+  post_mh_ = up(nullptr, size_t(d_.hidden / 256) * 4);
+  post_mn_ = up(nullptr, size_t(d_.hidden / 256) * 4);
+  if (taps) taps_ = up(nullptr, size_t(d_.layers + 1) * d_.hidden * 2);
+  tp_landing_ = up(nullptr, size_t(2) * kDflashM * d_.hidden * 4);
+  tp_ctr_ = up(nullptr, size_t(d_.hidden / 256) * kDflashM * 4);
+  tp_state_ = up(nullptr, size_t(8) * 4);
+  tp_state_host_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, tp_state_->size());
+  reset_tp_crossings();
+}
+
+void MuseEngine::reset_tp_crossings() {
+  if (!is_tp()) return;
+  imm_.fill(tp_landing_->ptr(), 0u, tp_landing_->size());
+  imm_.fill(tp_ctr_->ptr(), 0u, tp_ctr_->size());
+  imm_.fill(tp_state_->ptr(), 0u, tp_state_->size());
+  std::memset(tp_state_host_->ptr(), 0, tp_state_host_->size());
+}
+
+void MuseEngine::finish_tp_init(void* peer_tp_landing, uint32_t spin_limit) {
+  peer_tp_landing_ = peer_tp_landing;
+  spin_limit_ = spin_limit;
+  record(list_, nullptr);
+  for (uint32_t s = 0; s < seqs_; ++s) {
+    select_slot(s);
+    cur().kv_dirty_pos = max_len_;
+    reset();
+  }
+  select_slot(0);
+  reset_tp_crossings();
+}
 
 void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam, uint32_t M,
                       void* part_out) {
   // XMX DPAS muse_sm_fq4 (AHEAD=2 128-K pair loop, single-slice fp32 output) across M in {1, 2, 4, 8, 16}.
-  // Uses KS=3 on q|k|v|g (K=6656, N=8704) and KS=4 on all other shapes; MAX_M=8 (two 8r reads + ushort2 pack) for
-  // M<=8 and MAX_M=16 (single 16r read + ushort16 pack) for M>8 sum the exact same groups in the exact same order
-  // (bitwise Property R).
-  const bool ks3 = (w.K == 6656 && w.N == 8704);
+  // Uses KS=3 on q|k|v|g (K=6656, N=8704) and TP down_proj (K=9984, N=6656: 78 pairs / 3 = 26 exact) and KS=4 on all
+  // other shapes; MAX_M=8 (two 8r reads + ushort2 pack) for M<=8 and MAX_M=16 (single 16r read + ushort16 pack) for
+  // M>8 sum the exact same groups in the exact same order (bitwise Property R).
+  const bool ks3 = (w.K == 6656 && w.N == 8704) || (w.K == 9984 && w.N == 6656);
   const char* bin = ks3 ? (M <= 8 ? "muse_sm_fq4_KS3_M8" : "muse_sm_fq4_KS3_M16")
                         : (M <= 8 ? "muse_sm_fq4_M8" : "muse_sm_fq4");
   l0::Kernel& k = kernel(bin, "muse_sm_fq4");
@@ -471,9 +579,12 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
   const std::string ms = std::to_string(M);
-  const std::string prep_s = "muse_prep_M" + ms + "_W2048_R8192", prep_g = "muse_prep_M" + ms + "_W0";
-  const std::string attn_s = "muse_attn_M" + ms + "_T34_Q32KV2_W2048_R8192",
-                    attn_g = "muse_attn_M" + ms + "_T256_Q32KV2_F";
+  const std::string tp_sfx = is_tp() ? "_TP" : "";
+  const std::string prep_s = "muse_prep_M" + ms + "_W2048_R8192" + tp_sfx;
+  const std::string prep_g = "muse_prep_M" + ms + "_W0" + tp_sfx;
+  const std::string qkv_tag = is_tp() ? "Q16KV1" : "Q32KV2";
+  const std::string attn_s = "muse_attn_M" + ms + "_T34_" + qkv_tag + "_W2048_R8192";
+  const std::string attn_g = "muse_attn_M" + ms + "_T256_" + qkv_tag + "_F";
   const size_t H = d_.hidden;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto tap = [&](uint32_t i) {
@@ -481,16 +592,32 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
   };
 
   // 3-phase multi-WG post-add + norm (26 WGs of 256 across all 26 Xe-cores for cold norm weights): 0.41-0.92 ms
-  // across M=1..16 vs 1.75 ms for single-WG on 1 Xe-core.
+  // across M=1..16 vs 1.75 ms for single-WG on 1 Xe-core. Under TP=2, phase 1 fuses the P2P mailbox all-reduce.
   const uint32_t pg = d_.hidden / 256;
   auto post_add = [&](uint32_t ns, const void* post_w, const void* next_w) {
-    l0::Kernel& ka = kernel(prep_s, "muse_post_a");
-    ka.group_size(256);
-    ka.arg_ptr(0, b.part);
-    ka.arg(1, ns);
-    ka.arg_ptr(2, b.post_a);
-    ka.arg_ptr(3, b.post_ssa);
-    launch(ka, "post-add + norm", pg, M);
+    if (is_tp()) {
+      l0::Kernel& ka = kernel(prep_s, "muse_post_a_tp");
+      ka.group_size(256);
+      ka.arg_ptr(0, b.part);
+      ka.arg(1, ns);
+      ka.arg_ptr(2, peer_tp_landing_);
+      ka.arg_ptr(3, tp_landing_->ptr());
+      ka.arg_ptr(4, tp_ctr_->ptr());
+      ka.arg_ptr(5, tp_state_->ptr());
+      ka.arg(6, spin_limit_);
+      ka.arg(7, tp_.rank);
+      ka.arg_ptr(8, b.post_a);
+      ka.arg_ptr(9, b.post_ssa);
+      launch(ka, "tp all-reduce + post_a", pg, M);
+    } else {
+      l0::Kernel& ka = kernel(prep_s, "muse_post_a");
+      ka.group_size(256);
+      ka.arg_ptr(0, b.part);
+      ka.arg(1, ns);
+      ka.arg_ptr(2, b.post_a);
+      ka.arg_ptr(3, b.post_ssa);
+      launch(ka, "post-add + norm", pg, M);
+    }
     l0::Kernel& kh = kernel(prep_s, "muse_post_h");
     kh.group_size(256);
     kh.arg_ptr(0, b.post_a);
@@ -546,7 +673,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
     ap.arg_ptr(5, ly.k->ptr());
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, b.g);
-    launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, M);
+    launch(ap, "attn prep", 2 * q_heads_loc() + 2 * kv_heads_loc(), M);
     const bool use_shared = !sl && shared_rg > 1u;
     l0::Kernel& dec = kernel(sl ? attn_s : attn_g, use_shared ? "muse_attn_decode_shared" : "muse_attn_decode");
     dec.group_size(use_shared ? 32u * shared_rg : 32u);
@@ -562,10 +689,10 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
       dec.arg_ptr(5, b.attn_acc);
       dec.arg_ptr(6, b.attn_ms);
     }
-    launch(dec, sl ? "attn sliding" : "attn global", d_.kv_heads, sl ? kSlidingTgt : kFullTgt,
+    launch(dec, sl ? "attn sliding" : "attn global", kv_heads_loc(), sl ? kSlidingTgt : kFullTgt,
            use_shared ? M / shared_rg : M);
     l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce_gate_q");
-    red.group_size(1024);
+    red.group_size(q_heads_loc() * 32u);
     red.arg_ptr(0, ctrl_->ptr());
     red.arg_ptr(1, b.attn_acc);
     red.arg_ptr(2, b.attn_ms);
@@ -606,17 +733,33 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
   hd.arg_ptr(0, b.part);
   hd.arg(1, 1u);
   hd.arg_ptr(2, b.logits);
-  launch(hd, "head + argmax", (d_.vocab + 255) / 256, M);
-  l0::Kernel& a1 = kernel("muse_argmax_stage1_M1", "argmax_stage1");
-  a1.group_size(256);
-  a1.arg_ptr(0, b.logits);
-  a1.arg_ptr(1, b.argmax_part);
-  launch(a1, "head + argmax", kArgmaxGroups, M);
-  l0::Kernel& a2 = kernel(M > 8 ? "muse_argmax_stage2_W16" : "muse_argmax_stage2", "argmax_stage2");
-  a2.group_size(256);
-  a2.arg_ptr(0, ctrl_->ptr());
-  a2.arg_ptr(1, b.argmax_part);
-  launch(a2, "head + argmax", 1, 1);
+  launch(hd, "head + argmax", (vocab_loc() + 255) / 256, M);
+  if (is_tp()) {
+    const std::string abin =
+        (M > 8 ? "muse_tp_argmax_W16_B" : "muse_tp_argmax_B") + std::to_string(tp_.rank * vocab_loc());
+    l0::Kernel& a1 = kernel(abin, "tp_argmax_stage1");
+    a1.group_size(256);
+    a1.arg_ptr(0, b.logits);
+    a1.arg_ptr(1, b.argmax_part);
+    launch(a1, "head + argmax", argmax_groups(), M);
+    l0::Kernel& a2 = kernel(abin, "tp_argmax_stage2");
+    a2.group_size(256);
+    a2.arg_ptr(0, ctrl_->ptr());
+    a2.arg_ptr(1, b.argmax_part);
+    launch(a2, "head + argmax", 1, 1);
+    L.copy(tp_state_host_->ptr(), tp_state_->ptr(), tp_state_->size());
+  } else {
+    l0::Kernel& a1 = kernel("muse_argmax_stage1_M1", "argmax_stage1");
+    a1.group_size(256);
+    a1.arg_ptr(0, b.logits);
+    a1.arg_ptr(1, b.argmax_part);
+    launch(a1, "head + argmax", argmax_groups(), M);
+    l0::Kernel& a2 = kernel(M > 8 ? "muse_argmax_stage2_W16" : "muse_argmax_stage2", "argmax_stage2");
+    a2.group_size(256);
+    a2.arg_ptr(0, ctrl_->ptr());
+    a2.arg_ptr(1, b.argmax_part);
+    launch(a2, "head + argmax", 1, 1);
+  }
   L.close();
 }
 
@@ -625,21 +768,19 @@ void MuseEngine::ensure_verify_scratch() {
   constexpr uint32_t kMaxM = 16;
   auto vb = std::make_unique<VerifyBufs>();
   vb->h = up(nullptr, size_t(kMaxM) * d_.hidden * 2);
-  vb->xq = up(nullptr, size_t(kMaxM) * d_.inter * 2);
-  size_t part = 0;
-  for (MuseLinearId id : {MuseLinearId::QkvG, MuseLinearId::OProj, MuseLinearId::GateUp, MuseLinearId::Down,
-                          MuseLinearId::LmHead})
-    part = std::max(part, size_t(linear_cfg(id).S) * d_.linear(id).N);
+  vb->xq = up(nullptr, size_t(kMaxM) * inter_loc() * 2);
+  const size_t part = std::max({size_t(2) * qkvg_n_loc(), size_t(4) * d_.hidden, size_t(2) * inter_loc(),
+                                size_t(4) * vocab_loc()});
   vb->part = up(nullptr, part * kMaxM * 4);
-  vb->qv = up(nullptr, size_t(kMaxM) * d_.q_n() * 2);
-  vb->g = up(nullptr, size_t(kMaxM) * d_.q_n() * 2);
-  vb->attn_acc = up(nullptr, size_t(d_.q_heads) * std::max(kSlidingTgt, kFullTgt) * kMaxM * d_.head_dim * 4);
-  vb->attn_ms = up(nullptr, size_t(d_.q_heads) * std::max(kSlidingTgt, kFullTgt) * kMaxM * 8);
-  vb->attn_out = up(nullptr, size_t(kMaxM) * d_.q_n() * 2);
-  vb->logits = up(nullptr, size_t(kMaxM) * d_.vocab * 4);
-  vb->argmax_part = up(nullptr, size_t(kMaxM) * kArgmaxGroups * 2 * 4);
-  vb->sw_h = up(nullptr, size_t(kMaxM) * d_.inter * 2);
-  vb->sw_amax = up(nullptr, size_t(kMaxM) * (d_.inter / 256) * 4);
+  vb->qv = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
+  vb->g = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
+  vb->attn_acc = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * d_.head_dim * 4);
+  vb->attn_ms = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * 8);
+  vb->attn_out = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
+  vb->logits = up(nullptr, size_t(kMaxM) * vocab_loc() * 4);
+  vb->argmax_part = up(nullptr, size_t(kMaxM) * argmax_groups() * 2 * 4);
+  vb->sw_h = up(nullptr, size_t(kMaxM) * inter_loc() * 2);
+  vb->sw_amax = up(nullptr, size_t(kMaxM) * (inter_loc() / 256) * 4);
   vb->post_a = up(nullptr, size_t(kMaxM) * d_.hidden * 2);
   vb->post_ssa = up(nullptr, size_t(kMaxM) * (d_.hidden / 256) * 4);
   vb->post_ssh = up(nullptr, size_t(kMaxM) * (d_.hidden / 256) * 4);
@@ -683,11 +824,14 @@ void MuseEngine::attach_drafter(const std::string& draft_snapshot) {
   tv.head_offset = head_.offset->ptr();
   tv.head_K = head_.K;
   tv.head_N = head_.N;
+  tv.tp_rank = tp_.rank;
+  tv.tp_world = tp_.world;
   tv.mask_row = std::move(mask_row);
   drafter_ = std::make_unique<MuseDFlash>(ctx_, q_, imm_, dir, tv, seqs_);
   vram_used_ += drafter_->device_bytes();
   // Record dedicated M=1 step list with tap copies and clear cached verify lists so tap copies are included.
   verify_lists_.clear();
+  batch_verify_lists_.clear();
   tap_list_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
   record(*tap_list_, nullptr);
 }
@@ -700,21 +844,21 @@ void MuseEngine::select_slot(uint32_t slot) {
 
 void* MuseEngine::slot_k(uint32_t l, uint32_t s) const {
   const Layer& ly = layers_[l];
-  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * d_.kv_n() * 2
-                                      : size_t(s) * max_len_ * d_.kv_heads * 16 * 4;
+  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * kv_n_loc() * 2
+                                      : size_t(s) * max_len_ * kv_heads_loc() * 16 * 4;
   return static_cast<uint8_t*>(ly.k->ptr()) + off;
 }
 
 void* MuseEngine::slot_v(uint32_t l, uint32_t s) const {
   const Layer& ly = layers_[l];
-  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * d_.kv_n() * 2
-                                      : size_t(s) * max_len_ * d_.kv_heads * 16 * 4;
+  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * kv_n_loc() * 2
+                                      : size_t(s) * max_len_ * kv_heads_loc() * 16 * 4;
   return static_cast<uint8_t*>(ly.v->ptr()) + off;
 }
 
 void* MuseEngine::slot_kv_so(uint32_t l, uint32_t s) const {
   const Layer& ly = layers_[l];
-  return static_cast<uint8_t*>(ly.kv_so->ptr()) + size_t(s) * max_len_ * d_.kv_heads * 8 * 4;
+  return static_cast<uint8_t*>(ly.kv_so->ptr()) + size_t(s) * max_len_ * kv_heads_loc() * 8 * 4;
 }
 
 l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M, bool shared) {
@@ -1428,19 +1572,442 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
   return cur().head_id;
 }
 
+void MuseEngine::ensure_tp_prefill_scratch() {
+  if (!pf_w4a8_) {
+    const char* w4a8_env = std::getenv("MUSE_W4A8");
+    pf_w4a8_ = w4a8_env && w4a8_env[0] != '0';
+  }
+  if (!pf_lanes_[0].ids) {
+    for (uint32_t li = 0; li < 2; ++li) {
+      PfLane& ln = pf_lanes_[li];
+      ln.ctrl = up(nullptr, sizeof(Control));
+      ln.ids = up(nullptr, size_t(kPfC) * 4);
+      ln.h = up(nullptr, size_t(kPfC) * d_.hidden * 2);
+      ln.xq = up(nullptr, size_t(kPfC) * inter_loc() * 2);
+      imm_.fill(ln.xq->ptr(), 0u, ln.xq->size());
+      ln.part = up(nullptr, size_t(kPfC) * 2 * inter_loc() * 2);
+      ln.q = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
+      ln.g = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
+      ln.attn = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
+      ln.peer = up(nullptr, size_t(2) * kPfC * d_.hidden * 2);
+    }
+    pf_wk_ = up(nullptr, size_t(max_len_) * kv_n_loc() * 2);
+    pf_wv_ = up(nullptr, size_t(max_len_) * kv_n_loc() * 2);
+    pf_silu_tab_ = up(nullptr, 65536 * 4);
+    pf_sig_tab_ = up(nullptr, 65536 * 2);
+    l0::CmdList tab_l = l0::CmdList::regular(ctx_);
+    l0::Kernel& st = kernel("muse_prep_M4096_W2048_R8192_TP", "muse_silu_table");
+    st.group_size(256);
+    st.arg_ptr(0, pf_silu_tab_->ptr());
+    tab_l.launch(st, 256, 1);
+    l0::Kernel& gt = kernel("muse_prep_M4096_W2048_R8192_TP", "muse_sig_table");
+    gt.group_size(256);
+    gt.arg_ptr(0, pf_sig_tab_->ptr());
+    tab_l.launch(gt, 256, 1);
+    tab_l.close();
+    q_.execute(tab_l, &fence_);
+    fence_.wait();
+  }
+  if (pf_w4a8_ && !pf_lanes_[0].xq_i8) {
+    for (uint32_t li = 0; li < 2; ++li) {
+      PfLane& ln = pf_lanes_[li];
+      ln.xq_i8 = up(nullptr, size_t(kPfC) * inter_loc());
+      imm_.fill(ln.xq_i8->ptr(), 0u, ln.xq_i8->size());
+      ln.xs = up(nullptr, size_t(kPfC) * 4);
+      imm_.fill(ln.xs->ptr(), 0u, ln.xs->size());
+      ln.xsum = up(nullptr, size_t(kPfC) * (inter_loc() / 256) * 4);
+      imm_.fill(ln.xsum->ptr(), 0u, ln.xsum->size());
+    }
+  }
+  if (!pf_w4a8_ && !pf_w_) {
+    size_t wmax = 0;
+    for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
+    pf_w_ = up(nullptr, wmax * 2);
+    constexpr size_t kReserve = size_t(2560) << 20;
+    const size_t total_mem = ctx_.memory_bytes();
+    size_t budget = total_mem > vram_used_ + kReserve ? total_mem - vram_used_ - kReserve : 0;
+    for (Layer& ly : layers_) {
+      for (Linear& w : ly.lin) {
+        const size_t bytes = size_t(w.K) * w.N * 2;
+        if (bytes > budget) continue;
+        w.bf16_w = up(nullptr, bytes);
+        budget -= bytes;
+      }
+    }
+  }
+}
+
+void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint32_t unit_idx, uint32_t pos, uint32_t C,
+                                         const void* ids_src, const void* ctrl_src,
+                                         const std::vector<MediaSlice>& media_slices, uint32_t tap_row0,
+                                         uint32_t tap_rows, Prof* prof) {
+  PfLane& ln = pf_lanes_[lane_idx];
+  auto launch = [&](l0::Kernel& k, const std::string& fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
+    L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
+  };
+  const std::string prep_s = "muse_prep_M4096_W2048_R8192_TP";
+  const std::string prep_g = "muse_prep_M4096_W0_TP";
+  const std::string prep_i8 = "muse_prep_M4096_I8_TP";
+  const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp128 = (C + 127) / 128 * 128, Mp64 = (C + 63) / 64 * 64;
+  const bool direct_fq4 = (C <= 320) && !pf_w4a8_;
+  const bool use_w4a8 = pf_w4a8_;
+  const std::string flash_s = use_w4a8 ? "muse_pf_attn_Q16KV1_W2048_R8192_FAST" : "muse_pf_attn_Q16KV1_W2048_R8192";
+  const std::string flash_g = use_w4a8 ? "muse_pf_attn_Q16KV1_F_FAST" : "muse_pf_attn_Q16KV1_F";
+  const std::string flash_g_split = use_w4a8 ? "muse_pf_attn_Q16KV1_F_FAST_SPLIT" : "muse_pf_attn_Q16KV1_F_SPLIT";
+  const uint32_t Mp_i8 = Mp128;
+  auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
+  auto linear = [&](Linear& w, uint32_t lda, const std::string& name, bool g32_out = false) {
+    if (direct_fq4) {
+      l0::Kernel& gm = kernel("muse_pf_gemm_fq4_A8_B1_S4", "muse_pf_gemm_fq4");
+      gm.group_size(64);
+      gm.arg_ptr(0, ln.xq->ptr());
+      gm.arg_ptr(1, w.codes->ptr());
+      gm.arg_ptr(2, w.scale->ptr());
+      gm.arg_ptr(3, w.offset->ptr());
+      gm.arg_ptr(4, ln.part->ptr());
+      gm.arg(5, Mp64);
+      gm.arg(6, w.K);
+      gm.arg(7, w.N);
+      gm.arg(8, lda);
+      gm.arg(9, w.N);
+      launch(gm, "gemm " + name, Mp64 / 64, w.N / 64);
+      return;
+    }
+    if (use_w4a8) {
+      l0::Kernel& gm = kernel(g32_out ? "muse_pf_gemm_w4a8_RG8_G32" : "muse_pf_gemm_w4a8_RG8", "muse_pf_gemm_w4a8");
+      gm.group_size(512);
+      gm.arg_ptr(0, ln.xq_i8->ptr());
+      gm.arg_ptr(1, ln.xs->ptr());
+      gm.arg_ptr(2, ln.xsum->ptr());
+      gm.arg_ptr(3, w.codes->ptr());
+      gm.arg_ptr(4, w.scale->ptr());
+      gm.arg_ptr(5, w.offset->ptr());
+      gm.arg_ptr(6, ln.part->ptr());
+      gm.arg(7, Mp_i8);
+      gm.arg(8, w.K);
+      gm.arg(9, w.N);
+      gm.arg(10, w.N);
+      launch(gm, "gemm " + name, Mp_i8 / 128, w.N / 256);
+      return;
+    }
+    void* w_ptr = w.bf16_w ? w.bf16_w->ptr() : pf_w_->ptr();
+    if (!w.bf16_w || !w.bf16_ready) {
+      l0::Kernel& dq = kernel(prep_s, "muse_dequant");
+      dq.group_size(256);
+      dq.arg_ptr(0, w.codes->ptr());
+      dq.arg_ptr(1, w.scale->ptr());
+      dq.arg_ptr(2, w.offset->ptr());
+      dq.arg_ptr(3, w_ptr);
+      dq.arg(4, w.K);
+      dq.arg(5, w.N);
+      launch(dq, "dequant " + name, w.N / 256, w.K / 8);
+      if (w.bf16_w) w.bf16_ready = true;
+    }
+    l0::Kernel& gm = kernel("pf_gemm_T0_B16_RG8", "pf_gemm");
+    gm.group_size(512);
+    gm.arg_ptr(0, ln.xq->ptr());
+    gm.arg_ptr(1, w_ptr);
+    gm.arg_ptr(2, ln.part->ptr());
+    gm.arg(3, Mp);
+    gm.arg(4, w.K);
+    gm.arg(5, w.N);
+    gm.arg(6, lda);
+    gm.arg(7, w.N);
+    gm.arg(8, w.N);
+    gm.arg(9, uint64_t(0));
+    gm.arg(10, uint64_t(0));
+    gm.arg(11, uint64_t(0));
+    launch(gm, "gemm " + name, Mp / 256, w.N / 256);
+  };
+  auto post_add_tp = [&](const void* post_w, const void* next_w, bool out_i8) {
+    const void* peer_ptr = static_cast<const char*>(ln.peer->ptr()) + size_t((unit_idx - 1u) & 1u) * kPfC * H * 2;
+    const void* p0 = tp_.rank == 0 ? ln.part->ptr() : peer_ptr;
+    const void* p1 = tp_.rank == 0 ? peer_ptr : ln.part->ptr();
+    l0::Kernel& pa = kernel(out_i8 ? prep_i8 : prep_s, use_w4a8 ? "muse_post_add_q_tp_g32" : "muse_post_add_q_tp");
+    pa.group_size(512);
+    pa.arg_ptr(0, p0);
+    pa.arg_ptr(1, p1);
+    pa.arg_ptr(2, post_w);
+    pa.arg_ptr(3, ln.h->ptr());
+    pa.arg_ptr(4, next_w);
+    if (out_i8) {
+      pa.arg_ptr(5, ln.xq_i8->ptr());
+      pa.arg_ptr(6, ln.xs->ptr());
+      pa.arg_ptr(7, ln.xsum->ptr());
+      pa.arg(8, Mp_i8);
+    } else {
+      pa.arg_ptr(5, ln.xq->ptr());
+      if (use_w4a8) pa.arg(6, Mp_i8);
+    }
+    launch(pa, "post-add + norm", 1, C);
+  };
+  auto record_attn_and_oproj = [&](uint32_t l) {
+    Layer& ly = layers_[l];
+    const bool sl = d_.is_sliding(l);
+    const uint32_t one = 1;
+    linear(ly.lin[0], H, "q|k|v|g");
+    void* k_ptr = slot_k(l, cur_slot_);
+    void* v_ptr = slot_v(l, cur_slot_);
+    void* const q_sc_ptr = static_cast<char*>(ln.q->ptr()) + size_t(kPfC) * q_n_loc();
+    const uint32_t depth = pos + C;
+    const uint32_t ksc_stride = (depth + 127u) & ~127u;
+    void* const k_sc_ptr =
+        static_cast<char*>(pf_wk_->ptr()) + ((size_t(max_len_) * kv_n_loc() + 255u) & ~size_t(255u));
+    const uint32_t heads_all = 2 * q_heads_loc() + 2 * kv_heads_loc();
+    if (use_w4a8 && sl) {
+      l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
+      ap.group_size(128);
+      ap.arg_ptr(0, ln.ctrl->ptr());
+      ap.arg_ptr(1, ln.part->ptr());
+      ap.arg_ptr(2, rope_->ptr());
+      ap.arg_ptr(3, ln.q->ptr());
+      ap.arg_ptr(4, k_ptr);
+      ap.arg_ptr(5, v_ptr);
+      ap.arg_ptr(6, ln.g->ptr());
+      launch(ap, "attn prep", (heads_all + 3u) / 4u, C);
+    } else if (use_w4a8 && !sl) {
+      l0::Kernel& ap = kernel(prep_g, "muse_attn_prep_i8q");
+      ap.group_size(128);
+      ap.arg_ptr(0, ln.ctrl->ptr());
+      ap.arg_ptr(1, ln.part->ptr());
+      ap.arg(2, one);
+      ap.arg_ptr(3, slot_kv_so(l, cur_slot_));
+      ap.arg_ptr(4, ln.q->ptr());
+      ap.arg_ptr(5, q_sc_ptr);
+      ap.arg_ptr(6, k_ptr);
+      ap.arg_ptr(7, v_ptr);
+      ap.arg_ptr(8, ln.g->ptr());
+      launch(ap, "attn prep", heads_all, C);
+    } else {
+      l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
+      ap.group_size(128);
+      ap.arg_ptr(0, ln.ctrl->ptr());
+      ap.arg_ptr(1, ln.part->ptr());
+      ap.arg(2, one);
+      ap.arg_ptr(3, sl ? rope_->ptr() : slot_kv_so(l, cur_slot_));
+      ap.arg_ptr(4, ln.q->ptr());
+      ap.arg_ptr(5, k_ptr);
+      ap.arg_ptr(6, v_ptr);
+      ap.arg_ptr(7, ln.g->ptr());
+      launch(ap, "attn prep", heads_all, C);
+    }
+    if (!sl) {
+      if (use_w4a8) {
+        l0::Kernel& wd = kernel(prep_g, "muse_kv_widen_i8k");
+        wd.group_size(256);
+        wd.arg_ptr(0, k_ptr);
+        wd.arg_ptr(1, v_ptr);
+        wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
+        wd.arg_ptr(3, pf_wk_->ptr());
+        wd.arg_ptr(4, k_sc_ptr);
+        wd.arg_ptr(5, pf_wv_->ptr());
+        wd.arg(6, depth);
+        wd.arg(7, ksc_stride);
+        launch(wd, "kv widen", (ksc_stride + 15) / 16, kv_heads_loc(), 1);
+      } else {
+        l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
+        wd.group_size(256);
+        wd.arg_ptr(0, k_ptr);
+        wd.arg_ptr(1, v_ptr);
+        wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
+        wd.arg_ptr(3, pf_wk_->ptr());
+        wd.arg_ptr(4, pf_wv_->ptr());
+        wd.arg(5, depth);
+        launch(wd, "kv widen", (depth + 15) / 16, kv_heads_loc(), 1);
+      }
+    }
+    if (!sl && !deterministic_ && C <= 384u && depth >= 4096u) {
+      const uint32_t nsp_tgt = std::clamp((512u / kv_heads_loc()) / std::max(C, 1u), 2u, 16u);
+      const uint32_t align = use_w4a8 ? 128u : 64u;
+      const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + align - 1u) / align * align;
+      const uint32_t nsp = (depth + span - 1u) / span;
+      const size_t op_bytes = size_t(nsp) * C * q_n_loc() * 4;
+      const size_t ml_off = (op_bytes + 255u) & ~size_t(255u);
+      void* op_ptr = ln.part->ptr();
+      void* ml_ptr = static_cast<char*>(ln.part->ptr()) + ml_off;
+      l0::Kernel& fa = kernel(flash_g_split, "muse_pf_flash_attn");
+      fa.group_size(64);
+      uint32_t ai = 0;
+      fa.arg_ptr(ai++, ln.q->ptr());
+      if (use_w4a8) fa.arg_ptr(ai++, q_sc_ptr);
+      fa.arg_ptr(ai++, pf_wk_->ptr());
+      if (use_w4a8) fa.arg_ptr(ai++, k_sc_ptr);
+      fa.arg_ptr(ai++, pf_wv_->ptr());
+      fa.arg_ptr(ai++, op_ptr);
+      fa.arg_ptr(ai++, ml_ptr);
+      fa.arg(ai++, pos);
+      fa.arg(ai++, C);
+      fa.arg(ai++, span);
+      if (use_w4a8) fa.arg(ai++, ksc_stride);
+      launch(fa, "flash global", (C + 1) / 2, kv_heads_loc(), nsp);
+      l0::Kernel& mg = kernel(flash_g_split, "muse_pf_attn_merge");
+      mg.group_size(d_.head_dim);
+      mg.arg_ptr(0, op_ptr);
+      mg.arg_ptr(1, ml_ptr);
+      mg.arg_ptr(2, ln.attn->ptr());
+      mg.arg(3, pos);
+      mg.arg(4, C);
+      mg.arg(5, nsp);
+      mg.arg(6, span);
+      launch(mg, "flash global", q_heads_loc(), C, 1);
+    } else {
+      // At KV_HEADS=1, 512 rows / 2 = 256 WGs = 1 exact full GPU wave for L2 lockstep.
+      const uint32_t sub_rows = sl ? C : 512u;
+      for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
+        const uint32_t rc = std::min(sub_rows, C - r0);
+        l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+        fa.group_size(64);
+        uint32_t ai = 0;
+        const bool i8qk = !sl && use_w4a8;
+        fa.arg_ptr(ai++, static_cast<char*>(ln.q->ptr()) + size_t(r0) * q_n_loc() * (i8qk ? 1u : 2u));
+        if (i8qk) fa.arg_ptr(ai++, static_cast<char*>(q_sc_ptr) + size_t(r0) * q_heads_loc() * 4u);
+        fa.arg_ptr(ai++, sl ? k_ptr : pf_wk_->ptr());
+        if (i8qk) fa.arg_ptr(ai++, k_sc_ptr);
+        fa.arg_ptr(ai++, sl ? v_ptr : pf_wv_->ptr());
+        fa.arg_ptr(ai++, static_cast<char*>(ln.attn->ptr()) + size_t(r0) * q_n_loc() * 2);
+        fa.arg(ai++, pos + r0);
+        fa.arg(ai++, rc);
+        if (i8qk) fa.arg(ai++, ksc_stride);
+        launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, kv_heads_loc(), 1);
+      }
+    }
+    l0::Kernel& gq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_gate_q_tab");
+    gq.group_size(512);
+    gq.arg_ptr(0, ln.attn->ptr());
+    gq.arg_ptr(1, ln.g->ptr());
+    gq.arg_ptr(2, pf_sig_tab_->ptr());
+    if (use_w4a8) {
+      gq.arg_ptr(3, ln.xq_i8->ptr());
+      gq.arg_ptr(4, ln.xs->ptr());
+      gq.arg_ptr(5, ln.xsum->ptr());
+      gq.arg(6, Mp_i8);
+    } else {
+      gq.arg_ptr(3, ln.xq->ptr());
+    }
+    launch(gq, "gate", 1, C);
+    linear(ly.lin[1], q_n_loc(), "o_proj", /*g32_out=*/use_w4a8);
+  };
+  auto maybe_tap = [&](uint32_t l) {
+    if (!drafter_ || tap_rows == 0) return;
+    const auto& tl = drafter_->desc().taps;
+    for (uint32_t ti = 0; ti < tl.size(); ++ti) {
+      if (tl[ti] == l) {
+        l0::Kernel& tc = kernel("muse_df_embed", "muse_df_tap_copy");
+        tc.group_size(256);
+        tc.arg_ptr(0, static_cast<const char*>(ln.h->ptr()) + size_t(tap_row0) * H * 2);
+        tc.arg_ptr(1, drafter_->pf_taps_ptr(lane_idx));
+        tc.arg(2, ti);
+        tc.arg(3, uint32_t(tl.size()));
+        tc.arg(4, 0u);
+        launch(tc, "dflash tap", (H + 255u) / 256u, tap_rows);
+        break;
+      }
+    }
+  };
+
+  if (unit_idx == 0) {
+    L.copy(ln.ids->ptr(), ids_src, size_t(C) * 4);
+    L.copy(ln.ctrl->ptr(), ctrl_src, sizeof(Control));
+    l0::Kernel& emb = kernel(prep_s, "muse_embed");
+    emb.group_size(512);
+    emb.arg_ptr(0, ln.ids->ptr());
+    emb.arg_ptr(1, emb_codes_->ptr());
+    emb.arg_ptr(2, emb_scale_->ptr());
+    emb.arg_ptr(3, emb_offset_->ptr());
+    emb.arg_ptr(4, ln.h->ptr());
+    launch(emb, "embed + norm", 1, C);
+    for (const MediaSlice& ms : media_slices) {
+      L.copy(static_cast<char*>(ln.h->ptr()) + size_t(ms.chunk_row) * H * 2,
+             static_cast<const char*>(media_stage_->ptr()) + ms.stage_off, ms.bytes);
+    }
+    l0::Kernel& nq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_norm_q");
+    nq.group_size(512);
+    nq.arg_ptr(0, ln.h->ptr());
+    nq.arg_ptr(1, norm_at(0, 0));
+    if (use_w4a8) {
+      nq.arg_ptr(2, ln.xq_i8->ptr());
+      nq.arg_ptr(3, ln.xs->ptr());
+      nq.arg_ptr(4, ln.xsum->ptr());
+      nq.arg(5, Mp_i8);
+    } else {
+      nq.arg_ptr(2, ln.xq->ptr());
+    }
+    launch(nq, "embed + norm", 1, C);
+    record_attn_and_oproj(0);
+    return ln.part->ptr();
+  }
+  if (unit_idx == 2 * d_.layers) {
+    const uint32_t last_l = d_.layers - 1;
+    post_add_tp(norm_at(last_l, 3), final_norm_->ptr(), /*out_i8=*/false);
+    maybe_tap(last_l);
+    return nullptr;
+  }
+  if (unit_idx & 1u) {
+    const uint32_t l = (unit_idx - 1) / 2;
+    Layer& ly = layers_[l];
+    post_add_tp(norm_at(l, 1), norm_at(l, 2), use_w4a8);
+    linear(ly.lin[2], H, "gate|up");
+    l0::Kernel& sw = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_swiglu_q_tab");
+    sw.group_size(512);
+    sw.arg_ptr(0, ln.part->ptr());
+    sw.arg_ptr(1, pf_silu_tab_->ptr());
+    if (use_w4a8) {
+      sw.arg_ptr(2, ln.xq_i8->ptr());
+      sw.arg_ptr(3, ln.xs->ptr());
+      sw.arg_ptr(4, ln.xsum->ptr());
+      sw.arg(5, Mp_i8);
+    } else {
+      sw.arg_ptr(2, ln.xq->ptr());
+    }
+    launch(sw, "swiglu", 1, C);
+    linear(ly.lin[3], inter_loc(), "down", /*g32_out=*/use_w4a8);
+    return ln.part->ptr();
+  } else {
+    const uint32_t prev_l = unit_idx / 2 - 1;
+    const uint32_t next_l = prev_l + 1;
+    post_add_tp(norm_at(prev_l, 3), norm_at(next_l, 0), use_w4a8);
+    maybe_tap(prev_l);
+    record_attn_and_oproj(next_l);
+    return ln.part->ptr();
+  }
+}
+
+void MuseEngine::record_tp_prefill_head(l0::CmdList& L, uint32_t lane_idx, uint32_t last_row, const void* ctrl_src) {
+  PfLane& ln = pf_lanes_[lane_idx];
+  L.copy(ctrl_->ptr(), ctrl_src, sizeof(Control));
+  gemv(L, head_, static_cast<char*>(ln.xq->ptr()) + size_t(last_row) * d_.hidden * 2, nullptr, "");
+  l0::Kernel& hd = kernel("muse_prep_M1_W2048_R8192_TP", "muse_head");
+  hd.group_size(256);
+  hd.arg_ptr(0, part_->ptr());
+  hd.arg(1, 1u);
+  hd.arg_ptr(2, logits_->ptr());
+  L.launch(hd, (vocab_loc() + 255) / 256, 1);
+  const std::string abin = "muse_tp_argmax_B" + std::to_string(tp_.rank * vocab_loc());
+  l0::Kernel& a1 = kernel(abin, "tp_argmax_stage1");
+  a1.group_size(256);
+  a1.arg_ptr(0, logits_->ptr());
+  a1.arg_ptr(1, argmax_part_->ptr());
+  L.launch(a1, argmax_groups(), 1);
+  l0::Kernel& a2 = kernel(abin, "tp_argmax_stage2");
+  a2.group_size(256);
+  a2.arg_ptr(0, ctrl_->ptr());
+  a2.arg_ptr(1, argmax_part_->ptr());
+  L.launch(a2, 1, 1);
+}
+
 void MuseEngine::reset() {
   Control c{};
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-  const size_t ring_bytes = size_t(kRing) * d_.kv_n() * 2;
+  const size_t ring_bytes = size_t(kRing) * kv_n_loc() * 2;
   const uint32_t g_rows = std::min(cur().kv_dirty_pos, max_len_);
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (d_.is_sliding(l)) {
       imm_.fill(slot_k(l, cur_slot_), 0u, ring_bytes);
       imm_.fill(slot_v(l, cur_slot_), 0u, ring_bytes);
     } else if (g_rows > 0) {
-      imm_.fill(slot_k(l, cur_slot_), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
-      imm_.fill(slot_v(l, cur_slot_), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
-      imm_.fill(slot_kv_so(l, cur_slot_), 0u, size_t(g_rows) * d_.kv_heads * 8 * 4);
+      imm_.fill(slot_k(l, cur_slot_), 0u, size_t(g_rows) * kv_heads_loc() * 16 * 4);
+      imm_.fill(slot_v(l, cur_slot_), 0u, size_t(g_rows) * kv_heads_loc() * 16 * 4);
+      imm_.fill(slot_kv_so(l, cur_slot_), 0u, size_t(g_rows) * kv_heads_loc() * 8 * 4);
     }
   }
   cur().pos = 0;
@@ -1449,21 +2016,25 @@ void MuseEngine::reset() {
   if (drafter_) drafter_->reset();
 }
 
+size_t MuseEngine::rings_state_bytes() const {
+  return size_t(d_.sliding_before(d_.layers)) * kRingKeep * 2 * kv_n_loc() * 2;
+}
+
 size_t MuseEngine::state_bytes() const {
-  return size_t(d_.sliding_before(d_.layers)) * kRingKeep * 2 * d_.kv_n() * 2 +
-         (drafter_ ? drafter_->ring_bytes() : 0);
+  return rings_state_bytes() + (drafter_ ? drafter_->ring_bytes() : 0);
 }
 
 size_t MuseEngine::kv_bytes(uint32_t positions) const {
-  return size_t(d_.global_before(d_.layers)) * positions * d_.global_kv_bytes();
+  return size_t(d_.global_before(d_.layers)) * positions * global_kv_bytes_loc();
 }
 
-void MuseEngine::save_state(void* host) {
+void MuseEngine::save_rings(void* host, uint32_t pos, l0::CmdList* copy_list) {
+  l0::CmdList& cl = copy_list ? *copy_list : imm_;
   auto* dst = static_cast<uint8_t*>(host);
-  const size_t row_bytes = size_t(d_.kv_n()) * 2;
+  const size_t row_bytes = size_t(kv_n_loc()) * 2;
   const size_t layer_half = size_t(kRingKeep) * row_bytes;
-  const uint32_t keep = std::min(cur().pos, kRingKeep);
-  const uint32_t p0 = cur().pos - keep;
+  const uint32_t keep = std::min(pos, kRingKeep);
+  const uint32_t p0 = pos - keep;
   const size_t pad_bytes = size_t(kRingKeep - keep) * row_bytes;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (!d_.is_sliding(l)) continue;
@@ -1474,21 +2045,19 @@ void MuseEngine::save_state(void* host) {
         const uint32_t first = std::min(keep, kRing - s0);
         const uint32_t second = keep - first;
         const auto* src = static_cast<const uint8_t*>(buf);
-        imm_.copy(dst + pad_bytes, src + size_t(s0) * row_bytes, size_t(first) * row_bytes);
-        if (second > 0) imm_.copy(dst + pad_bytes + size_t(first) * row_bytes, src, size_t(second) * row_bytes);
+        cl.copy(dst + pad_bytes, src + size_t(s0) * row_bytes, size_t(first) * row_bytes);
+        if (second > 0) cl.copy(dst + pad_bytes + size_t(first) * row_bytes, src, size_t(second) * row_bytes);
       }
       dst += layer_half;
     }
   }
-  if (drafter_) drafter_->save_ring(dst);
 }
 
-void MuseEngine::load_state(const void* host, uint32_t pos) {
+void MuseEngine::load_rings(const void* host, uint32_t pos, l0::CmdList* copy_list) {
   if (pos > max_len_) throw std::out_of_range("muse: load_state pos past max_len");
-  // Restore only the 39 sliding-window rings and control position; leave global KV untouched because PrefixCache
-  // skips load_kv() for positions that are already resident on the card.
+  l0::CmdList& cl = copy_list ? *copy_list : imm_;
   const auto* src = static_cast<const uint8_t*>(host);
-  const size_t row_bytes = size_t(d_.kv_n()) * 2;
+  const size_t row_bytes = size_t(kv_n_loc()) * 2;
   const size_t ring_bytes = size_t(kRing) * row_bytes;
   const size_t layer_half = size_t(kRingKeep) * row_bytes;
   const uint32_t keep = std::min(pos, kRingKeep);
@@ -1497,19 +2066,68 @@ void MuseEngine::load_state(const void* host, uint32_t pos) {
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (!d_.is_sliding(l)) continue;
     for (void* buf : {slot_k(l, cur_slot_), slot_v(l, cur_slot_)}) {
-      imm_.fill(buf, 0u, ring_bytes);
+      cl.fill(buf, 0u, ring_bytes);
       if (keep > 0) {
         const uint32_t s0 = p0 % kRing;
         const uint32_t first = std::min(keep, kRing - s0);
         const uint32_t second = keep - first;
         auto* dst = static_cast<uint8_t*>(buf);
-        imm_.copy(dst + size_t(s0) * row_bytes, src + pad_bytes, size_t(first) * row_bytes);
-        if (second > 0) imm_.copy(dst, src + pad_bytes + size_t(first) * row_bytes, size_t(second) * row_bytes);
+        cl.copy(dst + size_t(s0) * row_bytes, src + pad_bytes, size_t(first) * row_bytes);
+        if (second > 0) cl.copy(dst, src + pad_bytes + size_t(first) * row_bytes, size_t(second) * row_bytes);
       }
       src += layer_half;
     }
   }
-  if (drafter_) drafter_->load_ring(src);
+}
+
+void MuseEngine::save_global_kv(uint32_t begin, uint32_t end, void* host, l0::CmdList* copy_list) {
+  if (begin > end || end > max_len_) throw std::out_of_range("muse: save_kv range out of bounds");
+  const uint32_t count = end - begin;
+  if (count == 0) return;
+  l0::CmdList& cl = copy_list ? *copy_list : imm_;
+  auto* dst = static_cast<uint8_t*>(host);
+  const size_t k_row = size_t(kv_heads_loc()) * 16 * 4;
+  const size_t so_row = size_t(kv_heads_loc()) * 8 * 4;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (d_.is_sliding(l)) continue;
+    cl.copy(dst, static_cast<const uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
+    dst += size_t(count) * k_row;
+    cl.copy(dst, static_cast<const uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
+    dst += size_t(count) * k_row;
+    cl.copy(dst, static_cast<const uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row,
+            size_t(count) * so_row);
+    dst += size_t(count) * so_row;
+  }
+}
+
+void MuseEngine::load_global_kv(uint32_t begin, uint32_t end, const void* host, l0::CmdList* copy_list) {
+  if (begin > end || end > max_len_) throw std::out_of_range("muse: load_kv range out of bounds");
+  const uint32_t count = end - begin;
+  if (count == 0) return;
+  l0::CmdList& cl = copy_list ? *copy_list : imm_;
+  const auto* src = static_cast<const uint8_t*>(host);
+  const size_t k_row = size_t(kv_heads_loc()) * 16 * 4;
+  const size_t so_row = size_t(kv_heads_loc()) * 8 * 4;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (d_.is_sliding(l)) continue;
+    cl.copy(static_cast<uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
+    src += size_t(count) * k_row;
+    cl.copy(static_cast<uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
+    src += size_t(count) * k_row;
+    cl.copy(static_cast<uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row, src, size_t(count) * so_row);
+    src += size_t(count) * so_row;
+  }
+  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, end);
+}
+
+void MuseEngine::save_state(void* host) {
+  save_rings(host, cur().pos);
+  if (drafter_) drafter_->save_ring(static_cast<uint8_t*>(host) + rings_state_bytes());
+}
+
+void MuseEngine::load_state(const void* host, uint32_t pos) {
+  load_rings(host, pos);
+  if (drafter_) drafter_->load_ring(static_cast<const uint8_t*>(host) + rings_state_bytes());
   Control c{};
   c.pos = pos;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
@@ -1518,43 +2136,9 @@ void MuseEngine::load_state(const void* host, uint32_t pos) {
   cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, pos);
 }
 
-void MuseEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
-  if (begin > end || end > max_len_) throw std::out_of_range("muse: save_kv range out of bounds");
-  const uint32_t count = end - begin;
-  if (count == 0) return;
-  auto* dst = static_cast<uint8_t*>(host);
-  const size_t k_row = size_t(d_.kv_heads) * 16 * 4;
-  const size_t so_row = size_t(d_.kv_heads) * 8 * 4;
-  for (uint32_t l = 0; l < d_.layers; ++l) {
-    if (d_.is_sliding(l)) continue;
-    imm_.copy(dst, static_cast<const uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
-    dst += size_t(count) * k_row;
-    imm_.copy(dst, static_cast<const uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
-    dst += size_t(count) * k_row;
-    imm_.copy(dst, static_cast<const uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row,
-              size_t(count) * so_row);
-    dst += size_t(count) * so_row;
-  }
-}
+void MuseEngine::save_kv(uint32_t begin, uint32_t end, void* host) { save_global_kv(begin, end, host); }
 
-void MuseEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
-  if (begin > end || end > max_len_) throw std::out_of_range("muse: load_kv range out of bounds");
-  const uint32_t count = end - begin;
-  if (count == 0) return;
-  const auto* src = static_cast<const uint8_t*>(host);
-  const size_t k_row = size_t(d_.kv_heads) * 16 * 4;
-  const size_t so_row = size_t(d_.kv_heads) * 8 * 4;
-  for (uint32_t l = 0; l < d_.layers; ++l) {
-    if (d_.is_sliding(l)) continue;
-    imm_.copy(static_cast<uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
-    src += size_t(count) * k_row;
-    imm_.copy(static_cast<uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
-    src += size_t(count) * k_row;
-    imm_.copy(static_cast<uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row, src, size_t(count) * so_row);
-    src += size_t(count) * so_row;
-  }
-  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, end);
-}
+void MuseEngine::load_kv(uint32_t begin, uint32_t end, const void* host) { load_global_kv(begin, end, host); }
 
 void MuseEngine::read_linear_device(uint32_t layer, model::MuseLinearId id, std::vector<uint32_t>& codes,
                                     std::vector<uint16_t>& scale, std::vector<uint16_t>& offset) {
@@ -1596,6 +2180,9 @@ void MuseEngine::poison_scratch() {
                         &pf_xq_, &pf_part_, &pf_q_, &pf_g_, &pf_attn_, &pf_w_, &pf_wk_, &pf_wv_, &pf_xq_i8_, &pf_xs_,
                         &pf_xsum_}) {
     fill(*m);
+  }
+  for (const PfLane& ln : pf_lanes_) {
+    for (const auto* m : {&ln.h, &ln.part, &ln.q, &ln.g, &ln.attn, &ln.peer}) fill(*m);
   }
 }
 
@@ -1655,6 +2242,11 @@ std::vector<float> MuseEngine::logits() {
 void MuseEngine::read_logits(std::span<float> dst) {
   if (dst.size() < d_.vocab) throw std::out_of_range("muse: logits destination too small");
   imm_.copy(dst.data(), logits_->ptr(), size_t(d_.vocab) * 4);
+}
+
+void MuseEngine::read_logits_local(std::span<float> dst) {
+  if (dst.size() < vocab_loc()) throw std::out_of_range("muse: local logits destination too small");
+  imm_.copy(dst.data(), logits_->ptr(), size_t(vocab_loc()) * 4);
 }
 
 }  // namespace runtime::muse

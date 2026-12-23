@@ -24,6 +24,9 @@
 #ifndef PFD
 #define PFD 3
 #endif
+#ifndef OUT_G32_I8
+#define OUT_G32_I8 0
+#endif
 
 #define SG 16
 #define WG_M 128
@@ -61,7 +64,11 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
 
   const int x_w = (int)K, x_h = (int)M, x_p = (int)K;                   // int8 [M][K] viewed as ushort [M][K/2]
   const int q_w = (int)(N * 4u), q_h = (int)(K / 8u), q_p = (int)(N * 4u);
+#if OUT_G32_I8
+  const int c_w = (int)N, c_h = (int)M, c_p = (int)ldc;                 // int8 [M][N] viewed as ushort [M][N/2]
+#else
   const int c_w = (int)(N * 2u), c_h = (int)M, c_p = (int)(ldc * 2u);
+#endif
   const uint G = K / GROUP;
   const uint NSUB = K / SUB;
 
@@ -163,6 +170,39 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
   const float r0 = as_float(rsu.x), r1 = as_float(rsu.y);
   const float8 rsv[NA] = {W4A8_SHUF8(r0, 0), W4A8_SHUF8(r0, 8), W4A8_SHUF8(r1, 0), W4A8_SHUF8(r1, 8)};
   const uint lane = get_sub_group_local_id();
+#if OUT_G32_I8
+  // Group-32 symmetric int8 + fp16 scale epilogue for TP=2 P2P wire: each SG owns 32 contiguous columns (lo[0..15] +
+  // hi[0..15]), writes [M][N] int8 at C and [M][N/32] fp16 scales at C + M * ldc (1.88x fewer P2P bytes than bf16).
+  __global half* restrict c_sc = (__global half*)((__global char*)C + (size_t)M * ldc);
+  const uint ng = N >> 5, g_col = nb >> 5;
+#define W4A8_G32_ROW(r)                                                                                  \
+  do {                                                                                                   \
+    const float a0 = lo.s##r, a1 = hi.s##r;                                                              \
+    const float am = sub_group_reduce_max(fmax(fabs(a0), fabs(a1)));                                     \
+    half hs;                                                                                             \
+    vstore_half_rte(fmax(am * (1.0f / 127.0f), 0x1p-24f), 0, &hs);                                       \
+    const float inv = 1.0f / vload_half(0, &hs);                                                         \
+    if (lane == 0u) c_sc[(size_t)(mb + 8u * (uint)a + (uint)(r)) * ng + g_col] = hs;                     \
+    const uint q0 = (uint)as_uchar((char)clamp(rint(a0 * inv), -127.0f, 127.0f));                        \
+    const uint q1 = (uint)as_uchar((char)clamp(rint(a1 * inv), -127.0f, 127.0f));                        \
+    const uint p = q0 | (q1 << 8);                                                                       \
+    const uint y0 = intel_sub_group_shuffle(p, (2u * lane) & 15u);                                       \
+    const uint y1 = intel_sub_group_shuffle(p, (2u * lane + 1u) & 15u);                                  \
+    cv[r] = lane < 8u ? (ushort)((y0 & 0xFFu) | ((y1 & 0xFFu) << 8))                                     \
+                      : (ushort)((y0 >> 8) | ((y1 >> 8) << 8));                                          \
+  } while (0)
+#pragma unroll
+  for (int a = 0; a < NA; ++a) {
+    const float8 lo = accf[a][0] * rsv[a];
+    const float8 hi = accf[a][1] * rsv[a];
+    ushort cv[8];
+    W4A8_G32_ROW(0); W4A8_G32_ROW(1); W4A8_G32_ROW(2); W4A8_G32_ROW(3);
+    W4A8_G32_ROW(4); W4A8_G32_ROW(5); W4A8_G32_ROW(6); W4A8_G32_ROW(7);
+    intel_sub_group_2d_block_write_16b_8r16x1c(
+        (__global void*)C, c_w, c_h, c_p, (int2)((int)(nb >> 1), (int)(mb + 8u * (uint)a)), cv);
+  }
+#undef W4A8_G32_ROW
+#else
 #define W4A8_B16_ROW(r)                                                                                \
   do {                                                                                                 \
     const uint v = (uint)rne_bf16(lo.s##r) | ((uint)rne_bf16(hi.s##r) << 16);                          \
@@ -181,6 +221,7 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
         (__global void*)C, c_w, c_h, c_p, (int2)((int)(nb >> 1), (int)(mb + 8u * (uint)a)), cv);
   }
 #undef W4A8_B16_ROW
+#endif
 #undef W4A8_SHUF8
 #undef W4A8_PREFETCH
 }

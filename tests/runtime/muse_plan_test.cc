@@ -109,9 +109,50 @@ int main() {
     }
   }
 
-  std::printf("muse_plan_test OK (1M total: l0 %.2f GB, l0-int8 %.2f GB; 4-slot auto: %u tok/slot)\n",
+  // Two-card tensor parallel (--parallel tp, tp_world = 2): per-position cost is 13*160 + 512 + 512 = 3,104 B/pos.
+  CHECK_EQ(rm::bytes_per_pos(d, 1, 2), size_t(3104));
+  // Linearity check: sizes(len) == sizes(0) + len * bytes_per_pos for both l0 and l0-int8 and seqs = 1..8.
+  for (uint32_t seqs : {1u, 2u, 4u, 8u}) {
+    const size_t df_tp = rm::muse_dflash_bytes(d, seqs, 2);
+    for (bool pf_w4a8 : {false, true}) {
+      CHECK_EQ(rm::sizes(d, 65536, pf_w4a8, seqs, 2).total(),
+               rm::sizes(d, 0, pf_w4a8, seqs, 2).total() + size_t(65536) * rm::bytes_per_pos(d, seqs, 2));
+      for (size_t vbytes : {size_t(0), vision_2g}) {
+        const uint32_t len_plain = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes, 0, seqs, 2);
+        CHECK(len_plain >= 500000u && len_plain <= d.trained_max_len);
+        if (seqs <= 4u) CHECK_EQ(len_plain, d.trained_max_len);
+        CHECK(rm::sizes(d, len_plain, pf_w4a8, seqs, 2).total() <= card_32g - reserve - vbytes);
+        const uint32_t len_df = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes, df_tp, seqs, 2);
+        CHECK(len_df >= 500000u && len_df <= d.trained_max_len);
+        if (seqs <= 4u) CHECK_EQ(len_df, d.trained_max_len);
+        CHECK(rm::sizes(d, len_df, pf_w4a8, seqs, 2).total() <= card_32g - reserve - vbytes - df_tp);
+        // Explicit max_len at trained_max_len when seqs <= 4 must succeed.
+        if (seqs <= 4u) {
+          CHECK_EQ(rm::served_max_len(d, card_32g, reserve, false, d.trained_max_len, pf_w4a8, vbytes, df_tp, seqs, 2),
+                   d.trained_max_len);
+        }
+      }
+    }
+  }
+  // Tight card under TP=2 (~13 GiB): auto scales cleanly and explicit above fit refuses naming the fit limit.
+  const size_t tight_tp = size_t(13000) << 20;
+  for (bool pf_w4a8 : {false, true}) {
+    const uint32_t fit = rm::served_max_len(d, tight_tp, reserve, true, 0, pf_w4a8, 0, 0, 1, 2);
+    CHECK(fit >= 65536u && fit < d.trained_max_len);
+    bool refused = false;
+    try {
+      (void)rm::served_max_len(d, tight_tp, reserve, false, fit + 256, pf_w4a8, 0, 0, 1, 2);
+    } catch (const std::runtime_error& e) {
+      const std::string msg = e.what();
+      refused = msg.find("TP=2") != std::string::npos && msg.find(std::to_string(fit)) != std::string::npos;
+    }
+    CHECK(refused);
+  }
+
+  std::printf("muse_plan_test OK (1M total: 1-card l0 %.2f / l0-int8 %.2f GB, TP=2 l0 %.2f / l0-int8 %.2f GB/card)\n",
               double(rm::sizes(d, d.trained_max_len, false).total()) / 1e9,
               double(rm::sizes(d, d.trained_max_len, true).total()) / 1e9,
-              rm::served_max_len(d, card_32g, reserve, true, 0, true, vision_2g, rm::muse_dflash_bytes(d, 4), 4));
+              double(rm::sizes(d, d.trained_max_len, false, 1, 2).total()) / 1e9,
+              double(rm::sizes(d, d.trained_max_len, true, 1, 2).total()) / 1e9);
   return 0;
 }

@@ -47,5 +47,18 @@ inline size_t muse_weight_bytes(const model::Muse15Desc& d) {
   return size_t(d.layers) * muse_layer_bytes(d) + muse_embed_bytes(d) + muse_final_norm_bytes(d) +
          muse_linear_bytes(d, model::MuseLinearId::LmHead);
 }
+// Per-card layer / total weight bytes under tensor parallel (`tp_world` = 1 or 2): layer linears and lm_head split
+// evenly across cards, while embed_tokens and norms are replicated.
+inline size_t muse_layer_tp_bytes(const model::Muse15Desc& d, uint32_t tp_world) {
+  if (tp_world <= 1) return muse_layer_bytes(d);
+  const uint32_t q_n = d.q_n() / tp_world, kv_n = d.kv_n() / tp_world, inter = d.inter / tp_world;
+  return muse_norm_bytes(d) + muse_linear_bytes(d.hidden, 2 * q_n + 2 * kv_n) + muse_linear_bytes(q_n, d.hidden) +
+         muse_linear_bytes(d.hidden, 2 * inter) + muse_linear_bytes(inter, d.hidden);
+}
+inline size_t muse_weight_tp_bytes(const model::Muse15Desc& d, uint32_t tp_world) {
+  if (tp_world <= 1) return muse_weight_bytes(d);
+  return size_t(d.layers) * muse_layer_tp_bytes(d, tp_world) + muse_embed_bytes(d) + muse_final_norm_bytes(d) +
+         muse_linear_bytes(d.hidden, d.vocab / tp_world);
+}
 
 }  // namespace loader

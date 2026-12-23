@@ -42,8 +42,14 @@
 // of max_len positions (320 B a position, widened once per layer into reusable bf16 scratch during prefill).
 namespace runtime::muse {
 
+class MuseTpEngine;
+
 class MuseEngine {
  public:
+  struct Tp {
+    uint32_t rank = 0;
+    uint32_t world = 1;
+  };
   // Loads `snapshot` (config.json read by model::muse15_desc: its layer count may be a prefix of the 52) onto
   // `ctx`'s card. `taps`: the list also copies the residual stream after the embedding and after each layer (the
   // reference's `embed` and `resid.L<i>`), read by taps(). `deterministic`: under l0-int8 (pf_w4a8), keep W4A8 at
@@ -105,6 +111,7 @@ class MuseEngine {
   void set_deterministic(bool on) { deterministic_ = on; }
   bool deterministic() const { return deterministic_; }
   bool pf_w4a8() const { return pf_w4a8_; }
+  bool is_tp() const { return tp_.world > 1u; }
   // True when a hooked prefill cuts at kRestoreGrid (64) before the prompt end: always on l0, and on l0-int8 under
   // --deterministic (matching Qwen3.8's rule in runtime/prefill_chunks.h).
   bool restore_grid_on() const { return !pf_w4a8_ || deterministic_; }
@@ -122,6 +129,9 @@ class MuseEngine {
   // The last step's soft-capped fp32 logits.
   std::vector<float> logits();
   void read_logits(std::span<float> dst);
+  // Per-card local logits readback (equals vocab on 1-card, vocab/2 on TP=2).
+  void read_logits_local(std::span<float> dst);
+  uint32_t vocab_local() const { return vocab_loc(); }
   // The last step's taps: bf16 [layers + 1][hidden], the embedding's row first (empty unless built with taps).
   std::vector<uint16_t> taps();
   // Diagnostics and byte-test helpers: launched kernel entries, device weight readback, persistent state dump, scratch
@@ -141,6 +151,61 @@ class MuseEngine {
   const std::string& load_profile() const { return load_profile_; }
 
  private:
+  friend class MuseTpEngine;
+  // TP=2 per-card constructor: allocates weight/KV/scratch/mailbox buffers without opening the checkpoint
+  // (MuseTpEngine streams both cards from a single disk read and then calls finish_tp_init()).
+  MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t max_len, bool taps, bool pf_w4a8,
+             bool deterministic, uint32_t max_num_seqs, Tp tp);
+  void finish_tp_init(void* peer_tp_landing, uint32_t spin_limit);
+  void reset_tp_crossings();
+  void ensure_tp_prefill_scratch();
+  struct MediaSlice {
+    uint32_t chunk_row;
+    size_t stage_off;
+    size_t bytes;
+  };
+  struct Prof {
+    uint32_t cap;
+    l0::EventPool pool;
+    std::vector<l0::Event> ev;
+    std::vector<std::string> fam;
+    explicit Prof(l0::Context& ctx, uint32_t max_events = 2048) : cap(max_events), pool(ctx, max_events) {
+      ev.reserve(max_events);
+    }
+    l0::Event* next(const std::string& f) {
+      if (ev.size() >= cap)
+        throw std::overflow_error("muse: profile event pool exceeded (" + std::to_string(cap) + ")");
+      ev.emplace_back(pool, uint32_t(ev.size()));
+      fam.push_back(f);
+      return &ev.back();
+    }
+  };
+  // Records one unit of a 2-chunk-in-flight TP prefill chunk on `lane_idx` (0 or 1):
+  //   unit 0: embed + norm + layer 0 attention + o_proj -> lane.part
+  //   unit 2*l + 1: o_proj post_add_q_tp + layer l MLP + down -> lane.part
+  //   unit 2*l + 2: down post_add_q_tp (+ optional tap copy) + layer l+1 attention + o_proj -> lane.part
+  //   unit 2*layers: final down post_add_q_tp (bf16 -> lane.xq) (+ optional tap copy)
+  // Returns lane.part when a crossing follows (unit < 2*layers), else nullptr.
+  void* record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint32_t unit_idx, uint32_t pos, uint32_t C,
+                               const void* ids_src, const void* ctrl_src, const std::vector<MediaSlice>& media_slices,
+                               uint32_t tap_row0, uint32_t tap_rows, Prof* prof);
+  void record_tp_prefill_head(l0::CmdList& L, uint32_t lane_idx, uint32_t last_row, const void* ctrl_src);
+  size_t rings_state_bytes() const;
+  void save_rings(void* host, uint32_t pos, l0::CmdList* copy_list = nullptr);
+  void load_rings(const void* host, uint32_t pos, l0::CmdList* copy_list = nullptr);
+  void save_global_kv(uint32_t begin, uint32_t end, void* host, l0::CmdList* copy_list = nullptr);
+  void load_global_kv(uint32_t begin, uint32_t end, const void* host, l0::CmdList* copy_list = nullptr);
+
+  uint32_t q_heads_loc() const { return d_.q_heads / tp_.world; }
+  uint32_t kv_heads_loc() const { return d_.kv_heads / tp_.world; }
+  uint32_t q_n_loc() const { return q_heads_loc() * d_.head_dim; }
+  uint32_t kv_n_loc() const { return kv_heads_loc() * d_.head_dim; }
+  uint32_t qkvg_n_loc() const { return 2 * q_n_loc() + 2 * kv_n_loc(); }
+  uint32_t inter_loc() const { return d_.inter / tp_.world; }
+  uint32_t vocab_loc() const { return d_.vocab / tp_.world; }
+  uint32_t argmax_groups() const { return (vocab_loc() + 1023u) / 1024u; }
+  size_t global_kv_bytes_loc() const { return size_t(2) * (kv_n_loc() / 2 + kv_n_loc() / d_.kv_group * 4); }
+
   struct Linear {
     std::unique_ptr<l0::Mem> codes, scale, offset;
     std::unique_ptr<l0::Mem> bf16_w;   // optional resident unpacked bf16 [K][N] in spare VRAM for prefill
@@ -151,23 +216,17 @@ class MuseEngine {
   struct Layer {
     Linear lin[4];                       // QkvG, OProj, GateUp, Down
     std::unique_ptr<l0::Mem> norms;      // fp32 [4][hidden]
-    std::unique_ptr<l0::Mem> k, v;       // sliding: bf16 [ring][kv_heads][128]; global: packed 4-bit K / V (128 B/pos each)
-    std::unique_ptr<l0::Mem> kv_so;      // global only: packed f16 {scale, offset} [max_len][kv_heads][8 u32] (64 B/pos)
+    std::unique_ptr<l0::Mem> k, v;       // sliding: bf16 [ring][kv_heads_loc][128]; global: packed 4-bit K / V
+    std::unique_ptr<l0::Mem> kv_so;      // global only: packed f16 {scale, offset} [max_len][kv_heads_loc][8 u32]
   };
   std::unique_ptr<l0::Mem> up(const void* p, size_t bytes);
   l0::Kernel& kernel(const std::string& bin, const char* entry);
-  struct Prof;
   struct RowBufs {
     void *h, *xq, *part, *qv, *g, *attn_acc, *attn_ms, *attn_out, *logits, *argmax_part, *sw_h, *sw_amax, *post_a,
         *post_ssa, *post_ssh, *post_mh, *post_mn;
   };
   void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam, uint32_t M = 1,
             void* part_out = nullptr);
-  struct MediaSlice {
-    uint32_t chunk_row;
-    size_t stage_off;
-    size_t bytes;
-  };
   void record(l0::CmdList& L, Prof* prof);
   void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, uint32_t shared_rg = 0);
   void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices,
@@ -194,6 +253,7 @@ class MuseEngine {
   l0::Fence fence_;
   l0::CmdList imm_;
   model::Muse15Desc d_;
+  Tp tp_{};
   uint32_t max_len_;
   uint32_t seqs_ = 1;
   uint32_t cur_slot_ = 0;
@@ -208,12 +268,20 @@ class MuseEngine {
   Linear head_;
   std::unique_ptr<l0::Mem> emb_codes_, emb_scale_, emb_offset_, final_norm_, rope_;
   std::unique_ptr<l0::Mem> ctrl_, h_, xq_, part_, qv_, g_, attn_acc_, attn_ms_, attn_out_, logits_, argmax_part_, taps_;
-  std::unique_ptr<l0::Mem> sw_h_, sw_amax_;   // decode's SwiGLU: h bf16 [inter] and its work-groups' amaxes
+  std::unique_ptr<l0::Mem> sw_h_, sw_amax_;   // decode's SwiGLU: h bf16 [inter_loc] and its work-groups' amaxes
   std::unique_ptr<l0::Mem> post_a_, post_ssa_, post_ssh_, post_mh_, post_mn_;   // decode's 3-phase post-add + norm scratches
+  // TP=2 decode/verify mailbox state (allocated only when tp_.world > 1).
+  std::unique_ptr<l0::Mem> tp_landing_, tp_ctr_, tp_state_, tp_state_host_;
+  void* peer_tp_landing_ = nullptr;
+  uint32_t spin_limit_ = 1u << 22;
   // the prompt pass's (allocated by its first call): ids, h, the activations, a linear's fp32 output, q, the gate, the
   // attention's output - each kPfC rows - and one linear's bf16 weights
   std::unique_ptr<l0::Mem> pf_ids_, pf_h_, pf_xq_, pf_part_, pf_q_, pf_g_, pf_attn_, pf_w_, pf_wk_, pf_wv_, pf_silu_tab_,
       pf_sig_tab_, pf_xq_i8_, pf_xs_, pf_xsum_;
+  struct PfLane {
+    std::unique_ptr<l0::Mem> ctrl, ids, h, xq, part, q, g, attn, peer, xq_i8, xs, xsum;
+  };
+  PfLane pf_lanes_[2];
   std::unique_ptr<l0::Mem> media_stage_;
   BlockHook block_hook_;
   bool pf_w4a8_ = false;

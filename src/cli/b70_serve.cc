@@ -73,6 +73,7 @@
 #include "runtime/inkling2/inkling2_window.h"
 #include "runtime/muse/muse_engine.h"
 #include "runtime/muse/muse_sizes.h"
+#include "runtime/muse/muse_tp_engine.h"
 #include "runtime/pipeline_plan.h"
 #include "runtime/prefill/attn.h"
 #include "runtime/prefill/backend.h"
@@ -624,14 +625,14 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   if (f.layers.given) throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Muse Glimmer 1.5 loads all 52 layers");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Muse Glimmer 1.5 is a dense model kept on the card; drop the flag");
-  if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One)
+  if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One && f.parallel != cli::Parallel::Tp)
     throw std::runtime_error("--parallel " + std::string(common::enum_name(f.parallel)) +
-                             ": Muse Glimmer 1.5 currently serves on one card (--parallel 1 or auto)");
+                             ": Muse Glimmer 1.5 serves on one card (--parallel 1) or two cards (--parallel tp or auto)");
   const uint32_t seqs = f.max_num_seqs.value;
   if (seqs == 0 || seqs > runtime::muse::kMaxSeqs)
     throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) +
                              ": Muse Glimmer 1.5 serves 1.." + std::to_string(runtime::muse::kMaxSeqs) +
-                             " concurrent requests on one card");
+                             " concurrent requests");
   if (!f.kv_cache.empty())
     throw std::runtime_error("--kv-cache " + f.kv_cache +
                              ": Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache; drop the flag");
@@ -694,39 +695,79 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
   NoTemplate chat_template;
-  (void)cli::hardware_gate();
-  l0::Context d0(cli::active_pair[0]);
-  const VisionHeld vision_held{options};
-  const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
-                                                         pf_w4a8, vision_bytes, drafter_bytes, seqs);
-  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic, seqs);
-  std::print(stderr, "load: {:.2f} s ({:.2f} GB read/token, {:.2f} GB text weights, {} vision tensors skipped, 1 card)\n",
-             engine.load_seconds(), double(engine.weight_bytes()) / 1e9, double(desc.text_weight_bytes()) / 1e9,
-             engine.vision_skipped());
+  const cli::Hardware hw = cli::hardware_gate();
   const bool draft = !dflash_dir.empty();
-  if (draft) {
-    const auto dt0 = std::chrono::steady_clock::now();
-    engine.attach_drafter(dflash_dir);
-    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dt0).count();
-    std::print(stderr, "spec dflash: Muse Glimmer 1.5 DFlash 2 drafter loaded in {:.2f} s ({:.2f} GB on card 0, K <= {:d})\n",
-               dt_s, double(engine.drafter()->device_bytes()) / 1e9, spec_max);
+  bool tp = f.parallel == cli::Parallel::Tp;
+  if (tp) cli::require_two_devices_for_tp(hw.cards);
+  l0::Context d0(cli::active_pair[0]);
+  if (f.parallel == cli::Parallel::Auto && !length.is_auto && hw.cards >= 2) {
+    try {
+      (void)runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, false, length.value, pf_w4a8, vision_bytes,
+                                          drafter_bytes, seqs, 1);
+    } catch (const std::runtime_error&) {
+      tp = true;
+      std::print(stderr, "parallel: auto -> tp (the context does not fit one card)\n");
+    }
   }
-  const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/false);
-  std::shared_ptr<cli::MuseVisionSide> vision;
-  if (!vision_dir.empty()) {
-    vision = std::make_shared<cli::MuseVisionSide>(d0, vision_dir, image_token_id, vision_wrap,
-                                                   f.vision_max_pixels.value);
-    std::print(stderr, "vision: Muse Glimmer tower loaded ({:.2f} GB on card 0, max_pixels {:d})\n",
-               double(vision->device_bytes()) / 1e9, f.vision_max_pixels.value);
-    options.vision = vision;
-  }
-  options.chat_format = server::ChatFormat::muse();
-  options.eos_ids = eos;
-  options.sampling_defaults = defaults;
-  if (seqs > 1) {
-    const bool hooked = options.prefix_cache_bytes != 0;
-    cli::muse::MuseSlotsEngineT<runtime::muse::MuseEngine> slots(engine, desc.vocab, draft ? spec_max : 0, hooked);
+  const VisionHeld vision_held{options};
+
+  auto serve_with = [&](auto& engine, bool is_tp, uint32_t max_len) -> int {
+    using Eng = std::decay_t<decltype(engine)>;
+    if (is_tp) disk_namespace_tp(options);
+    std::print(stderr, "load: {:.2f} s ({:.2f} GB{} read/token, {:.2f} GB text weights, {} vision tensors skipped, {})\n",
+               engine.load_seconds(), double(engine.weight_bytes()) / 1e9, is_tp ? "/card" : "",
+               double(desc.text_weight_bytes()) / 1e9, engine.vision_skipped(), is_tp ? "tp, 2 cards" : "1 card");
+    if (draft) {
+      const auto dt0 = std::chrono::steady_clock::now();
+      engine.attach_drafter(dflash_dir);
+      const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dt0).count();
+      std::print(stderr, "spec dflash: Muse Glimmer 1.5 DFlash 2 drafter loaded in {:.2f} s ({:.2f} GB on {}, K <= {:d})\n",
+                 dt_s, double(engine.drafter()->device_bytes()) / 1e9, is_tp ? "each card" : "card 0", spec_max);
+    }
+    const std::unique_ptr<PinnedAlloc> prefix_alloc =
+        make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/is_tp);
+    std::shared_ptr<cli::MuseVisionSide> vision;
+    if (!vision_dir.empty()) {
+      vision = std::make_shared<cli::MuseVisionSide>(d0, vision_dir, image_token_id, vision_wrap,
+                                                     f.vision_max_pixels.value);
+      std::print(stderr, "vision: Muse Glimmer tower loaded ({:.2f} GB on card 0, max_pixels {:d})\n",
+                 double(vision->device_bytes()) / 1e9, f.vision_max_pixels.value);
+      options.vision = vision;
+    }
+    options.chat_format = server::ChatFormat::muse();
+    options.eos_ids = eos;
+    options.sampling_defaults = defaults;
+    const char* mode_tag = is_tp ? "--parallel tp: two cards" : "1 card";
+    const char* pf_tag = is_tp ? (pf_w4a8 ? "l0-int8 (W4A8, 2 chunks in flight)" : "l0 (bf16, 2 chunks in flight)")
+                               : (pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)");
+    if (seqs > 1) {
+      const bool hooked = options.prefix_cache_bytes != 0;
+      cli::muse::MuseSlotsEngineT<Eng> slots(engine, desc.vocab, draft ? spec_max : 0, hooked);
+      std::optional<server::LiveCost> live;
+      if (draft) {
+        options.mtp_auto = true;
+        options.mtp_adaptive.max_k = spec_max;
+        options.mtp_adaptive.fixed = f.spec_fixed_k;
+        options.mtp_adaptive.cost = server::MtpCost::muse_dflash();
+        options.mtp_adaptive.probe_max = 128;
+        options.mtp_adaptive.probe_backoff = true;
+        fixed_round_costs(live, slots.adapter(0), options, options.mtp_adaptive.cost, server::RowCost{true});
+        slots.set_live_costs(&*live);
+      }
+      options.parallel_desc =
+          std::string(is_tp ? "tp - every layer split over two cards, " : "1 card, ") + std::to_string(seqs) + " requests";
+      server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
+      std::print(stderr,
+                 "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), {}, {:d} requests at once, "
+                 "max_len {:d} per slot, eos ",
+                 options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), mode_tag,
+                 seqs, max_len);
+      print_eos(eos);
+      std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}{}\n", pf_tag, Eng::kPfC,
+                 f.deterministic ? ", deterministic" : "", draft ? ", spec dflash" : "", vision ? ", vision on" : "");
+      return listen_until_stopped(server, options);
+    }
+    cli::muse::MuseEngineAdapterT<Eng> adapter(engine, desc.vocab, draft ? spec_max : 0);
     std::optional<server::LiveCost> live;
     if (draft) {
       options.mtp_auto = true;
@@ -735,42 +776,32 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
       options.mtp_adaptive.cost = server::MtpCost::muse_dflash();
       options.mtp_adaptive.probe_max = 128;
       options.mtp_adaptive.probe_backoff = true;
-      fixed_round_costs(live, slots.adapter(0), options, options.mtp_adaptive.cost, server::RowCost{true});
-      slots.set_live_costs(&*live);
+      fixed_round_costs(live, adapter, options, options.mtp_adaptive.cost, server::RowCost{true});
     }
-    options.parallel_desc = "1 card, " + std::to_string(seqs) + " requests";
-    server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
-    std::print(stderr,
-               "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, {:d} requests at once, "
-               "max_len {:d} per slot, eos ",
-               options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), seqs,
+    options.parallel_desc = is_tp ? "tp - every layer split over two cards" : "1 card";
+    server::Server server({tokenizer, chat_template, adapter}, options);
+    std::print(stderr, "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), {}, max_len {:d}, eos ",
+               options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), mode_tag,
                max_len);
     print_eos(eos);
-    std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}{}\n",
-               pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC,
+    std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}{}\n", pf_tag, Eng::kPfC,
                f.deterministic ? ", deterministic" : "", draft ? ", spec dflash" : "", vision ? ", vision on" : "");
     return listen_until_stopped(server, options);
+  };
+
+  if (tp) {
+    l0::Context d1(d0, cli::active_pair[1]);
+    const size_t capacity = std::min(d0.memory_bytes(), d1.memory_bytes());
+    const size_t tp_drafter_bytes = draft ? runtime::muse::muse_dflash_bytes(desc, seqs, 2) : 0;
+    const uint32_t max_len = runtime::muse::served_max_len(desc, capacity, reserve, length.is_auto, length.value,
+                                                           pf_w4a8, vision_bytes, tp_drafter_bytes, seqs, 2);
+    runtime::muse::MuseTpEngine engine(d0, d1, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic, seqs);
+    return serve_with(engine, /*is_tp=*/true, max_len);
   }
-  cli::muse::MuseEngineAdapterT<runtime::muse::MuseEngine> adapter(engine, desc.vocab, draft ? spec_max : 0);
-  std::optional<server::LiveCost> live;
-  if (draft) {
-    options.mtp_auto = true;
-    options.mtp_adaptive.max_k = spec_max;
-    options.mtp_adaptive.fixed = f.spec_fixed_k;
-    options.mtp_adaptive.cost = server::MtpCost::muse_dflash();
-    options.mtp_adaptive.probe_max = 128;
-    options.mtp_adaptive.probe_backoff = true;
-    fixed_round_costs(live, adapter, options, options.mtp_adaptive.cost, server::RowCost{true});
-  }
-  options.parallel_desc = "1 card";
-  server::Server server({tokenizer, chat_template, adapter}, options);
-  std::print(stderr, "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, max_len {:d}, eos ",
-             options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), max_len);
-  print_eos(eos);
-  std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}{}\n",
-             pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC,
-             f.deterministic ? ", deterministic" : "", draft ? ", spec dflash" : "", vision ? ", vision on" : "");
-  return listen_until_stopped(server, options);
+  const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
+                                                         pf_w4a8, vision_bytes, drafter_bytes, seqs, 1);
+  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic, seqs);
+  return serve_with(engine, /*is_tp=*/false, max_len);
 }
 
 // Inkling 2 Mini served - runtime::inkling2::Engine behind cli::inkling2::Inkling2EngineAdapterT: one card, or

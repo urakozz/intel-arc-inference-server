@@ -105,6 +105,20 @@ inline uint dq_pair(uint w, uint sh, float o, float s) {
   const ushort b1 = rne_bf16(((float)((w >> (sh + 4u)) & 0xFu) + o) * s);
   return as_uint((ushort2)(b0, b1));
 }
+#if KV_HEADS == 1
+// At KV_HEADS=1 a kv_so row is 32 B (< Xe2's 64 B 2D block read minimum width/pitch), so load 8 u32s per lane directly.
+#define LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so)                                              \
+  do {                                                                                                  \
+    (void)(so_w); (void)(so_p); (void)(j);                                                              \
+    const uint _so_r = (r0) + (l);                                                                      \
+    const uint8 _so_v = ((int)_so_r < (rows_h)) ? vload8(0, (kv_so) + (size_t)_so_r * 8u) : (uint8)(0u); \
+    vstore8(_so_v, 0, (so));                                                                            \
+  } while (0)
+#else
+#define LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so)                                              \
+  intel_sub_group_2d_block_read_transpose_32b_16r8x1c(                                                  \
+      (__global void*)(kv_so), (so_w), (rows_h), (so_p), (int2)((int)((j) * 8u), (int)(r0)), (so))
+#endif
 #endif
 
 inline uint blk_keys(uint len) {
@@ -226,8 +240,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       if (t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
       {
         uint so[8];
-        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (__global void*)kv_so, so_w, rows_h, so_p, (int2)((int)(j * 8u), (int)(kr + 16u * sg)), so);
+        LOAD_SO16(kv_so, so_w, rows_h, so_p, j, kr + 16u * sg, l, so);
         vso[0] = so[4]; vso[1] = so[5]; vso[2] = so[6]; vso[3] = so[7];
         float ks[4], ko[4];
 #pragma unroll
@@ -489,8 +502,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
       const uint db = sg >> 1;
       const uint dh = sg & 1u;
       uint so[8], kw[8];
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_so, so_w, rows_h, so_p, (int2)((int)(j * 8u), (int)(t0 + 16u * db)), so);
+      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
       intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
           (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), kw);
 #pragma unroll
@@ -509,8 +521,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
       const uint db = vsg >> 1;
       const uint dh = vsg & 1u;
       uint so[8], vw[8];
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_so, so_w, rows_h, so_p, (int2)((int)(j * 8u), (int)(t0 + 16u * db)), so);
+      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
       intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
           (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), vw);
       const uint vso0 = so[4u + dh * 2u], vso1 = so[4u + dh * 2u + 1u];
@@ -538,8 +549,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
       const uint dh = (sg >> 1) & 1u;
       const uint dq = sg & 1u;
       uint so[8], kw[8];
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_so, so_w, rows_h, so_p, (int2)((int)(j * 8u), (int)(t0 + 16u * db)), so);
+      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
       intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
           (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), kw);
 #pragma unroll
@@ -560,8 +570,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
       const uint dh = (vsg >> 1) & 1u;
       const uint dq = vsg & 1u;
       uint so[8], vw[8];
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_so, so_w, rows_h, so_p, (int2)((int)(j * 8u), (int)(t0 + 16u * db)), so);
+      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
       intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
           (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), vw);
       const uint vso = so[4u + dh * 2u + dq];
@@ -785,10 +794,10 @@ __kernel void muse_attn_reduce_gate(__global const uint* restrict ctrl, __global
   }
 }
 
-// Single-WG fused attention reduce + output gate + int8 activation (grid (1, M), WG 1024, SIMD32 = 32 Q heads x 4
-// dims/lane). Eliminates attn_out/amax global round-trip and muse_quant_row launch; uses broadcast-weighted chunks of
-// 32 blocks (zero SLM for block weights) and nb==1 fast path.
-__attribute__((reqd_work_group_size(1024, 1, 1)))
+// Single-WG fused attention reduce + output gate + int8 activation (grid (1, M), WG Q_HEADS * 32, SIMD32 = Q_HEADS
+// heads x 4 dims/lane). Eliminates attn_out/amax global round-trip and muse_quant_row launch; uses broadcast-weighted
+// chunks of 32 blocks (zero SLM for block weights) and nb==1 fast path.
+__attribute__((reqd_work_group_size(Q_HEADS * 32, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_attn_reduce_gate_q(__global const uint* restrict ctrl, __global const float* restrict attn_acc,
                                       __global const float2* restrict attn_ms, __global const ushort* restrict g,
@@ -849,7 +858,7 @@ __kernel void muse_attn_reduce_gate_q(__global const uint* restrict ctrl, __glob
   if (lane == 0u) slm[h] = sg_m;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (h == 0u) {
-    const float mx = sub_group_reduce_max(slm[lane]);
+    const float mx = sub_group_reduce_max(lane < (uint)Q_HEADS ? slm[lane] : 0.0f);
     if (lane == 0u) slm[0] = mx;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
