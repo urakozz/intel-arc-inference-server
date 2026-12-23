@@ -1291,24 +1291,43 @@ int run_muse(const std::string& path, const Flags& f) {
       }
       server::AdaptiveKOptions opts;
       opts.max_k = spec_max;
-      opts.cost = server::MtpCost::muse_dflash();
+      opts.cost = is_tp ? server::MtpCost::muse_dflash_tp() : server::MtpCost::muse_dflash();
+      opts.by_depth = server::MtpCost::muse_dflash_by_depth(is_tp);
       opts.probe_max = 128;
       opts.probe_backoff = true;
       server::AdaptiveK policy(opts);
+      bool stop_on = true;
+      if (const char* v = std::getenv("B70_CONFIDENCE_CUT")) {
+        const std::string s = v;
+        if (s != "on" && s != "off") throw std::runtime_error("B70_CONFIDENCE_CUT=" + s + ": on or off");
+        stop_on = (s == "on");
+      }
+      server::DraftCalib calib(server::kMuseDflash2CalibSeed, 30.0);
       uint32_t cur = first;
       const auto t0 = std::chrono::steady_clock::now();
       while (out.size() < total) {
+        const uint32_t pos = engine.position();
         const uint32_t remain = total - uint32_t(out.size());
-        const uint32_t room = engine.max_len() > engine.position() + 1 ? engine.max_len() - engine.position() - 1 : 0;
-        const uint32_t k = std::min({policy.next(engine.position()), spec_max, room, remain - 1});
+        const uint32_t room = engine.max_len() > pos + 1 ? engine.max_len() - pos - 1 : 0;
+        const uint32_t k_pol = policy.next(pos);
+        const uint32_t k_ask = (stop_on && k_pol > 0) ? spec_max : k_pol;
+        uint32_t k = std::min({k_ask, spec_max, room, remain - 1});
         if (k == 0) {
-          cur = engine.step(cur, engine.position());
+          cur = engine.step(cur, pos);
           out.push_back(cur);
           policy.observe(0, 0);
           ++rounds;
           continue;
         }
         const auto& d_out = engine.propose(cur, k, 0.f, 0);
+        float p[15];
+        if (stop_on) {
+          for (uint32_t j = 0; j < k; ++j)
+            p[j] = float(server::dflash_q(d_out.cand_row(j), d_out.scores_row(j),
+                                          runtime::dflash::DFlashDraftOut::kTopK, 1.f)
+                             .prob(d_out.id(j)));
+          k = server::dflash_stop(calib, server::cost_at_depth(opts.by_depth, pos), p, k);
+        }
         uint32_t drafts[16];
         std::vector<uint32_t> rows;
         rows.reserve(size_t(k) + 1);
@@ -1319,6 +1338,8 @@ int run_muse(const std::string& path, const Flags& f) {
         }
         const std::vector<uint32_t> pred = engine.verify_spec_greedy(rows);
         const server::AcceptResult a = server::accept_greedy(pred.data(), drafts, k);
+        if (stop_on)
+          for (uint32_t j = 0; j < k && j <= a.accepted; ++j) calib.observe(j, p[j], j < a.accepted);
         const uint32_t take = std::min<uint32_t>(a.accepted, remain - 1);
         engine.commit_spec(take + 1);
         for (uint32_t j = 0; j < take; ++j) out.push_back(drafts[j]);

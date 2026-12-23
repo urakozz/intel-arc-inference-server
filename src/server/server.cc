@@ -1102,7 +1102,8 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     if (burst_at == burst.size()) {
       LookupInDFlash& lid = *impl_->lookup_in_dflash;
       const uint32_t pos = deps_.engine.pos();
-      const uint32_t k = step_k ? step_k->begin(pos) : policy ? policy->next(pos) : deps_.engine.mtp_k();
+      const uint32_t k_pol = step_k ? step_k->begin(pos) : policy ? policy->next(pos) : deps_.engine.mtp_k();
+      const uint32_t k = (!step_k && k_pol > 0 && deps_.engine.drafts_deepest()) ? deps_.engine.mtp_k() : k_pol;
       uint32_t proposed = 0;
       burst_head_indexed = false;
       // inside MTP, the head's round this iteration at the round costs: a lookup verify must beat it
@@ -1183,7 +1184,8 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       step_k->observe(uint32_t(burst.size() - 1));
       guard_step(step_k->verified(), uint32_t(burst.size() - 1));
     } else if (burst_at == burst.size()) {
-      const uint32_t k = policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
+      const uint32_t k_pol = policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
+      const uint32_t k = (k_pol > 0 && deps_.engine.drafts_deepest()) ? deps_.engine.mtp_k() : k_pol;
       burst = deps_.engine.step_many(sampling, k);
       burst_at = 0;
       if (burst.empty()) throw std::runtime_error("EngineIface::step_many returned no ids");

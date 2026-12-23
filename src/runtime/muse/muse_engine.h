@@ -204,7 +204,10 @@ class MuseEngine {
   uint32_t inter_loc() const { return d_.inter / tp_.world; }
   uint32_t vocab_loc() const { return d_.vocab / tp_.world; }
   uint32_t argmax_groups() const { return (vocab_loc() + 1023u) / 1024u; }
-  uint32_t full_tgt(uint32_t M = 1) const { return M >= 16u ? (is_tp() ? 32u : 16u) : (is_tp() ? 512u : kFullTgt); }
+  uint32_t full_tgt(uint32_t M = 1) const {
+    if (M >= 4u) return (512u / M) / kv_heads_loc();
+    return is_tp() ? 512u : kFullTgt;
+  }
   size_t global_kv_bytes_loc() const { return size_t(2) * (kv_n_loc() / 2 + kv_n_loc() / d_.kv_group * 4); }
 
   struct Linear {

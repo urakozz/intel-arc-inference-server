@@ -411,37 +411,51 @@ int main() {
     }
   }
 
-  // Shared-KV multi-row global decode (M = 16, SHARED_RG = 16, TGT = 16) straddling the 8,192 block-stride boundary:
-  // compares muse_attn_decode_shared against per-row muse_attn_decode over all 16 x 32 x 128 outputs.
-  {
-    constexpr uint32_t M = 16, RG = 16, TGT = 16, POS = 8184;
+  // Shared-KV multi-row global decode for both 1-card (Q32KV2) and TP=2 (Q16KV1) across M in {4, 8, 16} with varied
+  // per-group scales/offsets, straddling the 8,192 block-stride boundary and exercising non-128-multiple blk_keys
+  // (POS = 132096 -> blk_keys = 2080 on M = 8 TP=2).
+  struct ShCase {
+    uint32_t M, TGT, qh, kvh, pos;
+    const char* bin;
+  };
+  for (const auto& scase : std::array<ShCase, 7>{
+           {{4u, 64u, 32u, 2u, 8184u, "muse_attn_M4_T64_Q32KV2_F"},
+            {8u, 32u, 32u, 2u, 8184u, "muse_attn_M8_T32_Q32KV2_F"},
+            {16u, 16u, 32u, 2u, 8184u, "muse_attn_M16_T16_Q32KV2_F"},
+            {4u, 128u, 16u, 1u, 8184u, "muse_attn_M4_T128_Q16KV1_F"},
+            {8u, 64u, 16u, 1u, 8184u, "muse_attn_M8_T64_Q16KV1_F"},
+            {16u, 32u, 16u, 1u, 8184u, "muse_attn_M16_T32_Q16KV1_F"},
+            {8u, 64u, 16u, 1u, 132096u, "muse_attn_M8_T64_Q16KV1_F"}}}) {
+    const uint32_t M = scase.M, TGT = scase.TGT, qh = scase.qh, kvh = scase.kvh, RG = M, POS = scase.pos;
+    const char* bin = scase.bin;
     const uint32_t kv_rows = POS + M;
-    std::uniform_real_distribution<float> u(-1.f, 1.f);
-    std::vector<uint16_t> q16(size_t(M) * QH * HD);
+    std::uniform_real_distribution<float> u(-1.f, 1.f), usc(0.04f, 0.14f), uoff(-9.0f, -6.0f);
+    std::vector<uint16_t> q16(size_t(M) * qh * HD);
     for (auto& x : q16) x = common::f32_to_bf16(u(rng));
-    std::vector<uint32_t> kq(size_t(kv_rows) * KVH * 16), vq(size_t(kv_rows) * KVH * 16),
-        kv_so(size_t(kv_rows) * KVH * 8);
+    std::vector<uint32_t> kq(size_t(kv_rows) * kvh * 16), vq(size_t(kv_rows) * kvh * 16),
+        kv_so(size_t(kv_rows) * kvh * 8);
     for (uint32_t p = 0; p < kv_rows; ++p) {
-      for (uint32_t j = 0; j < KVH; ++j) {
-        const size_t base = (size_t(p) * KVH + j) * 16;
-        const size_t sbase = (size_t(p) * KVH + j) * 8;
+      for (uint32_t j = 0; j < kvh; ++j) {
+        const size_t base = (size_t(p) * kvh + j) * 16;
+        const size_t sbase = (size_t(p) * kvh + j) * 8;
         for (uint32_t i = 0; i < 16; ++i) {
           kq[base + i] = uint32_t(rng());
           vq[base + i] = uint32_t(rng());
         }
-        const uint16_t sc = common::f32_to_f16(0.08f), off = common::f32_to_f16(-7.5f);
-        const uint32_t so_word = uint32_t(sc) | (uint32_t(off) << 16);
-        for (uint32_t i = 0; i < 8; ++i) kv_so[sbase + i] = so_word;
+        for (uint32_t i = 0; i < 8; ++i) {
+          const uint16_t sc = common::f32_to_f16(usc(rng)), off = common::f32_to_f16(uoff(rng));
+          kv_so[sbase + i] = uint32_t(sc) | (uint32_t(off) << 16);
+        }
       }
     }
-    l0::Module mod(ctx, kernels::path("muse_attn_M16_T16_Q32KV2_F"));
+    l0::Module mod(ctx, kernels::path(bin));
     l0::Mem d_ctrl(ctx, l0::MemKind::Device, 832);
     l0::Mem d_q(ctx, l0::MemKind::Device, q16.size() * 2);
     l0::Mem d_k(ctx, l0::MemKind::Device, kq.size() * 4);
     l0::Mem d_v(ctx, l0::MemKind::Device, vq.size() * 4);
     l0::Mem d_so(ctx, l0::MemKind::Device, kv_so.size() * 4);
-    l0::Mem d_acc(ctx, l0::MemKind::Device, size_t(QH) * TGT * M * HD * 4);
-    l0::Mem d_ms(ctx, l0::MemKind::Device, size_t(QH) * TGT * M * 8);
+    l0::Mem d_acc(ctx, l0::MemKind::Device, size_t(qh) * TGT * M * HD * 4);
+    l0::Mem d_ms(ctx, l0::MemKind::Device, size_t(qh) * TGT * M * 8);
     l0::Mem d_out_ref(ctx, l0::MemKind::Device, q16.size() * 2);
     l0::Mem d_out_sh(ctx, l0::MemKind::Device, q16.size() * 2);
     imm.copy(d_q.ptr(), q16.data(), q16.size() * 2);
@@ -471,8 +485,8 @@ int main() {
       red.arg_ptr(2, d_ms.ptr());
       red.arg_ptr(3, dst);
       l0::CmdList L = l0::CmdList::regular(ctx);
-      L.launch(dec, KVH, TGT, shared ? M / RG : M);
-      L.launch(red, QH, M, 1);
+      L.launch(dec, kvh, TGT, shared ? M / RG : M);
+      L.launch(red, qh, M, 1);
       L.close();
       q.execute(L, &fence);
       fence.wait();
@@ -486,11 +500,13 @@ int main() {
     for (size_t i = 0; i < href.size(); ++i) {
       const float r = common::bf16_to_f32(href[i]), g = common::bf16_to_f32(hsh[i]);
       const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(double(r)), 0x1p-8)) - 7);
-      if (std::fabs(double(g) - double(r)) > ulp && sh_bad++ < 5)
-        std::fprintf(stderr, "shared global M=16 pos %u idx %zu: shared %.6g, base %.6g\n", POS, i, g, r);
+      // Single-term bf16 P (muse_attn_decode_shared) vs hi+lo bf16 P (muse_attn_decode) can differ by up to ~5e-5
+      // on cancelling near-zero sums; allow max(1 bf16 ulp, 1e-4).
+      if (std::fabs(double(g) - double(r)) > std::max(ulp, 1e-4) && sh_bad++ < 5)
+        std::fprintf(stderr, "shared global M=%u qh=%u pos %u idx %zu: shared %.6g, base %.6g\n", M, qh, POS, i, g, r);
     }
-    std::printf("shared global M=16 pos %u (RG=%u, straddling 8192): %zu of %zu outside one bf16 ulp\n", POS, RG, sh_bad,
-                href.size());
+    std::printf("shared global M=%u qh=%u pos %u (RG=%u, TGT=%u): %zu of %zu outside tol\n", M, qh, POS, RG, TGT,
+                sh_bad, href.size());
     bad += sh_bad;
   }
 

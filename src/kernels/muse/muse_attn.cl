@@ -62,11 +62,11 @@
 #ifndef SHARED_RG
 #define SHARED_RG (M >= 16 ? 16 : (M >= 8 ? 8 : M))
 #endif
-#ifndef SHARED_DEQ_SGS
-#define SHARED_DEQ_SGS 8
+#ifndef SH_KT
+#define SH_KT ((SHARED_RG == 16 || (SHARED_RG == 8 && KV_HEADS == 1)) ? 128u : 64u)
 #endif
-#if M % SHARED_RG != 0 || (SHARED_DEQ_SGS != 8 && SHARED_DEQ_SGS != 16)
-#error "muse_attn: invalid SHARED_RG / SHARED_DEQ_SGS"
+#if M % SHARED_RG != 0 || (SH_KT != 64 && SH_KT != 128)
+#error "muse_attn: invalid SHARED_RG / SH_KT"
 #endif
 #endif
 #if SLIDING && ((RING % 64) != 0 || RING < WINDOW + M || (WINDOW + 62) / 64 + 1 > TGT)
@@ -423,27 +423,27 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
   }
 }
 
-#if !SLIDING && M >= 4 && SHARED_RG == 16
-// Shared-KV global decode for M = 16 (SHARED_RG = 16, WG 512 = 32 SGs of 16, SH16_KT = 128):
-//   - All 32 SGs cooperatively dequant 128 keys of 4-bit K (sg 0..15) and V (sg 16..31) once into 64 KB SLM
-//     (zero redundant KV reads across all 16 query rows; only 2 barriers per 128-key tile).
-//   - Non-pair layout (each SG owns 1 row x 8 Q heads x all 128 output dims) keeps softmax and bf16 P in registers
-//     with zero sm_m/sm_l/sm_p traffic, stepping 2 x 64-key sub-chunks per tile in 256 GRF with zero spills.
-#define SH16_KT 128u
-#define SH16_NKA 8u
+#if !SLIDING && M >= 4
+// Unified single-pass shared-KV global verify decode for M in {4, 8, 16} (WG = 2 * SHARED_RG SGs, SH_KT in {64, 128}):
+//   - All work-group SGs cooperatively dequant SH_KT keys of 4-bit K (first half) and V (second half) once into SLM
+//     (32 KB for KT=64, 64 KB for KT=128; zero redundant KV reads across all SHARED_RG rows; only 2 barriers/tile).
+//   - Non-pair layout (1 row x 8 Q heads x all 128 output dims per SG) keeps softmax and single-term bf16 P in
+//     registers with zero sm_m/sm_l/sm_p traffic, stepping 64-key sub-chunks in 256 GRF with zero spills.
+#define SH_NKA (SH_KT / 16u)
+#define SH_WG_SGS (DEC_SGS * SHARED_RG)
 
-__attribute__((reqd_work_group_size(SG * 32, 1, 1)))
+__attribute__((reqd_work_group_size(SG * SH_WG_SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __global const ushort* restrict attn_q,
                                       __global const uint* restrict kv_k, __global const uint* restrict kv_v,
                                       __global const uint* restrict kv_so, __global float* restrict attn_acc,
                                       __global float2* restrict attn_ms) {
-  __local uint smem_k[SH16_NKA][NDA][8][16];
-  __local uint smem_v[SH16_NKA][NDA][8][16];
+  __local uint smem_k[SH_NKA][NDA][8][16];
+  __local uint smem_v[SH_NKA][NDA][8][16];
 
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
-  const uint m0 = get_group_id(2) * 16u;
+  const uint m0 = get_group_id(2) * (uint)SHARED_RG;
   const uint sg = get_sub_group_id();
   const uint l = get_sub_group_local_id();
 
@@ -451,7 +451,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
   const uint kv_stride = ctrl[CTRL_KV_STRIDE];
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
-  const uint gend = min(m0 + 16u, n_act);
+  const uint gend = min(m0 + (uint)SHARED_RG, n_act);
   if (m0 >= gend) return;
 
   const uint slot = kv_stride ? ctrl[CTRL_ROW_SLOT + m0] : 0u;
@@ -499,66 +499,72 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
   float8 mx = (float8)(-INFINITY), lsum = (float8)(0.0f);
 
   const bool odd = (l & 1u) != 0u;
-  for (uint t0 = bstart; t0 < bend; t0 += SH16_KT) {
+  const uint half_sgs = (uint)(SH_WG_SGS / 2);
+  const uint tasks_per_half = SH_NKA * 2u;
+  for (uint t0 = bstart; t0 < bend; t0 += SH_KT) {
     if (t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
 
-    // All 32 SGs dequant 128 keys (8 db x 2 dh): sg 0..15 -> K (4 kk each), sg 16..31 -> V (4 dd each).
-    if (sg < 16u) {
-      const uint db = sg >> 1u;
-      const uint dh = sg & 1u;
-      const uint r0 = t0 + 16u * db;
-      if (r0 < bend) {
-        uint so[8], kw[8];
-        LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so);
-        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)r0), kw);
+    if (sg < half_sgs) {
 #pragma unroll
-        for (uint g = 0; g < 4u; ++g) {
-          const uint kk = dh * 4u + g;
-          const float ks = f16_lo(so[g]), ko = f16_hi(so[g]);
-          const uint w0 = kw[2u * g], w1 = kw[2u * g + 1u];
-          const uint8 kvec = (uint8)(dq_pair(w0, 0u, ko, ks), dq_pair(w0, 8u, ko, ks),
-                                     dq_pair(w0, 16u, ko, ks), dq_pair(w0, 24u, ko, ks),
-                                     dq_pair(w1, 0u, ko, ks), dq_pair(w1, 8u, ko, ks),
-                                     dq_pair(w1, 16u, ko, ks), dq_pair(w1, 24u, ko, ks));
-          intel_sub_group_block_write8(&smem_k[db][kk][0][0], kvec);
+      for (uint ti = sg; ti < tasks_per_half; ti += half_sgs) {
+        const uint db = ti >> 1u;
+        const uint dh = ti & 1u;
+        const uint r0 = t0 + 16u * db;
+        if (r0 < bend) {
+          uint so[8], kw[8];
+          LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so);
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)r0), kw);
+#pragma unroll
+          for (uint g = 0; g < 4u; ++g) {
+            const uint kk = dh * 4u + g;
+            const float ks = f16_lo(so[g]), ko = f16_hi(so[g]);
+            const uint w0 = kw[2u * g], w1 = kw[2u * g + 1u];
+            const uint8 kvec = (uint8)(dq_pair(w0, 0u, ko, ks), dq_pair(w0, 8u, ko, ks),
+                                       dq_pair(w0, 16u, ko, ks), dq_pair(w0, 24u, ko, ks),
+                                       dq_pair(w1, 0u, ko, ks), dq_pair(w1, 8u, ko, ks),
+                                       dq_pair(w1, 16u, ko, ks), dq_pair(w1, 24u, ko, ks));
+            intel_sub_group_block_write8(&smem_k[db][kk][0][0], kvec);
+          }
         }
       }
     } else {
-      const uint vsg = sg - 16u;
-      const uint db = vsg >> 1u;
-      const uint dh = vsg & 1u;
-      const uint r0 = t0 + 16u * db;
-      if (r0 < bend) {
-        uint so[8], vw[8];
-        LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so);
-        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)r0), vw);
-        const uint vso0 = so[4u + dh * 2u], vso1 = so[4u + dh * 2u + 1u];
-        const float vs0 = f16_lo(vso0), vo0 = f16_hi(vso0);
-        const float vs1 = f16_lo(vso1), vo1 = f16_hi(vso1);
+      const uint vsg = sg - half_sgs;
 #pragma unroll
-        for (uint dloc = 0; dloc < 4u; ++dloc) {
-          const uint dd = dh * 4u + dloc;
-          const float vs = dloc < 2u ? vs0 : vs1, vo = dloc < 2u ? vo0 : vo1;
-          const uint w0 = vw[2u * dloc], w1 = vw[2u * dloc + 1u];
-          uint pv[8];
+      for (uint ti = vsg; ti < tasks_per_half; ti += half_sgs) {
+        const uint db = ti >> 1u;
+        const uint dh = ti & 1u;
+        const uint r0 = t0 + 16u * db;
+        if (r0 < bend) {
+          uint so[8], vw[8];
+          LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so);
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)r0), vw);
+          const uint vso0 = so[4u + dh * 2u], vso1 = so[4u + dh * 2u + 1u];
+          const float vs0 = f16_lo(vso0), vo0 = f16_hi(vso0);
+          const float vs1 = f16_lo(vso1), vo1 = f16_hi(vso1);
 #pragma unroll
-          for (uint e = 0; e < 8u; ++e) {
-            const ushort a = rne_bf16(((float)((w0 >> (4u * e)) & 0xFu) + vo) * vs);
-            const ushort b_ = rne_bf16(((float)((w1 >> (4u * e)) & 0xFu) + vo) * vs);
-            const ushort recv = intel_sub_group_shuffle_xor(odd ? a : b_, 1u);
-            pv[e] = odd ? as_uint((ushort2)(recv, b_)) : as_uint((ushort2)(a, recv));
+          for (uint dloc = 0; dloc < 4u; ++dloc) {
+            const uint dd = dh * 4u + dloc;
+            const float vs = dloc < 2u ? vs0 : vs1, vo = dloc < 2u ? vo0 : vo1;
+            const uint w0 = vw[2u * dloc], w1 = vw[2u * dloc + 1u];
+            uint pv[8];
+#pragma unroll
+            for (uint e = 0; e < 8u; ++e) {
+              const ushort a = rne_bf16(((float)((w0 >> (4u * e)) & 0xFu) + vo) * vs);
+              const ushort b_ = rne_bf16(((float)((w1 >> (4u * e)) & 0xFu) + vo) * vs);
+              const ushort recv = intel_sub_group_shuffle_xor(odd ? a : b_, 1u);
+              pv[e] = odd ? as_uint((ushort2)(recv, b_)) : as_uint((ushort2)(a, recv));
+            }
+            vstore8(vload8(0, pv), 0, &smem_v[db][dd][0][0] + l * 8u);
           }
-          vstore8(vload8(0, pv), 0, &smem_v[db][dd][0][0] + l * 8u);
         }
       }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Two 64-key sub-chunks per 128-key tile keep register footprint identical to KT=64 with half the barriers.
 #pragma unroll
-    for (uint sub_k = 0; sub_k < SH16_NKA; sub_k += 4u) {
+    for (uint sub_k = 0; sub_k < SH_NKA; sub_k += 4u) {
       const uint t_sub = t0 + 16u * sub_k;
       if (t_sub >= bend) break;
       float8 sacc[4];
@@ -650,296 +656,6 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
         attn_acc[(((size_t)(h0 + r) * TGT + blk) * M + m) * HD + 16u * dd + l] = ov[r];
     }
     if (l == 0u) {
-      float mv[8], lv[8];
-      vstore8(mx * LN2_F, 0, mv);
-      vstore8(lsum, 0, lv);
-#pragma unroll
-      for (uint r = 0; r < 8u; ++r)
-        attn_ms[((size_t)(h0 + r) * TGT + blk) * M + m] = (float2)(mv[r], lv[r]);
-    }
-  }
-}
-#elif !SLIDING && M >= 4
-// Shared-KV multi-row global verify attention for M = 4 / 8: SHARED_RG query rows (2 * SHARED_RG sub-groups) share one
-// 16 KB (smem_k + smem_v) SLM tile (8 SGs dequant with zero redundant KV reads).
-__attribute__((reqd_work_group_size(SG * DEC_SGS * SHARED_RG, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __global const ushort* restrict attn_q,
-                                      __global const uint* restrict kv_k, __global const uint* restrict kv_v,
-                                      __global const uint* restrict kv_so, __global float* restrict attn_acc,
-                                      __global float2* restrict attn_ms) {
-  __local uint smem_k[NKA][NDA][8][16];
-  __local uint smem_v[NKA][NDA][8][16];
-#if KV_HEADS == 1
-  __local uint sm_so[2][128];
-#endif
-
-  const uint j = get_group_id(0);
-  const uint blk = get_group_id(1);
-  const uint m0 = get_group_id(2) * (uint)SHARED_RG;
-  const uint sg = get_sub_group_id();
-  const uint l = get_sub_group_local_id();
-
-  const uint pos = ctrl[CTRL_POS];
-  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
-  uint n_act = ctrl[CTRL_NACT];
-  if (n_act > M) n_act = M;
-  const uint gend = min(m0 + (uint)SHARED_RG, n_act);
-  if (m0 >= gend) return;
-
-  const uint slot = kv_stride ? ctrl[CTRL_ROW_SLOT + m0] : 0u;
-  uint gmax;
-  if (kv_stride == 0u) {
-    gmax = pos + gend - 1u;
-  } else {
-    gmax = ctrl[CTRL_ROW_POS + m0];
-    for (uint r = m0 + 1u; r < gend; ++r) gmax = max(gmax, ctrl[CTRL_ROW_POS + r]);
-  }
-  const uint s = blk_keys(gmax + 1u);
-  const uint bstart = blk * s;
-  if (bstart > gmax) return;
-  const uint bend = min(bstart + s, gmax + 1u);
-  const int rows_h = (int)(gmax + 1u);
-
-  kv_k += (size_t)slot * kv_stride * KV_HEADS * 16u;
-  kv_v += (size_t)slot * kv_stride * KV_HEADS * 16u;
-  kv_so += (size_t)slot * kv_stride * KV_HEADS * 8u;
-
-  const int kq_w = KV_HEADS * 16 * 4, kq_p = kq_w;
-  const int so_w = KV_HEADS * 8 * 4, so_p = so_w;
-
-  const uint rm = sg >> 1;
-  const uint hh = sg & 1u;
-  const uint m = m0 + rm;
-  const bool active_row = (m < gend);
-  const uint mq = active_row ? m : m0;
-  const uint bound = active_row ? (kv_stride ? ctrl[CTRL_ROW_POS + m] : (pos + m)) : 0u;
-  const uint h0 = j * GQA + hh * 8u;
-
-  short8 qa[NDA];
-#pragma unroll
-  for (uint kk = 0; kk < NDA; ++kk) {
-    ushort t[8];
-#pragma unroll
-    for (uint r = 0; r < 8u; ++r)
-      t[r] = attn_q[((size_t)mq * Q_HEADS + h0 + r) * HD + 16u * kk + l];
-    qa[kk] = as_short8(vload8(0, t));
-  }
-
-  float8 o[NDA];
-#pragma unroll
-  for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
-  float8 mx = (float8)(-INFINITY), lsum = (float8)(0.0f);
-
-  const bool odd = (l & 1u) != 0u;
-  for (uint t0 = bstart; t0 < bend; t0 += KT) {
-    if (t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
-#if KV_HEADS == 1
-    // Coalesced load of the tile's 32 kv_so rows (2 x 512 B) once into SLM instead of per-SG strided reads.
-    if (sg < 2u) {
-      const uint r0 = t0 + 16u * sg;
-      if ((int)(r0 + 15u) < rows_h) {
-        intel_sub_group_block_write8(&sm_so[sg][0],
-                                     intel_sub_group_block_read8((__global const uint*)(kv_so + (size_t)r0 * 8u)));
-      } else {
-        const uint rr = r0 + l;
-        vstore8(((int)rr < rows_h) ? vload8(0, kv_so + (size_t)rr * 8u) : (uint8)(0u), 0, &sm_so[sg][l * 8u]);
-      }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-#endif
-    // Cooperative parallel K + V 4-bit dequant into separate 8 KB smem_k / smem_v (2 barriers/tile total).
-#if SHARED_DEQ_SGS == 8
-    if (sg < 4u) {
-      const uint db = sg >> 1;
-      const uint dh = sg & 1u;
-      uint so[8], kw[8];
-#if KV_HEADS == 1
-      vstore8(vload8(0, &sm_so[db][l * 8u]), 0, so);
-#else
-      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
-#endif
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), kw);
-#pragma unroll
-      for (uint g = 0; g < 4u; ++g) {
-        const uint kk = dh * 4u + g;
-        const float ks = f16_lo(so[g]), ko = f16_hi(so[g]);
-        const uint w0 = kw[2u * g], w1 = kw[2u * g + 1u];
-        const uint8 kvec = (uint8)(dq_pair(w0, 0u, ko, ks), dq_pair(w0, 8u, ko, ks),
-                                   dq_pair(w0, 16u, ko, ks), dq_pair(w0, 24u, ko, ks),
-                                   dq_pair(w1, 0u, ko, ks), dq_pair(w1, 8u, ko, ks),
-                                   dq_pair(w1, 16u, ko, ks), dq_pair(w1, 24u, ko, ks));
-        intel_sub_group_block_write8(&smem_k[db][kk][0][0], kvec);
-      }
-    } else if (sg < 8u) {
-      const uint vsg = sg - 4u;
-      const uint db = vsg >> 1;
-      const uint dh = vsg & 1u;
-      uint so[8], vw[8];
-#if KV_HEADS == 1
-      vstore8(vload8(0, &sm_so[db][l * 8u]), 0, so);
-#else
-      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
-#endif
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), vw);
-      const uint vso0 = so[4u + dh * 2u], vso1 = so[4u + dh * 2u + 1u];
-      const float vs0 = f16_lo(vso0), vo0 = f16_hi(vso0);
-      const float vs1 = f16_lo(vso1), vo1 = f16_hi(vso1);
-#pragma unroll
-      for (uint dloc = 0; dloc < 4u; ++dloc) {
-        const uint dd = dh * 4u + dloc;
-        const float vs = dloc < 2u ? vs0 : vs1, vo = dloc < 2u ? vo0 : vo1;
-        const uint w0 = vw[2u * dloc], w1 = vw[2u * dloc + 1u];
-        uint pv[8];
-#pragma unroll
-        for (uint e = 0; e < 8u; ++e) {
-          const ushort a = rne_bf16(((float)((w0 >> (4u * e)) & 0xFu) + vo) * vs);
-          const ushort b_ = rne_bf16(((float)((w1 >> (4u * e)) & 0xFu) + vo) * vs);
-          const ushort recv = intel_sub_group_shuffle_xor(odd ? a : b_, 1u);
-          pv[e] = odd ? as_uint((ushort2)(recv, b_)) : as_uint((ushort2)(a, recv));
-        }
-        vstore8(vload8(0, pv), 0, &smem_v[db][dd][0][0] + l * 8u);
-      }
-    }
-#else
-    if (sg < 8u) {
-      const uint db = sg >> 2;
-      const uint dh = (sg >> 1) & 1u;
-      const uint dq = sg & 1u;
-      uint so[8], kw[8];
-#if KV_HEADS == 1
-      vstore8(vload8(0, &sm_so[db][l * 8u]), 0, so);
-#else
-      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
-#endif
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), kw);
-#pragma unroll
-      for (uint ig = 0; ig < 2u; ++ig) {
-        const uint g = dq * 2u + ig;
-        const uint kk = dh * 4u + g;
-        const float ks = f16_lo(so[g]), ko = f16_hi(so[g]);
-        const uint w0 = kw[2u * g], w1 = kw[2u * g + 1u];
-        const uint8 kvec = (uint8)(dq_pair(w0, 0u, ko, ks), dq_pair(w0, 8u, ko, ks),
-                                   dq_pair(w0, 16u, ko, ks), dq_pair(w0, 24u, ko, ks),
-                                   dq_pair(w1, 0u, ko, ks), dq_pair(w1, 8u, ko, ks),
-                                   dq_pair(w1, 16u, ko, ks), dq_pair(w1, 24u, ko, ks));
-        intel_sub_group_block_write8(&smem_k[db][kk][0][0], kvec);
-      }
-    } else if (sg < 16u) {
-      const uint vsg = sg - 8u;
-      const uint db = vsg >> 2;
-      const uint dh = (vsg >> 1) & 1u;
-      const uint dq = vsg & 1u;
-      uint so[8], vw[8];
-#if KV_HEADS == 1
-      vstore8(vload8(0, &sm_so[db][l * 8u]), 0, so);
-#else
-      LOAD_SO16(kv_so, so_w, rows_h, so_p, j, t0 + 16u * db, l, so);
-#endif
-      intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-          (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)(t0 + 16u * db)), vw);
-      const uint vso = so[4u + dh * 2u + dq];
-      const float vs = f16_lo(vso), vo = f16_hi(vso);
-#pragma unroll
-      for (uint id = 0; id < 2u; ++id) {
-        const uint dloc = dq * 2u + id;
-        const uint dd = dh * 4u + dloc;
-        const uint w0 = vw[2u * dloc], w1 = vw[2u * dloc + 1u];
-        uint pv[8];
-#pragma unroll
-        for (uint e = 0; e < 8u; ++e) {
-          const ushort a = rne_bf16(((float)((w0 >> (4u * e)) & 0xFu) + vo) * vs);
-          const ushort b_ = rne_bf16(((float)((w1 >> (4u * e)) & 0xFu) + vo) * vs);
-          const ushort recv = intel_sub_group_shuffle_xor(odd ? a : b_, 1u);
-          pv[e] = odd ? as_uint((ushort2)(recv, b_)) : as_uint((ushort2)(a, recv));
-        }
-        vstore8(vload8(0, pv), 0, &smem_v[db][dd][0][0] + l * 8u);
-      }
-    }
-#endif
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float8 sacc[NKA];
-    sacc[0] = (float8)(0.0f);
-    sacc[1] = (float8)(0.0f);
-#pragma unroll
-    for (uint kk = 0; kk < NDA; ++kk) {
-#pragma unroll
-      for (uint b = 0; b < NKA; ++b) {
-        const uint8 kb = intel_sub_group_block_read8((__local const uint*)&smem_k[b][kk][0][0]);
-        sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(kb), sacc[b]);
-      }
-    }
-    if (t0 + 31u <= bound) {
-      sacc[0] *= SSCALE_L2;
-      sacc[1] *= SSCALE_L2;
-    } else {
-#pragma unroll
-      for (uint b = 0; b < NKA; ++b) {
-        const uint key = t0 + 16u * b + l;
-        sacc[b] = (key <= bound) ? sacc[b] * SSCALE_L2 : (float8)(-INFINITY);
-      }
-    }
-
-    const float8 tmax = fmax(sacc[0], sacc[1]);
-    float8 mnew;
-    mnew.s0 = fmax(mx.s0, sub_group_reduce_max(tmax.s0));
-    mnew.s1 = fmax(mx.s1, sub_group_reduce_max(tmax.s1));
-    mnew.s2 = fmax(mx.s2, sub_group_reduce_max(tmax.s2));
-    mnew.s3 = fmax(mx.s3, sub_group_reduce_max(tmax.s3));
-    mnew.s4 = fmax(mx.s4, sub_group_reduce_max(tmax.s4));
-    mnew.s5 = fmax(mx.s5, sub_group_reduce_max(tmax.s5));
-    mnew.s6 = fmax(mx.s6, sub_group_reduce_max(tmax.s6));
-    mnew.s7 = fmax(mx.s7, sub_group_reduce_max(tmax.s7));
-    const float8 msafe = m_safe(mnew);
-    if (t0 > bstart) {
-      const float8 corr = native_exp2(mx - msafe);
-      lsum *= corr;
-#pragma unroll
-      for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
-    }
-
-    float8 psum = (float8)(0.0f);
-    short8 pa[NKA];
-#define CV_H(r) pa[b].s##r = as_short(rne_bf16(p.s##r));
-#pragma unroll
-    for (uint b = 0; b < NKA; ++b) {
-      const float8 p = native_exp2(sacc[b] - msafe);
-      psum += p;
-      CV_H(0) CV_H(1) CV_H(2) CV_H(3) CV_H(4) CV_H(5) CV_H(6) CV_H(7)
-    }
-#undef CV_H
-    float8 rsum;
-    rsum.s0 = sub_group_reduce_add(psum.s0); rsum.s1 = sub_group_reduce_add(psum.s1);
-    rsum.s2 = sub_group_reduce_add(psum.s2); rsum.s3 = sub_group_reduce_add(psum.s3);
-    rsum.s4 = sub_group_reduce_add(psum.s4); rsum.s5 = sub_group_reduce_add(psum.s5);
-    rsum.s6 = sub_group_reduce_add(psum.s6); rsum.s7 = sub_group_reduce_add(psum.s7);
-    lsum += rsum;
-    mx = mnew;
-
-#pragma unroll
-    for (uint dd = 0; dd < NDA; ++dd) {
-#pragma unroll
-      for (uint ks = 0; ks < 2u; ++ks) {
-        const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[ks][dd][0][0]));
-        o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
-      }
-    }
-  }
-
-  if (active_row && bstart <= bound) {
-#pragma unroll
-    for (uint dd = 0; dd < NDA; ++dd) {
-      float ov[8];
-      vstore8(o[dd], 0, ov);
-#pragma unroll
-      for (uint r = 0; r < 8u; ++r)
-        attn_acc[(((size_t)(h0 + r) * TGT + blk) * M + m) * HD + 16u * dd + l] = ov[r];
-    }
-    if (l == 0) {
       float mv[8], lv[8];
       vstore8(mx * LN2_F, 0, mv);
       vstore8(lsum, 0, lv);

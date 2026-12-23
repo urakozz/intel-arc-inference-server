@@ -120,10 +120,12 @@ struct MtpCost {
   // the same under `--parallel tp` (both cards, depth 4096, 2026-11-26, the drafter's layers split): 1.102 ..
   // 1.835 plain steps for 2..8 rows, the drafter's pass 0.310 (served tp's table by depth: kTpCosts).
   static MtpCost inkling_dspark_tp();
-  // Muse Glimmer 1.5 with its fractional_q4 DFlash 2 drafter on one card (measured with XMX muse_sm_fq4 decode and
-  // verify: 31.6 ms plain step, verify padded to M in {2, 4, 8, 16} at 1.050 / 1.103 / 1.210 / 1.485 plain steps,
-  // draft + commit 6.44 ms = 0.204 plain steps flat across K = 1..15).
+  // Muse Glimmer 1.5 with its packed int4 DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant),
+  // measured at depth 4096 (plain step + verify_spec_greedy(M) + commit_spec, M padded to {2, 4, 8, 16}, flat
+  // 16-row draft pass) on one card and under --parallel tp, plus depth-interpolated tables across 4k..474k.
   static MtpCost muse_dflash();
+  static MtpCost muse_dflash_tp();
+  static std::vector<std::pair<uint32_t, MtpCost>> muse_dflash_by_depth(bool tp);
 
   uint32_t max_k() const;              // the deepest K both lists cover
   double cost(uint32_t k) const;       // K = 0: 1 (a plain step)

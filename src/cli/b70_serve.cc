@@ -606,7 +606,9 @@ struct [[nodiscard]] VisionHeld {
   ~VisionHeld() { options.vision.reset(); }
 };
 
-// Muse Glimmer 1.5 served on one card: runtime::muse::MuseEngine behind cli::muse::MuseEngineAdapterT.
+bool slots_cut(bool model_cut);
+
+// Muse Glimmer 1.5 served on one card or two cards (`--parallel tp`): runtime::muse::MuseEngine / MuseTpEngine.
 // Supports --prefill-backend l0 (exact bf16 default) and l0-int8 (native group-256 W4A8 + fast attention +
 // vectorized prep), --spec auto|dflash|off (DFlash 2 drafter, K <= 15), --max-len auto|N planned by
 // runtime::muse::served_max_len, harmony-like chat format, EOS [200001, 200008] and sampling defaults from
@@ -740,20 +742,25 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
     const char* mode_tag = is_tp ? "--parallel tp: two cards" : "1 card";
     const char* pf_tag = is_tp ? (pf_w4a8 ? "l0-int8 (W4A8, 2 chunks in flight)" : "l0 (bf16, 2 chunks in flight)")
                                : (pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)");
+    const auto muse_round_costs = [&](std::optional<server::LiveCost>& live, auto& target) {
+      options.mtp_auto = true;
+      options.mtp_adaptive.max_k = spec_max;
+      options.mtp_adaptive.fixed = f.spec_fixed_k;
+      options.mtp_adaptive.cost = is_tp ? server::MtpCost::muse_dflash_tp() : server::MtpCost::muse_dflash();
+      options.mtp_adaptive.by_depth = server::MtpCost::muse_dflash_by_depth(is_tp);
+      options.mtp_adaptive.probe_max = 128;
+      options.mtp_adaptive.probe_backoff = true;
+      live.emplace(options.mtp_adaptive.by_depth, server::RowCost{true});
+      target.set_live_costs(&*live);
+      options.mtp_adaptive.live = [&l = *live](uint32_t pos) { return l.at(pos); };
+      const bool stop_on = !options.mtp_adaptive.fixed && slots_cut(/*model_cut=*/true);
+      target.set_draft_stop(stop_on);
+    };
     if (seqs > 1) {
       const bool hooked = options.prefix_cache_bytes != 0;
       cli::muse::MuseSlotsEngineT<Eng> slots(engine, desc.vocab, draft ? spec_max : 0, hooked);
       std::optional<server::LiveCost> live;
-      if (draft) {
-        options.mtp_auto = true;
-        options.mtp_adaptive.max_k = spec_max;
-        options.mtp_adaptive.fixed = f.spec_fixed_k;
-        options.mtp_adaptive.cost = server::MtpCost::muse_dflash();
-        options.mtp_adaptive.probe_max = 128;
-        options.mtp_adaptive.probe_backoff = true;
-        fixed_round_costs(live, slots.adapter(0), options, options.mtp_adaptive.cost, server::RowCost{true});
-        slots.set_live_costs(&*live);
-      }
+      if (draft) muse_round_costs(live, slots);
       options.parallel_desc =
           std::string(is_tp ? "tp - every layer split over two cards, " : "1 card, ") + std::to_string(seqs) + " requests";
       server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
@@ -770,13 +777,9 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
     cli::muse::MuseEngineAdapterT<Eng> adapter(engine, desc.vocab, draft ? spec_max : 0);
     std::optional<server::LiveCost> live;
     if (draft) {
-      options.mtp_auto = true;
-      options.mtp_adaptive.max_k = spec_max;
-      options.mtp_adaptive.fixed = f.spec_fixed_k;
-      options.mtp_adaptive.cost = server::MtpCost::muse_dflash();
-      options.mtp_adaptive.probe_max = 128;
-      options.mtp_adaptive.probe_backoff = true;
-      fixed_round_costs(live, adapter, options, options.mtp_adaptive.cost, server::RowCost{true});
+      muse_round_costs(live, adapter);
+      adapter.set_lookup(true);
+      options.spec_dflash_lookup = true;
     }
     options.parallel_desc = is_tp ? "tp - every layer split over two cards" : "1 card";
     server::Server server({tokenizer, chat_template, adapter}, options);

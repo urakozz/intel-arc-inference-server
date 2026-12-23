@@ -786,7 +786,9 @@ target_include_directories(muse_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAK
 target_link_libraries(muse_attn_test PRIVATE b70_l0)
 b70_target_kernel_dir(muse_attn_test)
 add_dependencies(muse_attn_test kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T256_Q32KV2_F
-                 kernel_muse_attn_M16_T16_Q32KV2_F kernel_muse_pf_attn_Q32KV2_W2048_R8192
+                 kernel_muse_attn_M4_T64_Q32KV2_F kernel_muse_attn_M8_T32_Q32KV2_F kernel_muse_attn_M16_T16_Q32KV2_F
+                 kernel_muse_attn_M4_T128_Q16KV1_F kernel_muse_attn_M8_T64_Q16KV1_F kernel_muse_attn_M16_T32_Q16KV1_F
+                 kernel_muse_pf_attn_Q32KV2_W2048_R8192
                  kernel_muse_pf_attn_Q32KV2_F kernel_muse_pf_attn_Q32KV2_F_SPLIT kernel_muse_prep_M1_W2048_R8192)
 add_test(NAME muse_attn_test COMMAND muse_attn_test)
 set_tests_properties(muse_attn_test PROPERTIES LABELS muse_gpu)

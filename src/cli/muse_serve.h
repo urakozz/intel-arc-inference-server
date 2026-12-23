@@ -21,11 +21,14 @@
 #include "loader/snapshot.h"
 #include "model/muse15.h"
 #include "runtime/dflash/dflash_control.h"
+#include "runtime/muse/muse_sizes.h"
 #include "runtime/prefill_chunks.h"
 #include "server/adaptive_k.h"
 #include "server/batch_engine.h"
 #include "server/deps.h"
+#include "server/muse_dflash2_calib_seed.h"
 #include "server/spec_accept.h"
+#include "server/step_k.h"
 
 namespace cli::muse {
 
@@ -44,6 +47,7 @@ inline bool is_muse15(const std::string& path) {
 template <class Engine>
 struct MuseEngineAdapterT : server::EngineIface {
   static constexpr uint32_t kMaxK = 15;   // 16-row DFlash 2 block: 1 anchor + up to 15 drafts
+  static constexpr uint32_t kLookupWindow = runtime::muse::kDflashRing;   // 2048-token DFlash ring
 
   MuseEngineAdapterT(Engine& engine, uint32_t vocab, uint32_t spec_k = 0)
       : eng(engine), vocab_(vocab), host_logits_(vocab), k_(spec_k) {
@@ -55,6 +59,11 @@ struct MuseEngineAdapterT : server::EngineIface {
   }
 
   void set_live_costs(server::LiveCost* live) { live_ = live; }
+  void set_draft_stop(bool on) {
+    stop_ = on;
+    calib_ = server::DraftCalib{server::kMuseDflash2CalibSeed, 30.0};
+  }
+  void set_lookup(bool on) { lookup_ = on; }
 
   void reset() override {
     pending_ = false;
@@ -115,7 +124,27 @@ struct MuseEngineAdapterT : server::EngineIface {
   // --- DFlash 2 speculative decoding ---
   uint32_t mtp_k() override { return k_; }
   uint32_t drafted(uint32_t k) override { return std::min(k, verified_); }
+  bool drafts_deepest() override { return k_ > 0 && stop_; }
+  uint32_t dflash_window() override { return lookup_ && k_ > 0 ? kLookupWindow : 0; }
   uint64_t drafter_key() override { return eng.drafter_key(); }
+
+  std::vector<uint32_t> step_drafts_or_many(const server::Sampling& sampling, uint32_t k_draft,
+                                            const Proposer& propose) override {
+    flush_commit();
+    settle_first(sampling);
+    std::vector<uint32_t> d = propose(next_);
+    if (d.empty()) return step_many(sampling, k_draft);
+    verified_ = 0;
+    const uint32_t n = eng.position();
+    const uint32_t left = eng.max_len() > n ? eng.max_len() - n : 0;
+    const uint32_t room = left > 1 ? std::min(kMaxK, left - 1) : 0;
+    if (d.size() > room) d.resize(room);
+    if (d.empty()) return {step(sampling)};
+    ++lookup_iters_;
+    rt_.begin();
+    rt_.drafted();
+    return verify_run(sampling, n, std::move(d), /*from_dflash=*/false);
+  }
 
   std::vector<uint32_t> step_many(const server::Sampling& sampling, uint32_t k_req) override {
     flush_commit();
@@ -123,7 +152,7 @@ struct MuseEngineAdapterT : server::EngineIface {
     const uint32_t n = eng.position();
     const uint32_t left = eng.max_len() > n ? eng.max_len() - n : 0;
     const uint32_t room = left > 1 ? std::min(kMaxK, left - 1) : 0;
-    const uint32_t k = std::min({k_req, k_, room});
+    uint32_t k = std::min({k_req, k_, room});
     verified_ = k;
     if (k == 0) {
       ++iters_at_k_[0];
@@ -138,41 +167,22 @@ struct MuseEngineAdapterT : server::EngineIface {
     }
     rt_.begin();
     const runtime::dflash::DFlashDraftOut& o = eng.propose(next_, k, T, seed);
+    float p[kMaxK];
+    if (stop_ && live_) {
+      const float pt = T > 0.f ? T : 1.f;
+      for (uint32_t j = 0; j < k; ++j)
+        p[j] = float(server::dflash_q(o.cand_row(j), o.scores_row(j), runtime::dflash::DFlashDraftOut::kTopK, pt)
+                         .prob(o.id(j)));
+      k = verified_ = server::dflash_stop(calib_, live_->at(n), p, k);
+    }
     rt_.drafted();
-    const uint32_t x = next_;
     std::vector<uint32_t> drafts(k);
     for (uint32_t j = 0; j < k; ++j) drafts[j] = o.id(j);
-    std::vector<uint32_t> rows;
-    rows.reserve(size_t(k) + 1);
-    rows.push_back(x);
-    rows.insert(rows.end(), drafts.begin(), drafts.end());
-    server::AcceptResult a{};
-    if (sampling.greedy) {
-      const std::vector<uint32_t> pred = eng.verify_spec_greedy(rows);
-      rt_.verified(k + 1);
-      a = server::accept_greedy(pred.data(), drafts.data(), k);
-    } else {
-      eng.verify_spec(rows, spec_logits_);
-      rt_.verified(k + 1);
-      seed_key(sampling);
-      const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
-      a = server::accept_sampled(spec_logits_.data(), drafts.data(), k, vocab_, vocab_, sampling, noise(n), history);
+    std::vector<uint32_t> out = verify_run(sampling, n, std::move(drafts), /*from_dflash=*/true);
+    if (stop_ && live_) {
+      const uint32_t kept = uint32_t(out.size() - 1);
+      for (uint32_t j = 0; j < k && j <= kept; ++j) calib_.observe(j, p[j], j < kept);
     }
-    rt_.checked();
-    pending_ = true;
-    pending_pos_ = n;
-    pending_j_ = a.accepted;
-    pending_next_ = a.next_token;
-    pending_drafts_ = std::move(drafts);
-    ++iters_;
-    ++iters_at_k_[k];
-    drafted_ += k;
-    accepted_ += a.accepted;
-    std::vector<uint32_t> out;
-    out.reserve(size_t(a.accepted) + 1);
-    out.push_back(x);
-    out.insert(out.end(), pending_drafts_.begin(), pending_drafts_.begin() + a.accepted);
-    gen_tokens_ += uint32_t(out.size());
     return out;
   }
 
@@ -240,16 +250,17 @@ struct MuseEngineAdapterT : server::EngineIface {
   }
 
   void report() {
-    if (iters_ > 0) {
+    if (iters_ > 0 || lookup_iters_ > 0) {
       std::print(stderr, "dflash: K <= {:d}, {:d} iterations, {:d}/{:d} drafts accepted ({:.3f}), {:.3f} ids/verify",
                  k_, (unsigned long long)iters_, (unsigned long long)accepted_, (unsigned long long)drafted_,
                  drafted_ ? double(accepted_) / double(drafted_) : 0.0,
                  iters_ ? 1.0 + double(accepted_) / double(iters_) : 0.0);
+      if (lookup_iters_ > 0) std::print(stderr, ", {:d} lookup rounds", (unsigned long long)lookup_iters_);
       rt_.print();
       std::print(stderr, "\n");
     }
     rt_ = {};
-    iters_ = accepted_ = drafted_ = 0;
+    iters_ = accepted_ = drafted_ = lookup_iters_ = 0;
     for (auto& c : iters_at_k_) c = 0;
     if (gen_tokens_ == 0) return;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gen_start_).count();
@@ -287,6 +298,46 @@ struct MuseEngineAdapterT : server::EngineIface {
   Engine& eng;
 
  private:
+  std::vector<uint32_t> verify_run(const server::Sampling& sampling, uint32_t n, std::vector<uint32_t> drafts,
+                                   bool from_dflash) {
+    const uint32_t x = next_;
+    const uint32_t k = uint32_t(drafts.size());
+    std::vector<uint32_t> rows;
+    rows.reserve(size_t(k) + 1);
+    rows.push_back(x);
+    rows.insert(rows.end(), drafts.begin(), drafts.end());
+    server::AcceptResult a{};
+    if (sampling.greedy) {
+      const std::vector<uint32_t> pred = eng.verify_spec_greedy(rows);
+      rt_.verified(k + 1);
+      a = server::accept_greedy(pred.data(), drafts.data(), k);
+    } else {
+      eng.verify_spec(rows, spec_logits_);
+      rt_.verified(k + 1);
+      seed_key(sampling);
+      const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
+      a = server::accept_sampled(spec_logits_.data(), drafts.data(), k, vocab_, vocab_, sampling, noise(n), history);
+    }
+    rt_.checked();
+    pending_ = true;
+    pending_pos_ = n;
+    pending_j_ = a.accepted;
+    pending_next_ = a.next_token;
+    pending_drafts_ = std::move(drafts);
+    if (from_dflash) {
+      ++iters_;
+      ++iters_at_k_[k];
+      drafted_ += k;
+      accepted_ += a.accepted;
+    }
+    std::vector<uint32_t> out;
+    out.reserve(size_t(a.accepted) + 1);
+    out.push_back(x);
+    out.insert(out.end(), pending_drafts_.begin(), pending_drafts_.begin() + a.accepted);
+    gen_tokens_ += uint32_t(out.size());
+    return out;
+  }
+
   void seed_key(const server::Sampling& sampling) {
     if (!key_set_) {
       key_ = server::noise_key(sampling);
@@ -322,12 +373,15 @@ struct MuseEngineAdapterT : server::EngineIface {
   uint32_t k_ = 0;
   uint32_t verified_ = 0;
   server::LiveCost* live_ = nullptr;
+  bool stop_ = false;
+  bool lookup_ = false;
+  server::DraftCalib calib_;
   bool pending_ = false;
   uint32_t pending_pos_ = 0, pending_j_ = 0, pending_next_ = 0;
   std::vector<uint32_t> pending_drafts_;
   uint32_t gen_tokens_ = 0;
   std::chrono::steady_clock::time_point gen_start_{};
-  uint64_t iters_ = 0, drafted_ = 0, accepted_ = 0;
+  uint64_t iters_ = 0, drafted_ = 0, accepted_ = 0, lookup_iters_ = 0;
   uint64_t iters_at_k_[kMaxK + 1] = {};
   RoundTimes rt_;
 };
@@ -351,6 +405,9 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   Adapter& adapter(uint32_t slot) { return *adapters_.at(slot); }
   void set_live_costs(server::LiveCost* live) {
     for (auto& a : adapters_) a->set_live_costs(live);
+  }
+  void set_draft_stop(bool on) {
+    for (auto& a : adapters_) a->set_draft_stop(on);
   }
 
   uint32_t slots() override { return eng_.slots(); }

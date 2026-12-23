@@ -1805,8 +1805,8 @@ foreach(_m 2 4 8 16)
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
   set(_vftgt 256)
-  if(_m EQUAL 16)
-    set(_vftgt 16)
+  if(_m GREATER_EQUAL 4)
+    math(EXPR _vftgt "256 / ${_m}")
   endif()
   add_ocloc_kernel(muse_attn_M${_m}_T${_vftgt}_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=${_vftgt} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
@@ -1860,11 +1860,11 @@ foreach(_m 1 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=16 KV_HEADS=1 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  # M <= 8 launches 1 row-group/TGT -> TGT=512 reaches 512 WGs (100% Xe-core occupancy at 128k); M=16 uses
-  # SHARED_RG=16 (WG 512 = 32 SGs, 1 WG/Xe-core) -> TGT=32 gives 1 exact wave on 32 Xe-cores and 8x less attn_acc traffic.
+  # M <= 2 launches 1 row/TGT -> TGT=512 (100% Xe-core occupancy); M in {4, 8, 16} uses single-pass SHARED_RG=M
+  # (2*M SGs/WG -> 512/M WGs = 1 exact full wave on 32 Xe-cores: TGT=128/64/32 TP, 64/32/16 1-card).
   set(_ftgt 512)
-  if(_m EQUAL 16)
-    set(_ftgt 32)
+  if(_m GREATER_EQUAL 4)
+    math(EXPR _ftgt "512 / ${_m}")
   endif()
   add_ocloc_kernel(muse_attn_M${_m}_T${_ftgt}_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=${_ftgt} Q_HEADS=16 KV_HEADS=1 WINDOW=0 RING=0

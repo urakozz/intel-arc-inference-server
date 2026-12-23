@@ -815,7 +815,7 @@ void MuseEngine::ensure_verify_scratch() {
   vb->part = up(nullptr, part * kMaxM * 4);
   vb->qv = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
   vb->g = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
-  // M <= 8 uses TGT=512 (8*512=4096) and M=16 uses TGT=32 (TP) / 16 (1-card) -> max M*TGT <= kMaxM*kFullTgt.
+  // M=2 uses TGT=512 (TP) / 256 (1-card) and M in {4, 8, 16} uses TGT=(512/M)/kv_heads_loc -> max M*TGT <= kMaxM*kFullTgt.
   vb->attn_acc = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * d_.head_dim * 4);
   vb->attn_ms = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * 8);
   vb->attn_out = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
