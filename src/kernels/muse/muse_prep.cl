@@ -94,7 +94,7 @@
 #if TP_WORLD == 2 && !OUT_I8 && !PART_BF16
 #define TP_MROWS 16u
 #define FOLD_G (HIDDEN / 256)
-#define DATA_WORDS (TP_MROWS * HIDDEN)
+#define DATA_WORDS (TP_MROWS * (HIDDEN / 2))
 #define J_CHUNKS (FOLD_G * TP_MROWS)
 #include "tp_wire.h"
 #include "tp_mail.h"
@@ -989,40 +989,70 @@ __kernel void muse_post_a(__global const PART_T* restrict part, uint ns, __globa
 }
 
 #if TP_WORLD == 2 && !PART_BF16
-// Fused TP=2 decode/verify mailbox all-reduce + muse_post_a: exchanges fp32 partials between cards via tp_mail.h
-// (2 alternating slots keyed by tp_next), sums in fixed card-0 + card-1 order before rounding once to bf16, and
-// emits a_out [M][HIDDEN] + ss_out [M][HIDDEN / 256] for muse_post_h. One binary serves both ranks via `rank`.
-__attribute__((reqd_work_group_size(256, 1, 1)))
+inline float wg128_sum(float v, __local float* s) {
+  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  for (uint d = 8; d > 0; d >>= 1) v += intel_sub_group_shuffle_down(v, v, d);
+  if (lane == 0) s[sg] = v;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float r = 0.0f;
+  if (sg == 0) {
+    r = lane < 8u ? s[lane] : 0.0f;
+    for (uint d = 4; d > 0; d >>= 1) r += intel_sub_group_shuffle_down(r, r, d);
+  }
+  return r;
+}
+
+// Fused TP=2 decode/verify mailbox all-reduce + muse_post_a with bf16-packed pairs (two bf16s per 32-bit mailbox word:
+// 2x fewer P2P bytes and system-scope loads than fp32, cutting M=16 verify P2P from 44.3 MB to 22.1 MB). Both cards
+// round their own partial to bf16 before summing in fixed card-0 + card-1 order -> bitwise card 0 == card 1 and
+// bitwise Property R across M=1..16. One binary serves both ranks via `rank`.
+__attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void muse_post_a_tp(__global const float* restrict part, uint ns, __global uint* peer_land,
                              __global uint* land, __global uint* ctr, __global uint* state, uint spin_limit,
                              uint rank, __global ushort* restrict a_out, __global float* restrict ss_out) {
-  __local float s[16];
+  __local float s[8];
   __local uint s_n;
   const uint g = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
-  const uint k = g * 256u + lid;
+  const uint k0 = g * 256u + 2u * lid;
   const uint j = g * TP_MROWS + m;
   if (lid == 0u) s_n = tp_next(ctr, g, m);
   barrier(CLK_LOCAL_MEM_FENCE);
-  const size_t row = (size_t)(s_n & 1u) * DATA_WORDS + (size_t)m * HIDDEN;
-  float loc = 0.0f;
-  if (k < HIDDEN) {
+  const size_t row = (size_t)(s_n & 1u) * DATA_WORDS + (size_t)m * (HIDDEN / 2);
+  ushort b0 = 0, b1 = 0;
+  if (k0 + 1u < HIDDEN) {
+    float loc0 = 0.0f, loc1 = 0.0f;
     if (ns == 1u) {
-      loc = part[(size_t)m * HIDDEN + k];
+      const size_t off = (size_t)m * HIDDEN + k0;
+      loc0 = part[off];
+      loc1 = part[off + 1u];
     } else {
-      for (uint sl = 0; sl < ns; ++sl) loc += part[((size_t)sl * M + m) * HIDDEN + k];
+      for (uint sl = 0; sl < ns; ++sl) {
+        const size_t off = ((size_t)sl * M + m) * HIDDEN + k0;
+        loc0 += part[off];
+        loc1 += part[off + 1u];
+      }
     }
-    mail_put(peer_land + row + k, loc);
+    b0 = rne_bf16(loc0);
+    b1 = rne_bf16(loc1);
+    const uint p = (uint)b0 | ((uint)b1 << 16);
+    mail_put(peer_land + row + (k0 >> 1), as_float(p == ~0u ? 0x7fc07fc0u : p));
   }
-  float a = 0.0f;
-  if (k < HIDDEN) {
-    const float rem = mail_take(land, row + k, state, spin_limit, j);
-    const float sum = (rank == 0u) ? ((0.0f + loc) + rem) : ((0.0f + rem) + loc);
-    const ushort b = rne_bf16(sum);
-    a_out[(size_t)m * HIDDEN + k] = b;
-    a = bf16f(b);
+  float sq = 0.0f;
+  if (k0 + 1u < HIDDEN) {
+    const uint w = as_uint(mail_take(land, row + (k0 >> 1), state, spin_limit, j));
+    const float a0 = bf16f(b0), a1 = bf16f(b1);
+    const float r0 = bf16f((ushort)(w & 0xFFFFu)), r1 = bf16f((ushort)(w >> 16));
+    const float s0 = (rank == 0u) ? ((0.0f + a0) + r0) : ((0.0f + r0) + a0);
+    const float s1 = (rank == 0u) ? ((0.0f + a1) + r1) : ((0.0f + r1) + a1);
+    const ushort o0 = rne_bf16(s0), o1 = rne_bf16(s1);
+    const size_t out_off = (size_t)m * HIDDEN + k0;
+    a_out[out_off] = o0;
+    a_out[out_off + 1u] = o1;
+    const float f0 = bf16f(o0), f1 = bf16f(o1);
+    sq = f0 * f0 + f1 * f1;
   }
-  const float sum_sq = wg256_sum(a * a, s);
+  const float sum_sq = wg128_sum(sq, s);
   if (lid == 0u) ss_out[(size_t)m * get_num_groups(0) + g] = sum_sq;
 }
 #endif
@@ -1093,6 +1123,90 @@ __kernel void muse_post_norm_q(__global const ushort* restrict h, __global const
     const size_t at = (size_t)m * HIDDEN + k;
     const float y = rf(bf16f(h[at]) * rh * next[k]);
     xq[at] = rne_bf16(clamp(rint(y / sq), -127.0f, 127.0f) * sq);
+  }
+}
+
+// Single-WG fused phase 2 + 3 post-add + next-norm + int8 quantize for multi-row verify (M >= 8, !deterministic):
+// grid (1, M), WG 512 (16 SGs of 32), vectorized vload4/vstore4. Reads a_in, h, post, next once in registers and
+// eliminates 104 launches + h/next VRAM re-reads vs separate muse_post_h + muse_post_norm_q.
+#define VPT4_PH ((HIDDEN + 4 * WG - 1) / (4 * WG))
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void muse_post_h_norm_q(__global const ushort* restrict a_in, __global const float* restrict ss_a, uint G,
+                                 __global const float* restrict post, __global ushort* restrict h,
+                                 __global const float* restrict next, __global ushort* restrict xq) {
+  __local float slm[16];
+  const uint l = get_local_id(0), m = get_group_id(1);
+  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  float tot = 0.0f;
+  for (uint g = 0; g < G; ++g) tot += ss_a[(size_t)m * G + g];
+  const float ra = 1.0f / sqrt(tot / (float)HIDDEN + POST_EPS);
+  __global const ushort* restrict ar = a_in + (size_t)m * HIDDEN;
+  __global ushort* restrict hr = h + (size_t)m * HIDDEN;
+  float4 hn[VPT4_PH];
+  float ss = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < VPT4_PH; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
+    if (k < HIDDEN) {
+      const ushort4 av = vload4(0, ar + k);
+      const ushort4 hv = vload4(0, hr + k);
+      const float4 pw = vload4(0, post + k);
+      const float4 r = (float4)(
+          rf(bf16f(hv.s0) + rf(bf16f(av.s0) * ra * pw.s0)),
+          rf(bf16f(hv.s1) + rf(bf16f(av.s1) * ra * pw.s1)),
+          rf(bf16f(hv.s2) + rf(bf16f(av.s2) * ra * pw.s2)),
+          rf(bf16f(hv.s3) + rf(bf16f(av.s3) * ra * pw.s3)));
+      vstore4((ushort4)(rne_bf16(r.s0), rne_bf16(r.s1), rne_bf16(r.s2), rne_bf16(r.s3)), 0, hr + k);
+      hn[i] = r;
+      ss += r.s0 * r.s0 + r.s1 * r.s1 + r.s2 * r.s2 + r.s3 * r.s3;
+    } else {
+      hn[i] = (float4)(0.0f);
+    }
+  }
+  ss = sub_group_reduce_add(ss);
+  if (lane == 0u) slm[sg] = ss;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0u) {
+    const float r = sub_group_reduce_add(lane < 16u ? slm[lane] : 0.0f);
+    if (lane == 0u) slm[0] = r;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rh = 1.0f / sqrt(slm[0] / (float)HIDDEN + RMS_EPS);
+  float am = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < VPT4_PH; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
+    if (k < HIDDEN) {
+      const float4 nw = vload4(0, next + k);
+      const float4 y = (float4)(
+          rf(hn[i].s0 * rh * nw.s0), rf(hn[i].s1 * rh * nw.s1),
+          rf(hn[i].s2 * rh * nw.s2), rf(hn[i].s3 * rh * nw.s3));
+      hn[i] = y;
+      am = fmax(am, fmax(fmax(fabs(y.s0), fabs(y.s1)), fmax(fabs(y.s2), fabs(y.s3))));
+    }
+  }
+  am = sub_group_reduce_max(am);
+  if (lane == 0u) slm[sg] = am;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0u) {
+    const float r = sub_group_reduce_max(lane < 16u ? slm[lane] : 0.0f);
+    if (lane == 0u) slm[0] = r;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float sq = f16r(fmax(slm[0] * (1.0f / 127.0f), 0x1p-24f));
+  __global ushort* restrict xr = xq + (size_t)m * HIDDEN;
+#pragma unroll
+  for (uint i = 0; i < VPT4_PH; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
+    if (k < HIDDEN) {
+      const ushort4 qb = (ushort4)(
+          rne_bf16(clamp(rint(hn[i].s0 / sq), -127.0f, 127.0f) * sq),
+          rne_bf16(clamp(rint(hn[i].s1 / sq), -127.0f, 127.0f) * sq),
+          rne_bf16(clamp(rint(hn[i].s2 / sq), -127.0f, 127.0f) * sq),
+          rne_bf16(clamp(rint(hn[i].s3 / sq), -127.0f, 127.0f) * sq));
+      vstore4(qb, 0, xr + k);
+    }
   }
 }
 

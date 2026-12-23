@@ -40,6 +40,10 @@ class MuseDFlash {
     uint32_t head_N = 0;
     uint32_t tp_rank = 0;
     uint32_t tp_world = 1;
+    void* ctrl_in_host = nullptr;    // TP=2 pinned host Control mirror (copied into ctrl inside draft list)
+    void* tp_state = nullptr;        // TP=2 target crossing status words (device)
+    void* tp_state_host = nullptr;   // TP=2 target crossing status mirror (host)
+    size_t tp_state_bytes = 0;
     // Host-side copy of the mask token's dequantized raw embedding row (fp32 [hidden]).
     std::vector<float> mask_row;
   };
@@ -63,13 +67,14 @@ class MuseDFlash {
   // [pos0, pos0 + n).
   void project_prefill(uint32_t pos0, uint32_t n, uint32_t lane = 0);
 
-  // Two-card TP split-draft hooks: prepare_draft writes Control/DFlashCtl and returns the list ending after
-  // df_topk + sel_proj + host copy of (cand, unary); after merging top-16 across cards into cand_host()/unary_host(),
-  // run_select() executes df_select on card 0 and returns DFlashDraftOut.
+  // Two-card TP hooks: finish_tp_init binds peer mailbox pointers and records draft lists; prepare_draft stages
+  // Control/DFlashCtl for single-submit TP execution (parallel P2P mailbox all-reduce + GPU top-16 merge -> df_select).
+  void finish_tp_init(void* peer_tp_landing, void* peer_topk_box, uint32_t spin_limit);
+  void reset_tp_crossings();
+  void* tp_landing_ptr() const { return tp_landing_ ? tp_landing_->ptr() : nullptr; }
+  void* topk_box_ptr() const { return topk_box_ ? topk_box_->ptr() : nullptr; }
   l0::CmdList& prepare_draft(uint32_t anchor, uint32_t pos, uint32_t k, float temperature = 0.0f, uint64_t seed = 0);
-  uint32_t* cand_host() const { return cand_host_ ? cand_host_->as<uint32_t>() : nullptr; }
-  float* unary_host() const { return unary_host_ ? unary_host_->as<float>() : nullptr; }
-  const dflash::DFlashDraftOut& run_select();
+  const dflash::DFlashDraftOut& draft_out() const { return *static_cast<const dflash::DFlashDraftOut*>(out_->ptr()); }
   l0::CmdList& prepare_project_commit(uint32_t pos, uint32_t n, uint32_t row_off = 0);
 
   void reset();
@@ -103,7 +108,6 @@ class MuseDFlash {
   void upload_fq4(const std::string& bin_name, const std::vector<uint32_t>& codes, const std::vector<uint16_t>& scale,
                   const std::vector<uint16_t>& offset, uint32_t K, uint32_t N, Fq4Linear& dst);
   void record_draft_list(uint32_t slot);
-  void record_select_list();
   void record_project_list(uint32_t slot);
   void launch_sm_fq4(l0::CmdList& L, const Fq4Linear& w, const void* A, void* C, uint32_t M, uint32_t N,
                      uint32_t n_off = 0);
@@ -136,12 +140,15 @@ class MuseDFlash {
   // Scratch (M = 16)
   std::unique_ptr<l0::Mem> resid_, h_, x_, xa_, gout_, co_, qbuf_, kb_, vb_, part_, kv_;
   std::unique_ptr<l0::Mem> logits_, tpart_, cand_, unary_, hid_;
-  std::unique_ptr<l0::Mem> cand_host_, unary_host_;  // TP=2 host staging for cross-card top-16 merge
+  // TP=2 mailbox buffers (allocated only when target_.tp_world > 1).
+  std::unique_ptr<l0::Mem> tp_landing_, tp_ctr_, topk_box_, topk_ctr_;
+  void* peer_tp_landing_ = nullptr;
+  void* peer_topk_box_ = nullptr;
+  uint32_t spin_limit_ = 1u << 22;
   // Prefill context projection scratch (up to 64 rows per batch)
   std::unique_ptr<l0::Mem> pf_bf16_, pf_f32_, pf_x_;
 
   std::vector<l0::CmdList> draft_lists_, project_lists_;
-  std::unique_ptr<l0::CmdList> select_list_;
   l0::Fence fence_;
   uint64_t key_ = 0;
   size_t device_bytes_ = 0;

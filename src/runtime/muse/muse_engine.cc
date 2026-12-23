@@ -501,8 +501,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t ma
   part_ = up(nullptr, part * 4);
   qv_ = up(nullptr, size_t(q_n_loc()) * 2);
   g_ = up(nullptr, size_t(q_n_loc()) * 2);
-  attn_acc_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * d_.head_dim * 4);
-  attn_ms_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * 8);
+  attn_acc_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * d_.head_dim * 4);
+  attn_ms_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * 8);
   attn_out_ = up(nullptr, size_t(q_n_loc()) * 2);
   logits_ = up(nullptr, size_t(vocab_loc()) * 4);
   argmax_part_ = up(nullptr, size_t(argmax_groups()) * 2 * 4);
@@ -518,6 +518,10 @@ MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t ma
   tp_ctr_ = up(nullptr, size_t(d_.hidden / 256) * kDflashM * 4);
   tp_state_ = up(nullptr, size_t(8) * 4);
   tp_state_host_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, tp_state_->size());
+  ctrl_in_host_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, sizeof(Control));
+  ctrl_out_host_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, sizeof(Control));
+  std::memset(ctrl_in_host_->ptr(), 0, sizeof(Control));
+  std::memset(ctrl_out_host_->ptr(), 0, sizeof(Control));
   reset_tp_crossings();
 }
 
@@ -527,6 +531,7 @@ void MuseEngine::reset_tp_crossings() {
   imm_.fill(tp_ctr_->ptr(), 0u, tp_ctr_->size());
   imm_.fill(tp_state_->ptr(), 0u, tp_state_->size());
   std::memset(tp_state_host_->ptr(), 0, tp_state_host_->size());
+  if (drafter_) drafter_->reset_tp_crossings();
 }
 
 void MuseEngine::finish_tp_init(void* peer_tp_landing, uint32_t spin_limit) {
@@ -583,8 +588,9 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
   const std::string prep_s = "muse_prep_M" + ms + "_W2048_R8192" + tp_sfx;
   const std::string prep_g = "muse_prep_M" + ms + "_W0" + tp_sfx;
   const std::string qkv_tag = is_tp() ? "Q16KV1" : "Q32KV2";
+  const uint32_t ftgt = full_tgt(M);
   const std::string attn_s = "muse_attn_M" + ms + "_T34_" + qkv_tag + "_W2048_R8192";
-  const std::string attn_g = "muse_attn_M" + ms + "_T256_" + qkv_tag + "_F";
+  const std::string attn_g = "muse_attn_M" + ms + "_T" + std::to_string(ftgt) + "_" + qkv_tag + "_F";
   const size_t H = d_.hidden;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto tap = [&](uint32_t i) {
@@ -597,7 +603,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
   auto post_add = [&](uint32_t ns, const void* post_w, const void* next_w) {
     if (is_tp()) {
       l0::Kernel& ka = kernel(prep_s, "muse_post_a_tp");
-      ka.group_size(256);
+      ka.group_size(128);
       ka.arg_ptr(0, b.part);
       ka.arg(1, ns);
       ka.arg_ptr(2, peer_tp_landing_);
@@ -618,30 +624,44 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
       ka.arg_ptr(3, b.post_ssa);
       launch(ka, "post-add + norm", pg, M);
     }
-    l0::Kernel& kh = kernel(prep_s, "muse_post_h");
-    kh.group_size(256);
-    kh.arg_ptr(0, b.post_a);
-    kh.arg_ptr(1, b.post_ssa);
-    kh.arg(2, pg);
-    kh.arg_ptr(3, post_w);
-    kh.arg_ptr(4, b.h);
-    kh.arg_ptr(5, next_w);
-    kh.arg_ptr(6, b.post_ssh);
-    kh.arg_ptr(7, b.post_mh);
-    kh.arg_ptr(8, b.post_mn);
-    launch(kh, "post-add + norm", pg, M);
-    l0::Kernel& kn = kernel(prep_s, "muse_post_norm_q");
-    kn.group_size(256);
-    kn.arg_ptr(0, b.h);
-    kn.arg_ptr(1, next_w);
-    kn.arg_ptr(2, b.post_ssh);
-    kn.arg_ptr(3, b.post_mh);
-    kn.arg_ptr(4, b.post_mn);
-    kn.arg(5, pg);
-    kn.arg_ptr(6, b.xq);
-    launch(kn, "post-add + norm", pg, M);
+    if (M >= 8u && shared_rg > 1u) {
+      l0::Kernel& khn = kernel(prep_s, "muse_post_h_norm_q");
+      khn.group_size(512);
+      khn.arg_ptr(0, b.post_a);
+      khn.arg_ptr(1, b.post_ssa);
+      khn.arg(2, pg);
+      khn.arg_ptr(3, post_w);
+      khn.arg_ptr(4, b.h);
+      khn.arg_ptr(5, next_w);
+      khn.arg_ptr(6, b.xq);
+      launch(khn, "post-add + norm", 1, M);
+    } else {
+      l0::Kernel& kh = kernel(prep_s, "muse_post_h");
+      kh.group_size(256);
+      kh.arg_ptr(0, b.post_a);
+      kh.arg_ptr(1, b.post_ssa);
+      kh.arg(2, pg);
+      kh.arg_ptr(3, post_w);
+      kh.arg_ptr(4, b.h);
+      kh.arg_ptr(5, next_w);
+      kh.arg_ptr(6, b.post_ssh);
+      kh.arg_ptr(7, b.post_mh);
+      kh.arg_ptr(8, b.post_mn);
+      launch(kh, "post-add + norm", pg, M);
+      l0::Kernel& kn = kernel(prep_s, "muse_post_norm_q");
+      kn.group_size(256);
+      kn.arg_ptr(0, b.h);
+      kn.arg_ptr(1, next_w);
+      kn.arg_ptr(2, b.post_ssh);
+      kn.arg_ptr(3, b.post_mh);
+      kn.arg_ptr(4, b.post_mn);
+      kn.arg(5, pg);
+      kn.arg_ptr(6, b.xq);
+      launch(kn, "post-add + norm", pg, M);
+    }
   };
 
+  if (is_tp()) L.copy(ctrl_->ptr(), ctrl_in_host_->ptr(), sizeof(Control));
   l0::Kernel& emb = kernel(prep_s, "muse_embed");
   emb.group_size(512);
   emb.arg_ptr(0, static_cast<char*>(ctrl_->ptr()) +
@@ -689,16 +709,36 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
       dec.arg_ptr(5, b.attn_acc);
       dec.arg_ptr(6, b.attn_ms);
     }
-    launch(dec, sl ? "attn sliding" : "attn global", kv_heads_loc(), sl ? kSlidingTgt : kFullTgt,
+    launch(dec, sl ? "attn sliding" : "attn global", kv_heads_loc(), sl ? kSlidingTgt : ftgt,
            use_shared ? M / shared_rg : M);
-    l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce_gate_q");
-    red.group_size(q_heads_loc() * 32u);
-    red.arg_ptr(0, ctrl_->ptr());
-    red.arg_ptr(1, b.attn_acc);
-    red.arg_ptr(2, b.attn_ms);
-    red.arg_ptr(3, b.g);
-    red.arg_ptr(4, b.xq);
-    launch(red, "attn reduce + gate", 1, M);
+    if (sl) {
+      l0::Kernel& red = kernel(attn_s, "muse_attn_reduce_gate_q");
+      red.group_size(q_heads_loc() * 32u);
+      red.arg_ptr(0, ctrl_->ptr());
+      red.arg_ptr(1, b.attn_acc);
+      red.arg_ptr(2, b.attn_ms);
+      red.arg_ptr(3, b.g);
+      red.arg_ptr(4, b.xq);
+      launch(red, "attn reduce + gate", 1, M);
+    } else {
+      l0::Kernel& red = kernel(attn_g, "muse_attn_reduce_gate_h2");
+      red.group_size(64);
+      red.arg_ptr(0, ctrl_->ptr());
+      red.arg_ptr(1, b.attn_acc);
+      red.arg_ptr(2, b.attn_ms);
+      red.arg_ptr(3, b.g);
+      red.arg_ptr(4, b.attn_out);
+      red.arg_ptr(5, b.sw_amax);
+      launch(red, "attn reduce + gate", 2u * q_heads_loc(), M);
+      l0::Kernel& qr = kernel(prep_s, "muse_quant_row");
+      qr.group_size(256);
+      qr.arg_ptr(0, b.attn_out);
+      qr.arg_ptr(1, b.sw_amax);
+      qr.arg(2, 2u * q_heads_loc());
+      qr.arg(3, q_n_loc());
+      qr.arg_ptr(4, b.xq);
+      launch(qr, "attn reduce + gate", q_n_loc() / 256u, M);
+    }
     gemv(L, ly.lin[1], b.xq, prof, "gemv o_proj", M, b.part);
     post_add(1u, norm_at(l, 1), norm_at(l, 2));
     gemv(L, ly.lin[2], b.xq, prof, "gemv gate|up", M, b.part);
@@ -747,6 +787,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
     a2.arg_ptr(0, ctrl_->ptr());
     a2.arg_ptr(1, b.argmax_part);
     launch(a2, "head + argmax", 1, 1);
+    L.copy(ctrl_out_host_->ptr(), ctrl_->ptr(), sizeof(Control));
     L.copy(tp_state_host_->ptr(), tp_state_->ptr(), tp_state_->size());
   } else {
     l0::Kernel& a1 = kernel("muse_argmax_stage1_M1", "argmax_stage1");
@@ -774,6 +815,7 @@ void MuseEngine::ensure_verify_scratch() {
   vb->part = up(nullptr, part * kMaxM * 4);
   vb->qv = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
   vb->g = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
+  // M <= 8 uses TGT=512 (8*512=4096) and M=16 uses TGT=32 (TP) / 16 (1-card) -> max M*TGT <= kMaxM*kFullTgt.
   vb->attn_acc = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * d_.head_dim * 4);
   vb->attn_ms = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * 8);
   vb->attn_out = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
@@ -826,6 +868,12 @@ void MuseEngine::attach_drafter(const std::string& draft_snapshot) {
   tv.head_N = head_.N;
   tv.tp_rank = tp_.rank;
   tv.tp_world = tp_.world;
+  if (is_tp()) {
+    tv.ctrl_in_host = ctrl_in_host_->ptr();
+    tv.tp_state = tp_state_->ptr();
+    tv.tp_state_host = tp_state_host_->ptr();
+    tv.tp_state_bytes = tp_state_->size();
+  }
   tv.mask_row = std::move(mask_row);
   drafter_ = std::make_unique<MuseDFlash>(ctx_, q_, imm_, dir, tv, seqs_);
   vram_used_ += drafter_->device_bytes();

@@ -1804,11 +1804,15 @@ foreach(_m 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  add_ocloc_kernel(muse_attn_M${_m}_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+  set(_vftgt 256)
+  if(_m EQUAL 16)
+    set(_vftgt 16)
+  endif()
+  add_ocloc_kernel(muse_attn_M${_m}_T${_vftgt}_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=${_vftgt} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                    OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND _muse_verify_kernels kernel_muse_prep_M${_m}_W2048_R8192 kernel_muse_prep_M${_m}_W0
-       kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T256_Q32KV2_F)
+       kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T${_vftgt}_Q32KV2_F)
 endforeach()
 set(B70_MUSE_VERIFY_KERNELS ${_muse_verify_kernels} CACHE INTERNAL "Muse Glimmer 1.5 M=2/4/8/16 verify device binaries")
 # Muse Glimmer 1.5 small-M XMX DPAS linear kernels and DFlash 2 drafter binaries (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant,
@@ -1844,7 +1848,7 @@ set(B70_MUSE_DFLASH_KERNELS kernel_muse_sm_fq4 kernel_muse_sm_fq4_M8 kernel_muse
     kernel_muse_df_attn_part_M16 kernel_muse_df_attn_reduce_M16 kernel_muse_df_proj_wide kernel_muse_df_topk
     kernel_muse_df_select_M16 CACHE INTERNAL "Muse Glimmer 1.5 DFlash 2 drafter device binaries")
 # Muse Glimmer 1.5 two-card tensor parallel (`--parallel tp`): per-card widths Q=16, KV=1, INTER=9984, VOCAB=101024;
-# all FQ4/W4A8 GEMM kernels and DFlash 2 body kernels are reused unchanged.
+# DFlash 2 drafter splits to Q=16, KV=4, INTER=9984 with fused P2P mailbox conv-add and GPU top-16 merge -> df_select.
 set(_muse_tp_kernels)
 foreach(_m 1 2 4 8 16)
   add_ocloc_kernel(muse_prep_M${_m}_W2048_R8192_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
@@ -1856,11 +1860,17 @@ foreach(_m 1 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=16 KV_HEADS=1 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  add_ocloc_kernel(muse_attn_M${_m}_T256_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=256 Q_HEADS=16 KV_HEADS=1 WINDOW=0 RING=0
+  # M <= 8 launches 1 row-group/TGT -> TGT=512 reaches 512 WGs (100% Xe-core occupancy at 128k); M=16 uses
+  # SHARED_RG=16 (WG 512 = 32 SGs, 1 WG/Xe-core) -> TGT=32 gives 1 exact wave on 32 Xe-cores and 8x less attn_acc traffic.
+  set(_ftgt 512)
+  if(_m EQUAL 16)
+    set(_ftgt 32)
+  endif()
+  add_ocloc_kernel(muse_attn_M${_m}_T${_ftgt}_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=${_ftgt} Q_HEADS=16 KV_HEADS=1 WINDOW=0 RING=0
                    OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND _muse_tp_kernels kernel_muse_prep_M${_m}_W2048_R8192_TP kernel_muse_prep_M${_m}_W0_TP
-       kernel_muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 kernel_muse_attn_M${_m}_T256_Q16KV1_F)
+       kernel_muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 kernel_muse_attn_M${_m}_T${_ftgt}_Q16KV1_F)
 endforeach()
 add_ocloc_kernel(muse_prep_M4096_W2048_R8192_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
                  DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=9984 Q_HEADS=16 KV_HEADS=1 VOCAB=101024
@@ -1905,10 +1915,26 @@ foreach(_b 0 101024)
 endforeach()
 add_ocloc_kernel(muse_pf_gemm_w4a8_RG8_G32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm_w4a8.cl
                  DEFINES RASTER_G=8 OUT_G32_I8=1 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_df_embed_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_df_embed.cl
+                 DEFINES H=6656 CTRL_CUR=32 TP_WORLD=2)
+add_ocloc_kernel(muse_df_prep_M16_TP SOURCE ${DF_DIR}/df_prep.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} M=16 H=6656 WG=256 EPS=1e-05f VOCAB=202048 GROUP=16
+                         CTAPS=2 INTER=9984 NH=16 NKV=4 HD=128 RING=2048 ROPE_INV=1)
+add_ocloc_kernel(muse_df_attn_part_M16_TP SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=16 NKV=4 HD=128 RING=2048 WIN=2048 PB=64 KS=1
+                         BLK2D=1 RB2=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_df_attn_reduce_M16_TP SOURCE ${DF_DIR}/df_attn_rows.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=16 NKV=4 HD=128 RING=2048 WIN=2048 PB=64 WGA=128
+                         CAUSAL=0 HPW=1 RPW=4)
+add_ocloc_kernel(muse_df_proj_wide_TP SOURCE ${DF_DIR}/df_proj_wide.cl
+                 DEFINES H=6656 WG=256 EPS=1e-05f NKV=4 HD=128 RING=2048 ROPE_INV=1)
 list(APPEND _muse_tp_kernels kernel_muse_prep_M4096_W2048_R8192_TP kernel_muse_prep_M4096_W0_TP
      kernel_muse_prep_M4096_I8_TP kernel_muse_pf_gemm_w4a8_RG8_G32 kernel_muse_pf_attn_Q16KV1_W2048_R8192
      kernel_muse_pf_attn_Q16KV1_F kernel_muse_pf_attn_Q16KV1_W2048_R8192_FAST kernel_muse_pf_attn_Q16KV1_F_FAST
-     kernel_muse_pf_attn_Q16KV1_F_SPLIT kernel_muse_pf_attn_Q16KV1_F_FAST_SPLIT)
+     kernel_muse_pf_attn_Q16KV1_F_SPLIT kernel_muse_pf_attn_Q16KV1_F_FAST_SPLIT kernel_muse_df_embed_TP
+     kernel_muse_df_prep_M16_TP kernel_muse_df_attn_part_M16_TP kernel_muse_df_attn_reduce_M16_TP
+     kernel_muse_df_proj_wide_TP)
 set(B70_MUSE_TP_KERNELS ${_muse_tp_kernels} CACHE INTERNAL "Muse Glimmer 1.5 TP=2 device binaries")
 
 # ==== Kolibri-1 prefill ==== (begin) ====

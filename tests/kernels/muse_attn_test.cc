@@ -411,10 +411,10 @@ int main() {
     }
   }
 
-  // Shared-KV multi-row global decode (M = 16, SHARED_RG = 8) straddling the 8,192 block-stride boundary:
+  // Shared-KV multi-row global decode (M = 16, SHARED_RG = 16, TGT = 16) straddling the 8,192 block-stride boundary:
   // compares muse_attn_decode_shared against per-row muse_attn_decode over all 16 x 32 x 128 outputs.
   {
-    constexpr uint32_t M = 16, RG = 8, TGT = 256, POS = 8184;
+    constexpr uint32_t M = 16, RG = 16, TGT = 16, POS = 8184;
     const uint32_t kv_rows = POS + M;
     std::uniform_real_distribution<float> u(-1.f, 1.f);
     std::vector<uint16_t> q16(size_t(M) * QH * HD);
@@ -434,7 +434,7 @@ int main() {
         for (uint32_t i = 0; i < 8; ++i) kv_so[sbase + i] = so_word;
       }
     }
-    l0::Module mod(ctx, kernels::path("muse_attn_M16_T256_Q32KV2_F"));
+    l0::Module mod(ctx, kernels::path("muse_attn_M16_T16_Q32KV2_F"));
     l0::Mem d_ctrl(ctx, l0::MemKind::Device, 832);
     l0::Mem d_q(ctx, l0::MemKind::Device, q16.size() * 2);
     l0::Mem d_k(ctx, l0::MemKind::Device, kq.size() * 4);

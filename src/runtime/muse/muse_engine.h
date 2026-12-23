@@ -204,6 +204,7 @@ class MuseEngine {
   uint32_t inter_loc() const { return d_.inter / tp_.world; }
   uint32_t vocab_loc() const { return d_.vocab / tp_.world; }
   uint32_t argmax_groups() const { return (vocab_loc() + 1023u) / 1024u; }
+  uint32_t full_tgt(uint32_t M = 1) const { return M >= 16u ? (is_tp() ? 32u : 16u) : (is_tp() ? 512u : kFullTgt); }
   size_t global_kv_bytes_loc() const { return size_t(2) * (kv_n_loc() / 2 + kv_n_loc() / d_.kv_group * 4); }
 
   struct Linear {
@@ -245,7 +246,7 @@ class MuseEngine {
   void* slot_k(uint32_t l, uint32_t s) const;
   void* slot_v(uint32_t l, uint32_t s) const;
   void* slot_kv_so(uint32_t l, uint32_t s) const;
-  static uint32_t shared_rg_for(uint32_t M) { return M >= 8 ? 8u : (M >= 4 ? 4u : 0u); }
+  static uint32_t shared_rg_for(uint32_t M) { return M >= 16u ? 16u : (M >= 8u ? 8u : (M >= 4u ? 4u : 0u)); }
   l0::CmdList& ensure_verify_list(uint32_t M, bool shared = true);
 
   l0::Context& ctx_;
@@ -270,8 +271,8 @@ class MuseEngine {
   std::unique_ptr<l0::Mem> ctrl_, h_, xq_, part_, qv_, g_, attn_acc_, attn_ms_, attn_out_, logits_, argmax_part_, taps_;
   std::unique_ptr<l0::Mem> sw_h_, sw_amax_;   // decode's SwiGLU: h bf16 [inter_loc] and its work-groups' amaxes
   std::unique_ptr<l0::Mem> post_a_, post_ssa_, post_ssh_, post_mh_, post_mn_;   // decode's 3-phase post-add + norm scratches
-  // TP=2 decode/verify mailbox state (allocated only when tp_.world > 1).
-  std::unique_ptr<l0::Mem> tp_landing_, tp_ctr_, tp_state_, tp_state_host_;
+  // TP=2 decode/verify mailbox state and pinned host Control mirrors (allocated only when tp_.world > 1).
+  std::unique_ptr<l0::Mem> tp_landing_, tp_ctr_, tp_state_, tp_state_host_, ctrl_in_host_, ctrl_out_host_;
   void* peer_tp_landing_ = nullptr;
   uint32_t spin_limit_ = 1u << 22;
   // the prompt pass's (allocated by its first call): ids, h, the activations, a linear's fp32 output, q, the gate, the

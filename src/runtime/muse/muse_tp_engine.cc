@@ -47,12 +47,6 @@ uint32_t merge_argmax_pair(uint32_t id0, uint32_t bits0, uint32_t id1, uint32_t 
   return (v0 > v1 || (v0 == v1 && id0 < id1)) ? id0 : id1;
 }
 
-bool df_better(float av, uint32_t ai, float bv, uint32_t bi) {
-  if (std::isnan(av)) return false;
-  if (std::isnan(bv)) return true;
-  return (av > bv) || (av == bv && ai < bi);
-}
-
 struct CopyOp {
   void* dst;
   size_t off, bytes;
@@ -446,20 +440,15 @@ uint32_t MuseTpEngine::step(uint32_t id, uint32_t pos) {
     c.deep_cur[16] = active_slot();
     c.deep_cur[32] = max_len();
   }
-  for (auto& e : cards_) e->imm_.copy(e->ctrl_->ptr(), &c, sizeof(Control));
+  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
   run_lists({cards_[0]->tap_list_ ? cards_[0]->tap_list_.get() : &cards_[0]->list_,
              cards_[1]->tap_list_ ? cards_[1]->tap_list_.get() : &cards_[1]->list_},
             "a decode step");
-  Control out[2]{};
-  for (uint32_t r = 0; r < 2; ++r) cards_[r]->imm_.copy(&out[r], cards_[r]->ctrl_->ptr(), sizeof(Control));
+  const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
+  const auto* out1 = cards_[1]->ctrl_out_host_->as<Control>();
   const uint32_t winner =
-      merge_argmax_pair(out[0].out_token[0], out[0].out_value[0], out[1].out_token[0], out[1].out_value[0]);
+      merge_argmax_pair(out0->out_token[0], out0->out_value[0], out1->out_token[0], out1->out_value[0]);
   for (uint32_t r = 0; r < 2; ++r) {
-    if (out[r].cur_token[0] != winner) {
-      out[r].cur_token[0] = winner;
-      out[r].out_token[0] = winner;
-      cards_[r]->imm_.copy(cards_[r]->ctrl_->ptr(), &out[r], sizeof(Control));
-    }
     cards_[r]->cur().head_id = winner;
     cards_[r]->cur().pos = pos + 1;
     cards_[r]->cur().kv_dirty_pos = std::max(cards_[r]->cur().kv_dirty_pos, pos + 1);
@@ -473,29 +462,33 @@ uint32_t MuseTpEngine::step(uint32_t id, uint32_t pos) {
 }
 
 std::vector<uint32_t> MuseTpEngine::generate(uint32_t n, double* seconds) {
-  Control c[2]{};
-  for (uint32_t r = 0; r < 2; ++r) cards_[r]->imm_.copy(&c[r], cards_[r]->ctrl_->ptr(), sizeof(Control));
-  if (c[0].pos + n > max_len()) throw std::out_of_range("muse tp: generating past max_len");
+  uint32_t pos = position();
+  if (pos + n > max_len()) throw std::out_of_range("muse tp: generating past max_len");
+  uint32_t cur_tok = head_id();
   std::vector<uint32_t> out;
   out.reserve(n);
   const auto t0 = std::chrono::steady_clock::now();
   for (uint32_t i = 0; i < n; ++i) {
-    run_lists({&cards_[0]->list_, &cards_[1]->list_}, "a generate step");
-    for (uint32_t r = 0; r < 2; ++r) cards_[r]->imm_.copy(&c[r], cards_[r]->ctrl_->ptr(), sizeof(Control));
-    const uint32_t winner =
-        merge_argmax_pair(c[0].out_token[0], c[0].out_value[0], c[1].out_token[0], c[1].out_value[0]);
-    out.push_back(winner);
-    for (uint32_t r = 0; r < 2; ++r) {
-      if (c[r].cur_token[0] != winner) {
-        c[r].cur_token[0] = winner;
-        c[r].out_token[0] = winner;
-        cards_[r]->imm_.copy(cards_[r]->ctrl_->ptr(), &c[r], sizeof(Control));
-      }
+    Control c{};
+    c.pos = pos;
+    c.n_active = 1;
+    c.cur_token[0] = cur_tok;
+    if (slots() > 1) {
+      c.deep_cur[0] = pos;
+      c.deep_cur[16] = active_slot();
+      c.deep_cur[32] = max_len();
     }
+    for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
+    run_lists({&cards_[0]->list_, &cards_[1]->list_}, "a generate step");
+    const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
+    const auto* out1 = cards_[1]->ctrl_out_host_->as<Control>();
+    cur_tok = merge_argmax_pair(out0->out_token[0], out0->out_value[0], out1->out_token[0], out1->out_value[0]);
+    out.push_back(cur_tok);
+    ++pos;
   }
   for (auto& e : cards_) {
-    e->cur().pos = c[0].pos;
-    e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, e->cur().pos);
+    e->cur().pos = pos;
+    e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, pos);
     if (!out.empty()) e->cur().head_id = out.back();
   }
   if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -503,6 +496,16 @@ std::vector<uint32_t> MuseTpEngine::generate(uint32_t n, double* seconds) {
 }
 
 void MuseTpEngine::profile_step(std::map<std::string, double>& profile) {
+  Control c{};
+  c.pos = position();
+  c.n_active = 1;
+  c.cur_token[0] = head_id();
+  if (slots() > 1) {
+    c.deep_cur[0] = c.pos;
+    c.deep_cur[16] = active_slot();
+    c.deep_cur[32] = max_len();
+  }
+  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
   l0::CmdList L0 = l0::CmdList::regular(cards_[0]->ctx_);
   l0::CmdList L1 = l0::CmdList::regular(cards_[1]->ctx_);
   MuseEngine::Prof prof0(cards_[0]->ctx_);
@@ -544,7 +547,7 @@ void MuseTpEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<flo
       c.deep_cur[16] = active_slot();
       c.deep_cur[32] = max_len();
     }
-    for (auto& e : cards_) e->imm_.copy(e->ctrl_->ptr(), &c, sizeof(Control));
+    for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
     run_lists({cards_[0]->tap_list_ ? cards_[0]->tap_list_.get() : &cards_[0]->list_,
                cards_[1]->tap_list_ ? cards_[1]->tap_list_.get() : &cards_[1]->list_},
               "a verify step");
@@ -576,7 +579,7 @@ void MuseTpEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<flo
     c.deep_cur[32] = max_len();
   }
   c.deep_cur[33] = rg;
-  for (auto& e : cards_) e->imm_.copy(e->ctrl_->ptr(), &c, sizeof(Control));
+  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
   run_lists(lists, "a verify step");
   read_verify_logits_merged(n, logits_out);
   for (auto& e : cards_) e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, position() + n);
@@ -597,16 +600,15 @@ std::vector<uint32_t> MuseTpEngine::verify_spec_greedy(const std::vector<uint32_
       c.deep_cur[16] = active_slot();
       c.deep_cur[32] = max_len();
     }
-    for (auto& e : cards_) e->imm_.copy(e->ctrl_->ptr(), &c, sizeof(Control));
+    for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
     run_lists({cards_[0]->tap_list_ ? cards_[0]->tap_list_.get() : &cards_[0]->list_,
                cards_[1]->tap_list_ ? cards_[1]->tap_list_.get() : &cards_[1]->list_},
               "a verify step");
-    Control out[2]{};
-    for (uint32_t r = 0; r < 2; ++r) {
-      cards_[r]->imm_.copy(&out[r], cards_[r]->ctrl_->ptr(), sizeof(Control));
+    const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
+    const auto* out1 = cards_[1]->ctrl_out_host_->as<Control>();
+    for (uint32_t r = 0; r < 2; ++r)
       cards_[r]->cur().kv_dirty_pos = std::max(cards_[r]->cur().kv_dirty_pos, position() + 1);
-    }
-    return {merge_argmax_pair(out[0].out_token[0], out[0].out_value[0], out[1].out_token[0], out[1].out_value[0])};
+    return {merge_argmax_pair(out0->out_token[0], out0->out_value[0], out1->out_token[0], out1->out_value[0])};
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
@@ -631,17 +633,16 @@ std::vector<uint32_t> MuseTpEngine::verify_spec_greedy(const std::vector<uint32_
     c.deep_cur[32] = max_len();
   }
   c.deep_cur[33] = rg;
-  for (auto& e : cards_) e->imm_.copy(e->ctrl_->ptr(), &c, sizeof(Control));
+  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
   run_lists(lists, "a verify step");
-  Control out[2]{};
-  for (uint32_t r = 0; r < 2; ++r) {
-    cards_[r]->imm_.copy(&out[r], cards_[r]->ctrl_->ptr(), sizeof(Control));
+  const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
+  const auto* out1 = cards_[1]->ctrl_out_host_->as<Control>();
+  for (uint32_t r = 0; r < 2; ++r)
     cards_[r]->cur().kv_dirty_pos = std::max(cards_[r]->cur().kv_dirty_pos, position() + n);
-  }
-  const uint32_t* ids0 = M > 8 ? out[0].wide_out : out[0].out_token;
-  const uint32_t* vals0 = M > 8 ? out[0].deep_out : out[0].out_value;
-  const uint32_t* ids1 = M > 8 ? out[1].wide_out : out[1].out_token;
-  const uint32_t* vals1 = M > 8 ? out[1].deep_out : out[1].out_value;
+  const uint32_t* ids0 = M > 8 ? out0->wide_out : out0->out_token;
+  const uint32_t* vals0 = M > 8 ? out0->deep_out : out0->out_value;
+  const uint32_t* ids1 = M > 8 ? out1->wide_out : out1->out_token;
+  const uint32_t* vals1 = M > 8 ? out1->deep_out : out1->out_value;
   std::vector<uint32_t> merged(n);
   for (uint32_t i = 0; i < n; ++i) merged[i] = merge_argmax_pair(ids0[i], vals0[i], ids1[i], vals1[i]);
   return merged;
@@ -656,12 +657,9 @@ void MuseTpEngine::commit_spec(uint32_t keep_n) {
                                      &cards_[1]->drafter_->prepare_project_commit(pos, keep_n, 0)};
     run_lists(proj, "dflash project_commit", /*check_crossings=*/false);
   }
-  Control c{};
-  c.pos = pos + keep_n;
   for (auto& e : cards_) {
     e->cur().pos = pos + keep_n;
     e->cur().spec_verified_n = 0;
-    e->imm_.copy(e->ctrl_->ptr(), &c, sizeof(Control));
   }
 }
 
@@ -710,15 +708,15 @@ std::vector<uint32_t> MuseTpEngine::verify_rows(const std::vector<RowRun>& runs,
   c.deep_cur[33] = can_share ? cand_rg : 0u;
   std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, can_share),
                                     &cards_[1]->ensure_verify_list(M, can_share)};
-  for (auto& e : cards_) e->imm_.copy(e->ctrl_->ptr(), &c, sizeof(Control));
+  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
   run_lists(lists, "a batched verify step");
-  Control out[2]{};
-  for (uint32_t r = 0; r < 2; ++r) cards_[r]->imm_.copy(&out[r], cards_[r]->ctrl_->ptr(), sizeof(Control));
+  const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
+  const auto* out1 = cards_[1]->ctrl_out_host_->as<Control>();
   if (logits_out) read_verify_logits_merged(total, *logits_out);
-  const uint32_t* ids0 = M > 8 ? out[0].wide_out : out[0].out_token;
-  const uint32_t* vals0 = M > 8 ? out[0].deep_out : out[0].out_value;
-  const uint32_t* ids1 = M > 8 ? out[1].wide_out : out[1].out_token;
-  const uint32_t* vals1 = M > 8 ? out[1].deep_out : out[1].out_value;
+  const uint32_t* ids0 = M > 8 ? out0->wide_out : out0->out_token;
+  const uint32_t* vals0 = M > 8 ? out0->deep_out : out0->out_value;
+  const uint32_t* ids1 = M > 8 ? out1->wide_out : out1->out_token;
+  const uint32_t* vals1 = M > 8 ? out1->deep_out : out1->out_value;
   std::vector<uint32_t> merged(total);
   for (uint32_t i = 0; i < total; ++i) merged[i] = merge_argmax_pair(ids0[i], vals0[i], ids1[i], vals1[i]);
   return merged;
@@ -744,7 +742,7 @@ void MuseTpEngine::commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off)
 }
 
 void MuseTpEngine::attach_drafter(const std::string& draft_snapshot) {
-  // Attach replicated 5-layer DFlash 2 drafters on both cards in parallel (each binds its own sharded lm_head).
+  // Attach TP-sharded 5-layer DFlash 2 drafters on both cards in parallel, then wire peer mailbox pointers.
   std::exception_ptr e1;
   side_.start([&] {
     try {
@@ -761,6 +759,9 @@ void MuseTpEngine::attach_drafter(const std::string& draft_snapshot) {
   }
   side_.join();
   if (e1) std::rethrow_exception(e1);
+  cards_[0]->drafter_->finish_tp_init(cards_[1]->drafter_->tp_landing_ptr(), nullptr, tp::kDefaultSpinLimit);
+  cards_[1]->drafter_->finish_tp_init(cards_[0]->drafter_->tp_landing_ptr(), cards_[0]->drafter_->topk_box_ptr(),
+                                      tp::kDefaultSpinLimit);
 }
 
 const dflash::DFlashDraftOut& MuseTpEngine::propose(uint32_t anchor, uint32_t k, float temperature, uint64_t seed) {
@@ -768,42 +769,8 @@ const dflash::DFlashDraftOut& MuseTpEngine::propose(uint32_t anchor, uint32_t k,
   const uint32_t pos = position();
   std::array<l0::CmdList*, 2> lists{&cards_[0]->drafter_->prepare_draft(anchor, pos, k, temperature, seed),
                                     &cards_[1]->drafter_->prepare_draft(anchor, pos, k, temperature, seed)};
-  run_lists(lists, "a dflash draft pass", /*check_crossings=*/false);
-  // Merge each row's two sorted top-16 lists (15 x 16 = 240 pairs/card) into card 0's host staging using df_topk.cl's
-  // exact comparator (larger unary wins, ties to lower global token id), then run df_select on card 0.
-  constexpr uint32_t kRows = kDflashM - 1, kTopK = 16, kNoIdx = 0x7FFFFFFFu;
-  uint32_t* c0 = cards_[0]->drafter_->cand_host();
-  float* u0 = cards_[0]->drafter_->unary_host();
-  const uint32_t* c1 = cards_[1]->drafter_->cand_host();
-  const float* u1 = cards_[1]->drafter_->unary_host();
-  uint32_t mc[kTopK];
-  float mu[kTopK];
-  for (uint32_t j = 0; j < kRows; ++j) {
-    const uint32_t* a_id = c0 + size_t(j) * kTopK;
-    const float* a_v = u0 + size_t(j) * kTopK;
-    const uint32_t* b_id = c1 + size_t(j) * kTopK;
-    const float* b_v = u1 + size_t(j) * kTopK;
-    uint32_t ia = 0, ib = 0;
-    for (uint32_t t = 0; t < kTopK; ++t) {
-      const bool a_ok = ia < kTopK && a_id[ia] != kNoIdx;
-      const bool b_ok = ib < kTopK && b_id[ib] != kNoIdx;
-      if (a_ok && (!b_ok || df_better(a_v[ia], a_id[ia], b_v[ib], b_id[ib]))) {
-        mc[t] = a_id[ia];
-        mu[t] = a_v[ia];
-        ++ia;
-      } else if (b_ok) {
-        mc[t] = b_id[ib];
-        mu[t] = b_v[ib];
-        ++ib;
-      } else {
-        mc[t] = kNoIdx;
-        mu[t] = -INFINITY;
-      }
-    }
-    std::memcpy(c0 + size_t(j) * kTopK, mc, sizeof(mc));
-    std::memcpy(u0 + size_t(j) * kTopK, mu, sizeof(mu));
-  }
-  return cards_[0]->drafter_->run_select();
+  run_lists(lists, "a dflash draft pass", /*check_crossings=*/true);
+  return cards_[0]->drafter_->draft_out();
 }
 
 void MuseTpEngine::project_prefill_both(uint32_t pos0, uint32_t n, uint32_t lane) {
@@ -1027,6 +994,16 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
   while (lead_j < n) {
     if (!lanes[lead_j].done) unit(lead_j);
     if (lanes[lead_j].done) {
+      // Bound in-flight chunks and apply prefill_timeout_ns_ per chunk rather than cumulatively across 474k-1M prompts:
+      // chunk lead_j - 2 already had to finish before lead_j began lane (lead_j & 1), so waiting here adds zero bubble.
+      if (lead_j >= 2u) {
+        if (!pool.host_wait(done_idx(lead_j - 2u, 0), prefill_timeout_ns_) ||
+            !pool.host_wait(done_idx(lead_j - 2u, 1), prefill_timeout_ns_)) {
+          drain();
+          fail("prefill chunk " + std::to_string(lead_j - 2u) + " did not finish within " +
+               std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
+        }
+      }
       const ChunkPlan& cp = chunks[lead_j];
       const bool need_sync = (has_drafter() && cp.tap_rows > 0) || cp.hook_after;
       if (need_sync) {
@@ -1088,9 +1065,9 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
 }
 
 size_t MuseTpEngine::state_bytes() const {
-  // Card 0 sliding rings + Card 1 sliding rings + replicated DFlash 2 rings stored once.
+  // Card 0 + Card 1 sliding rings + both cards' sharded DFlash 2 KV rings.
   return cards_[0]->rings_state_bytes() + cards_[1]->rings_state_bytes() +
-         (has_drafter() ? cards_[0]->drafter_->ring_bytes() : 0);
+         (has_drafter() ? cards_[0]->drafter_->ring_bytes() + cards_[1]->drafter_->ring_bytes() : 0);
 }
 
 size_t MuseTpEngine::kv_bytes(uint32_t positions) const {
@@ -1106,12 +1083,20 @@ void MuseTpEngine::save_state(void* host) {
       if (!kv_copy_[r]) kv_copy_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(cards_[r]->ctx_));
       cards_[r]->save_rings(dst + size_t(r) * rb, pos, kv_copy_[r].get());
     }
-    if (has_drafter()) cards_[0]->drafter_->save_ring(dst + 2 * rb, kv_copy_[0].get());
+    if (has_drafter()) {
+      const size_t drb = cards_[0]->drafter_->ring_bytes();
+      cards_[0]->drafter_->save_ring(dst + 2 * rb, kv_copy_[0].get());
+      cards_[1]->drafter_->save_ring(dst + 2 * rb + drb, kv_copy_[1].get());
+    }
     for (uint32_t r = 0; r < 2; ++r) kv_copy_[r]->host_synchronize();
   } else {
     cards_[0]->save_rings(dst, pos);
     cards_[1]->save_rings(dst + rb, pos);
-    if (has_drafter()) cards_[0]->drafter_->save_ring(dst + 2 * rb);
+    if (has_drafter()) {
+      const size_t drb = cards_[0]->drafter_->ring_bytes();
+      cards_[0]->drafter_->save_ring(dst + 2 * rb);
+      cards_[1]->drafter_->save_ring(dst + 2 * rb + drb);
+    }
   }
 }
 
@@ -1122,8 +1107,9 @@ void MuseTpEngine::load_state(const void* host, uint32_t pos) {
   cards_[0]->load_rings(src, pos);
   cards_[1]->load_rings(src + rb, pos);
   if (has_drafter()) {
+    const size_t drb = cards_[0]->drafter_->ring_bytes();
     cards_[0]->drafter_->load_ring(src + 2 * rb);
-    cards_[1]->drafter_->load_ring(src + 2 * rb);
+    cards_[1]->drafter_->load_ring(src + 2 * rb + drb);
   }
   Control c{};
   c.pos = pos;

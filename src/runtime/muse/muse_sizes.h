@@ -117,34 +117,41 @@ inline constexpr uint32_t kDflashTaps = 5;
 
 // Device VRAM of Muse Glimmer 1.5's DFlash 2 drafter per card (fractional_q4 g256 linears + bf16 conv/selector +
 // seqs x 5 x 2048-slot bf16 KV rings + M=16 draft/verify/project scratch + 5-tap staging up to kDflashRing rows).
-// Under TP=2 the 5-layer drafter body is replicated and only the head logits/topk and target M=16 verify scratch shard.
+// Under TP=2 the 5-layer drafter body (qkv/o/gate_up/down + KV rings + attention scratch) and target M=16 verify
+// scratch shard across both cards; selector tables live on Card 0 only (upper bound returned here).
 inline size_t muse_dflash_bytes(const model::Muse15Desc& d, uint32_t seqs = 1, uint32_t tp_world = 1) {
   auto fq4 = [](size_t K, size_t N) { return K * N / 2 + (K / 256) * N * 4; };
-  const size_t H = d.hidden, I = d.inter, q_n = 32u * 128u, kv_n = 8u * 128u, qkv_n = q_n + 2 * kv_n;
+  const size_t H = d.hidden, I_loc = d.inter / tp_world;
+  const size_t q_heads_loc = 32u / tp_world, kv_heads_loc = 8u / tp_world;
+  const size_t q_n_loc = q_heads_loc * 128u, kv_n_loc = kv_heads_loc * 128u, qkv_n_loc = q_n_loc + 2 * kv_n_loc;
   const size_t kproj_n = 2u * 2u * (H / 16u), rank = 256u;
   const size_t vocab_loc = d.vocab / tp_world;
   const size_t t_q_heads = d.q_heads / tp_world, t_q_n = t_q_heads * d.head_dim, t_inter = d.inter / tp_world;
-  // Weights: fc + 5 layers (qkv, o, gate_up, down in FQ4; 2 x kproj, base_kernel, norms in bf16/fp32) + selector + mask.
+  // Weights: fc + 5 layers (sharded FQ4 linears + replicated conv/norms) + selector (Card 0 upper bound) + mask.
   size_t w = fq4(kDflashTaps * H, H) + H * 4 * 2;  // fc + hidden_norm + final_norm
-  w += kDflashLayers * (fq4(H, qkv_n) + fq4(q_n, H) + fq4(H, 2 * I) + fq4(I, H) +
+  w += kDflashLayers * (fq4(H, qkv_n_loc) + fq4(q_n_loc, H) + fq4(H, 2 * I_loc) + fq4(I_loc, H) +
                         2 * H * kproj_n * 2 + 2 * 4 * H * 4 + 2 * H * 4 + 2 * 128 * 4);
   w += H * rank * 2 + 2 * size_t(d.vocab) * rank * 2 + H * 4;  // sel_proj + pred/succ + mask_row
-  // Persistent rings: seqs x 5 layers x 2048 x 1024 bf16 K and V.
-  const size_t rings = size_t(seqs) * 2 * kDflashLayers * kDflashRing * kv_n * 2;
+  // Persistent rings: seqs x 5 layers x 2048 x kv_n_loc bf16 K and V.
+  const size_t rings = size_t(seqs) * 2 * kDflashLayers * kDflashRing * kv_n_loc * 2;
   // Draft/project scratch (M = 16) + target verify M=16 scratch + staged prefill taps (up to kDflashRing rows).
   const size_t m = kDflashM;
   size_t sc = 64 + 16384 + 64 * 4;                                           // dctl + out + inv_freq
   sc += (seqs > 1 ? 2 : 1) * m * kDflashTaps * H * 2;                        // step taps (+ commit taps for seqs > 1)
   sc += (tp_world > 1 ? 2 : 1) * size_t(kDflashRing) * kDflashTaps * H * 2;  // prefill tap staging (2 lanes under TP)
-  sc += m * H * (4 + 4 + 2) + m * I * 2;                                     // resid, h, x, xa
-  sc += m * (2 * I) * 4 + m * kproj_n * 4;                                   // gout, co
-  sc += m * q_n * (4 + 6) + 2 * m * kv_n * 4;                                // q (+ split3), kb, vb
-  sc += size_t(32) * (kDflashRing / 64) * m * (128 + 2) * 4;                 // attn part
-  sc += size_t(kDflashLayers) * m * 2 * kv_n * 4;                            // proj kv
+  sc += m * H * (4 + 4 + 2) + m * I_loc * 2;                                 // resid, h, x, xa
+  sc += m * (2 * I_loc) * 4 + m * kproj_n * 4;                               // gout, co
+  sc += m * q_n_loc * (4 + 6) + 2 * m * kv_n_loc * 4;                        // q (+ split3), kb, vb
+  sc += q_heads_loc * (kDflashRing / 64) * m * (128 + 2) * 4;                // attn part
+  sc += size_t(kDflashLayers) * m * 2 * kv_n_loc * 4;                        // proj kv
   sc += (m - 1) * vocab_loc * 4;                                             // draft logits (15 x vocab_loc f32)
   sc += (m - 1) * ((vocab_loc + 4095) / 4096) * 16 * 8 + (m - 1) * 16 * 8;   // topk part + cand/unary
   sc += m * rank * 4;                                                        // selector hid
-  // Target verify M=16 scratch (VerifyBufs, per-card local widths).
+  if (tp_world > 1u) {
+    // 2-slot bf16-packed P2P mailbox + (H/256 x 16) WG counters + 2-slot top-16 merge box + counters.
+    sc += size_t(2) * m * (H / 2) * 4 + (H / 256) * m * 4 + size_t(2) * (m - 1) * 32 * 4 + (m - 1) * 4;
+  }
+  // Target verify M=16 scratch (VerifyBufs, per-card local widths; max(8*512, 16*256) == 16*256).
   sc += size_t(m) * (H * 2 + t_inter * 2 + 4 * vocab_loc * 4 + 3 * t_q_n * 2 + vocab_loc * 4 + t_inter * 2 + H * 2);
   sc += t_q_heads * kFullTgt * m * (d.head_dim * 4 + 8);
   return w + rings + sc;
@@ -195,7 +202,7 @@ inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, uin
   const uint32_t argmax_groups = (vocab_loc + 1023u) / 1024u;
   const size_t part_elems = std::max({size_t(2) * qkvg_n_loc, size_t(4) * d.hidden, size_t(1) * 2 * inter_loc,
                                       size_t(4) * vocab_loc});
-  const uint32_t max_tgt = std::max(kSlidingTgt, kFullTgt);
+  const uint32_t max_tgt = std::max(kSlidingTgt, kFullTgt * tp_world);
   p.decode.h = size_t(d.hidden) * 2;
   p.decode.xq = size_t(inter_loc) * 2;
   p.decode.part = part_elems * 4;
@@ -249,7 +256,7 @@ inline Sizes sizes(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, u
   s.kv = gs::bytes(p.persistent, gs::Group::Kv);
   s.decode = gs::bytes(p.persistent, gs::Group::State) + gs::bytes(p.decode);
   s.prefill = gs::bytes(p.prefill);
-  // Multi-slot batched decode uses M = 16 verify scratch even without a drafter.
+  // Multi-slot batched decode uses M = 16 verify scratch even without a drafter (max(8*512, 16*256) == 16*256).
   if (seqs > 1) {
     const size_t m = kDflashM, q_heads_loc = d.q_heads / tp_world, q_n_loc = q_heads_loc * d.head_dim;
     const size_t H = d.hidden, I = d.inter / tp_world, V = d.vocab / tp_world;

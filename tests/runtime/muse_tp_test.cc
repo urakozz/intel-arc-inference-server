@@ -250,7 +250,22 @@ int main(int argc, char** argv) {
       ++rounds;
     }
     CHECK(spec == plain);
-    std::printf("  [4] DFlash 2 TP speculative decode == plain decode bitwise (%llu rounds, %llu/%llu accepted)\n",
+    // Snapshot/restore of TP-sharded DFlash 2 KV rings must yield bit-identical draft proposals.
+    std::vector<uint8_t> df_state(eng.state_bytes()), df_kv(eng.kv_bytes(eng.position()));
+    const uint32_t df_pos = eng.position();
+    eng.save_state(df_state.data());
+    eng.save_kv(0, df_pos, df_kv.data());
+    const auto d_before = eng.propose(cur, 15, 0.f, 0);
+    std::vector<uint32_t> ids_before(15);
+    for (uint32_t j = 0; j < 15; ++j) ids_before[j] = d_before.id(j);
+    eng.reset();
+    eng.poison_scratch();
+    eng.load_state(df_state.data(), df_pos);
+    eng.load_kv(0, df_pos, df_kv.data());
+    const auto d_after = eng.propose(cur, 15, 0.f, 0);
+    for (uint32_t j = 0; j < 15; ++j) CHECK_EQ(d_after.id(j), ids_before[j]);
+    std::printf("  [4] DFlash 2 TP speculative decode == plain decode bitwise + ring snapshot/restore (%llu rounds, "
+                "%llu/%llu accepted)\n",
                 (unsigned long long)rounds, (unsigned long long)accepted, (unsigned long long)proposed);
   }
 
