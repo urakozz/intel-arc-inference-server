@@ -517,6 +517,14 @@ int main() {
       ksw.arg_ptr(2, d_x1t);
       dev.run(ksw, 1, 1);
       same16(dev.down<uint16_t>(d_x1t, I), dev.down<uint16_t>(d_x1, I), "swiglu_q_tab (against swiglu_q)");
+      // Single-WG decode SwiGLU at ns = 1: bit for bit against swiglu_q
+      void* d_x1sg = dev.zeros(I * 2);
+      l0::Kernel ksg = mod.kernel("muse_swiglu_q_sg");
+      ksg.group_size(1024);
+      ksg.arg_ptr(0, d_p1);
+      ksg.arg_ptr(1, d_x1sg);
+      dev.run(ksg, 1, 1);
+      same16(dev.down<uint16_t>(d_x1sg, I), dev.down<uint16_t>(d_x1, I), "swiglu_q_sg (against swiglu_q)");
     }
 
     // --- the soft-capped head
@@ -648,6 +656,102 @@ int main() {
       }
       std::printf("muse_norm_q (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", diff_q, diff_s, diff_sum);
       bad += diff_q + diff_s + diff_sum;
+
+      // Exact bit-for-bit LUT checks for OUT_I8=1 muse_gate_q_tab and muse_swiglu_q_tab.
+      {
+        void* d_sig = dev.zeros(65536 * 2);
+        void* d_silu = dev.zeros(65536 * 4);
+        l0::Kernel ksig = mod.kernel("muse_sig_table"), ksilu = mod.kernel("muse_silu_table");
+        ksig.group_size(256);
+        ksig.arg_ptr(0, d_sig);
+        dev.run(ksig, 256, 1);
+        ksilu.group_size(256);
+        ksilu.arg_ptr(0, d_silu);
+        dev.run(ksilu, 256, 1);
+        const std::vector<uint16_t> hsig = dev.down<uint16_t>(d_sig, 65536);
+        const std::vector<float> hsilu = dev.down<float>(d_silu, 65536);
+
+        // gate_q_tab (OUT_I8)
+        const std::vector<uint16_t> o_in = bf(normal(size_t(C) * QN, 0.5f));
+        const std::vector<uint16_t> g_in = bf(normal(size_t(C) * QN, 2.0f));
+        void* d_gq = dev.zeros(size_t(Mp) * QN);
+        void* d_gs = dev.zeros(size_t(Mp) * 4);
+        void* d_gsum = dev.zeros(size_t(QN / 256) * Mp * 4);
+        l0::Kernel kg = i8mod.kernel("muse_gate_q_tab");
+        kg.group_size(512);
+        kg.arg_ptr(0, dev.up(o_in));
+        kg.arg_ptr(1, dev.up(g_in));
+        kg.arg_ptr(2, d_sig);
+        kg.arg_ptr(3, d_gq);
+        kg.arg_ptr(4, d_gs);
+        kg.arg_ptr(5, d_gsum);
+        kg.arg(6, Mp);
+        dev.run(kg, 1, C);
+        const std::vector<int8_t> got_gq = dev.down<int8_t>(d_gq, size_t(Mp) * QN);
+        const std::vector<float> got_gs = dev.down<float>(d_gs, Mp);
+        const std::vector<float> got_gsum = dev.down<float>(d_gsum, size_t(QN / 256) * Mp);
+        size_t gdq = 0, gds = 0, gdsum = 0;
+        for (uint32_t m = 0; m < C; ++m) {
+          std::vector<uint16_t> y16(QN);
+          for (uint32_t k = 0; k < QN; ++k)
+            y16[k] = f32_to_bf16(bf16_to_f32(hsig[g_in[size_t(m) * QN + k]]) * bf16_to_f32(o_in[size_t(m) * QN + k]));
+          std::vector<int8_t> wc(QN);
+          const float sq = common::f16_to_f32(common::act_int8(y16.data(), QN, wc.data()));
+          if (got_gs[m] != sq) ++gds;
+          for (uint32_t g = 0; g < QN / 256; ++g) {
+            int s = 0;
+            for (uint32_t j = 0; j < 256; ++j) {
+              const uint32_t k = g * 256 + j;
+              if (got_gq[size_t(m) * QN + k] != wc[k]) ++gdq;
+              s += int(wc[k]);
+            }
+            if (got_gsum[size_t(g) * Mp + m] != float(s)) ++gdsum;
+          }
+        }
+        std::printf("muse_gate_q_tab (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", gdq, gds, gdsum);
+        bad += gdq + gds + gdsum;
+
+        // swiglu_q_tab (OUT_I8)
+        const std::vector<uint16_t> p_in = bf(normal(size_t(C) * 2 * I, 1.5f));
+        void* d_sq = dev.zeros(size_t(Mp) * I);
+        void* d_ss = dev.zeros(size_t(Mp) * 4);
+        void* d_ssum = dev.zeros(size_t(I / 256) * Mp * 4);
+        l0::Kernel ksw = i8mod.kernel("muse_swiglu_q_tab");
+        ksw.group_size(512);
+        ksw.arg_ptr(0, dev.up(p_in));
+        ksw.arg_ptr(1, d_silu);
+        ksw.arg_ptr(2, d_sq);
+        ksw.arg_ptr(3, d_ss);
+        ksw.arg_ptr(4, d_ssum);
+        ksw.arg(5, Mp);
+        dev.run(ksw, 1, C);
+        const std::vector<int8_t> got_sq = dev.down<int8_t>(d_sq, size_t(Mp) * I);
+        const std::vector<float> got_ss = dev.down<float>(d_ss, Mp);
+        const std::vector<float> got_ssum = dev.down<float>(d_ssum, size_t(I / 256) * Mp);
+        size_t sdq = 0, sds = 0, sdsum = 0;
+        for (uint32_t m = 0; m < C; ++m) {
+          std::vector<uint16_t> y16(I);
+          for (uint32_t k = 0; k < I; ++k) {
+            const uint16_t gv = p_in[size_t(m) * 2 * I + k];
+            const uint16_t uv = p_in[size_t(m) * 2 * I + I + k];
+            y16[k] = f32_to_bf16(hsilu[gv] * bf16_to_f32(uv));
+          }
+          std::vector<int8_t> wc(I);
+          const float sq = common::f16_to_f32(common::act_int8(y16.data(), I, wc.data()));
+          if (got_ss[m] != sq) ++sds;
+          for (uint32_t g = 0; g < I / 256; ++g) {
+            int s = 0;
+            for (uint32_t j = 0; j < 256; ++j) {
+              const uint32_t k = g * 256 + j;
+              if (got_sq[size_t(m) * I + k] != wc[k]) ++sdq;
+              s += int(wc[k]);
+            }
+            if (got_ssum[size_t(g) * Mp + m] != float(s)) ++sdsum;
+          }
+        }
+        std::printf("muse_swiglu_q_tab (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", sdq, sds, sdsum);
+        bad += sdq + sds + sdsum;
+      }
 
       // Exact group-256 W4A8 GEMM check over M=256, K=512 (2 groups), N=512 (4 N-tiles).
       const uint32_t M = 256, K = 512, N = 512, G = K / 256;

@@ -274,7 +274,7 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
   unary_ = alloc_dev(nullptr, size_t(kR) * 16 * 4);
   if (tr == 0u) hid_ = alloc_dev(nullptr, size_t(kM) * rank * 4);
   if (tw > 1u) {
-    tp_landing_ = alloc_dev(nullptr, size_t(2) * kM * (H / 2) * 4);
+    tp_landing_ = alloc_dev(nullptr, size_t(2) * kM * H * 4);
     tp_ctr_ = alloc_dev(nullptr, size_t(H / 256) * kM * 4);
     topk_ctr_ = alloc_dev(nullptr, size_t(kR) * 4);
     if (tr == 0u) topk_box_ = alloc_dev(nullptr, size_t(2) * kR * 32 * 4);
@@ -411,7 +411,7 @@ void MuseDFlash::record_draft_list(uint32_t slot) {
   auto launch_conv_add = [&](const void* base) {
     if (tp) {
       l0::Kernel& km = kernel("muse_df_embed_TP", "muse_df_mail_sum");
-      km.group_size(128);
+      km.group_size(256);
       km.arg_ptr(0, gout_->ptr());
       km.arg_ptr(1, peer_tp_landing_);
       km.arg_ptr(2, tp_landing_->ptr());

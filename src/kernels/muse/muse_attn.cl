@@ -95,7 +95,6 @@ inline float f16r(float f) {
   return vload_half(0, &h);
 }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
-inline float fast_sig(float x) { return native_recip(1.0f + native_exp2(x * (-1.4426950408889634f))); }
 inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (float8)(-INFINITY))); }
 #if !SLIDING
 inline float f16_lo(uint u) { return (float)as_half((ushort)(u & 0xFFFFu)); }
@@ -310,7 +309,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 #if SLIDING
         const float8 corr = exp(mx - msafe);
 #else
-        const float8 corr = native_exp2(mx - msafe);
+        const float8 corr = exp2(mx - msafe);
 #endif
         lsum *= corr;
 #pragma unroll
@@ -330,7 +329,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 #if SLIDING
         const float8 p = exp(sacc[b] - msafe);
 #else
-        const float8 p = native_exp2(sacc[b] - msafe);
+        const float8 p = exp2(sacc[b] - msafe);
 #endif
         psum += p;
         CV_HL(0) CV_HL(1) CV_HL(2) CV_HL(3) CV_HL(4) CV_HL(5) CV_HL(6) CV_HL(7)
@@ -427,7 +426,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 // Unified single-pass shared-KV global verify decode for M in {4, 8, 16} (WG = 2 * SHARED_RG SGs, SH_KT in {64, 128}):
 //   - All work-group SGs cooperatively dequant SH_KT keys of 4-bit K (first half) and V (second half) once into SLM
 //     (32 KB for KT=64, 64 KB for KT=128; zero redundant KV reads across all SHARED_RG rows; only 2 barriers/tile).
-//   - Non-pair layout (1 row x 8 Q heads x all 128 output dims per SG) keeps softmax and single-term bf16 P in
+//   - Non-pair layout (1 row x 8 Q heads x all 128 output dims per SG) keeps softmax and hi + lo bf16 P in
 //     registers with zero sm_m/sm_l/sm_p traffic, stepping 64-key sub-chunks in 256 GRF with zero spills.
 #define SH_NKA (SH_KT / 16u)
 #define SH_WG_SGS (DEC_SGS * SHARED_RG)
@@ -601,21 +600,26 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
       mnew.s7 = fmax(mx.s7, sub_group_reduce_max(tmax.s7));
       const float8 msafe = m_safe(mnew);
       if (t_sub > bstart) {
-        const float8 corr = native_exp2(mx - msafe);
+        const float8 corr = exp2(mx - msafe);
         lsum *= corr;
 #pragma unroll
         for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
       }
       float8 psum = (float8)(0.0f);
-      short8 pa[4];
-#define CV_H(r) pa[b].s##r = as_short(rne_bf16(p.s##r));
+      short8 pa[4], pl[4];
+#define CV_HL(r)                                                            \
+  {                                                                         \
+    const ushort hb = rne_bf16(p.s##r);                                     \
+    pa[b].s##r = as_short(hb);                                              \
+    pl[b].s##r = as_short(rne_bf16(p.s##r - bf16f(hb)));                    \
+  }
 #pragma unroll
       for (uint b = 0; b < 4u; ++b) {
-        const float8 p = native_exp2(sacc[b] - msafe);
+        const float8 p = exp2(sacc[b] - msafe);
         psum += p;
-        CV_H(0) CV_H(1) CV_H(2) CV_H(3) CV_H(4) CV_H(5) CV_H(6) CV_H(7)
+        CV_HL(0) CV_HL(1) CV_HL(2) CV_HL(3) CV_HL(4) CV_HL(5) CV_HL(6) CV_HL(7)
       }
-#undef CV_H
+#undef CV_HL
       float8 rsum;
       rsum.s0 = sub_group_reduce_add(psum.s0); rsum.s1 = sub_group_reduce_add(psum.s1);
       rsum.s2 = sub_group_reduce_add(psum.s2); rsum.s3 = sub_group_reduce_add(psum.s3);
@@ -631,6 +635,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
           for (uint dd = 0; dd < NDA; ++dd) {
             const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[sub_k + ks][dd][0][0]));
             o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
+            o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vmat, o[dd]);
           }
         }
       } else {
@@ -640,6 +645,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
           for (uint dd = 0; dd < NDA; ++dd) {
             const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[sub_k + ks][dd][0][0]));
             o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
+            o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vmat, o[dd]);
           }
         }
       }
@@ -827,10 +833,10 @@ __kernel void muse_attn_reduce_gate_q(__global const uint* restrict ctrl, __glob
   const size_t goff = ((size_t)m * Q_HEADS + h) * HD + lane * 4u;
   const ushort4 gv = vload4(0, g + goff);
   const ushort4 y = (ushort4)(
-      rne_bf16(rf(fast_sig(bf16f(gv.s0))) * rf(sum.s0 * inv)),
-      rne_bf16(rf(fast_sig(bf16f(gv.s1))) * rf(sum.s1 * inv)),
-      rne_bf16(rf(fast_sig(bf16f(gv.s2))) * rf(sum.s2 * inv)),
-      rne_bf16(rf(fast_sig(bf16f(gv.s3))) * rf(sum.s3 * inv)));
+      rne_bf16(rf(sigmoid_f(bf16f(gv.s0))) * rf(sum.s0 * inv)),
+      rne_bf16(rf(sigmoid_f(bf16f(gv.s1))) * rf(sum.s1 * inv)),
+      rne_bf16(rf(sigmoid_f(bf16f(gv.s2))) * rf(sum.s2 * inv)),
+      rne_bf16(rf(sigmoid_f(bf16f(gv.s3))) * rf(sum.s3 * inv)));
   const float am = fmax(fmax(fabs(bf16f(y.s0)), fabs(bf16f(y.s1))), fmax(fabs(bf16f(y.s2)), fabs(bf16f(y.s3))));
   const float sg_m = sub_group_reduce_max(am);
   if (lane == 0u) slm[h] = sg_m;
@@ -930,7 +936,7 @@ __kernel void muse_attn_reduce_gate_h2(__global const uint* restrict ctrl, __glo
     for (; b < nb; ++b) acc = fma(ap[(size_t)b * stride], hw[b], acc);
     o = acc * inv;
   }
-  const float y = rf(rf(fast_sig(bf16f(g[out_idx]))) * rf(o));
+  const float y = rf(rf(sigmoid_f(bf16f(g[out_idx]))) * rf(o));
   attn_out[out_idx] = rne_bf16(y);
   const float am = sub_group_reduce_max(fabs(y));
   if (lane == 0u) red[sg] = am;

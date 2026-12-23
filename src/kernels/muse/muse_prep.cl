@@ -94,7 +94,7 @@
 #if TP_WORLD == 2 && !OUT_I8 && !PART_BF16
 #define TP_MROWS 16u
 #define FOLD_G (HIDDEN / 256)
-#define DATA_WORDS (TP_MROWS * (HIDDEN / 2))
+#define DATA_WORDS (TP_MROWS * HIDDEN)
 #define J_CHUNKS (FOLD_G * TP_MROWS)
 #include "tp_wire.h"
 #include "tp_mail.h"
@@ -186,17 +186,14 @@ inline float lin_out(__global const float* part, uint ns, uint N, uint m, uint n
 #define VPT4_H ((HIDDEN + 4 * WG - 1) / (4 * WG))
 #define VPT4_I ((INTER + 4 * WG - 1) / (4 * WG))
 #define VPT4_Q ((Q_N + 4 * WG - 1) / (4 * WG))
-#define LOG2E_NEG (-1.4426950408889634f)
-inline float fast_sig(float x) { return native_recip(1.0f + native_exp2(x * LOG2E_NEG)); }
-inline uchar q_i8(float v, float inv_sq, int* s) {
-  const int c = (int)clamp(rint(v * inv_sq), -127.0f, 127.0f);
+inline uchar q_i8(float v, float sq, int* s) {
+  const int c = (int)clamp(rint(v / sq), -127.0f, 127.0f);
   *s += c;
   return (uchar)c;
 }
 #define QUANT_ROW_I8_V4(VPT4, v4_expr, n, xq_i8, xs, xsum, Mp)                          \
   do {                                                                                  \
     const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));                        \
-    const float inv_sq = 1.0f / sq;                                                     \
     if (l == 0u) (xs)[m] = sq;                                                          \
     const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();                \
     __global uint* restrict qout4 = (__global uint*)((xq_i8) + (size_t)m * (n));        \
@@ -205,10 +202,10 @@ inline uchar q_i8(float v, float inv_sq, int* s) {
       int s = 0;                                                                        \
       if (k < (n)) {                                                                    \
         const float4 v = (v4_expr);                                                     \
-        const uint p4 = (uint)q_i8(v.s0, inv_sq, &s) |                                  \
-                        ((uint)q_i8(v.s1, inv_sq, &s) << 8) |                           \
-                        ((uint)q_i8(v.s2, inv_sq, &s) << 16) |                          \
-                        ((uint)q_i8(v.s3, inv_sq, &s) << 24);                           \
+        const uint p4 = (uint)q_i8(v.s0, sq, &s) |                                      \
+                        ((uint)q_i8(v.s1, sq, &s) << 8) |                               \
+                        ((uint)q_i8(v.s2, sq, &s) << 16) |                              \
+                        ((uint)q_i8(v.s3, sq, &s) << 24);                               \
         qout4[k >> 2] = p4;                                                             \
       }                                                                                 \
       for (uint d = 16; d > 0; d >>= 1) s += intel_sub_group_shuffle_down(s, s, d);     \
@@ -500,101 +497,6 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
 #endif
 }
 
-#if WINDOW == 0 && PART_BF16
-// Global prefill attn_prep with fused per-head int8 Q quantization (writes Q_i8 [M][Q_HEADS][128] + Q_sc [M][Q_HEADS],
-// plus identical 4-bit K/V packing and gate copy; zero extra launches or VRAM).
-__attribute__((reqd_work_group_size(HD, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(32)))
-__kernel void muse_attn_prep_i8q(__global const uint* restrict ctrl, __global const PART_T* restrict part, uint ns,
-                                 __global uint* restrict kv_so, __global char* restrict q_i8,
-                                 __global float* restrict q_sc, __global uint* restrict kc,
-                                 __global uint* restrict vc, __global ushort* restrict g) {
-  __local float t[HD];
-  __local uint qc[HD];
-  const uint w = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
-  if (m >= min(ctrl[CTRL_NACT], (uint)M)) return;
-  const uint kv_stride = ctrl[CTRL_KV_STRIDE];
-  const uint pos = kv_stride ? ctrl[CTRL_ROW_POS + m] : (ctrl[CTRL_POS] + m);
-  const uint slot = kv_stride ? ctrl[CTRL_ROW_SLOT + m] : 0u;
-  if (w >= Q_HEADS + 2 * KV_HEADS) {
-    const uint n = Q_N + 2 * KV_N + (w - Q_HEADS - 2 * KV_HEADS) * HD + d;
-    g[(size_t)m * Q_N + n - Q_N - 2 * KV_N] = rne_bf16(lin_out(part, ns, QKVG_N, m, n));
-    return;
-  }
-  const bool is_q = w < Q_HEADS, is_k = !is_q && w < Q_HEADS + KV_HEADS;
-  const uint col = is_q ? w * HD : is_k ? Q_N + (w - Q_HEADS) * HD : Q_N + KV_N + (w - Q_HEADS - KV_HEADS) * HD;
-  float x = lin_out(part, ns, QKVG_N, m, col + d);
-  if (!(is_q || is_k)) {
-    t[d] = x;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  } else {
-    t[d] = x * x;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (d < 64u) t[d] += t[d + 64u];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (d < 32u) t[d] += t[d + 32u];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (get_sub_group_id() == 0) {
-      float r = t[d];
-      for (uint s = 16; s > 0; s >>= 1) r += intel_sub_group_shuffle_down(r, r, s);
-      if (d == 0) t[0] = r;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    const float rstd = 1.0f / sqrt(t[0] / (float)HD + RMS_EPS);
-    barrier(CLK_LOCAL_MEM_FENCE);
-    x = rf(x * rstd);
-    if (is_q) x = rf(x * QK_SCALE);
-    t[d] = x;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  if (is_q) {
-    const float sg_am = sub_group_reduce_max(fabs(x));
-    if (get_sub_group_local_id() == 0u) t[get_sub_group_id()] = sg_am;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    const float am = fmax(fmax(t[0], t[1]), fmax(t[2], t[3]));
-    const float sc = fmax(am * (1.0f / 127.0f), 0x1p-24f);
-    if (d == 0u) q_sc[(size_t)m * Q_HEADS + w] = sc;
-    q_i8[((size_t)m * Q_HEADS + w) * HD + d] = (char)clamp(rint(x / sc), -127.0f, 127.0f);
-    return;
-  }
-  const uint j = is_k ? (d % 64u) / 16u : d / 32u;
-  float lo = INFINITY, hi = -INFINITY;
-  for (uint e = 0; e < 32u; ++e) {
-    const uint dd = is_k ? (e < 16u ? 16u * j + e : 64u + 16u * j + e - 16u) : 32u * j + e;
-    lo = fmin(lo, t[dd]);
-    hi = fmax(hi, t[dd]);
-  }
-  float span = hi - lo;
-  if (!(span > 0.0f)) span = fabs(hi);
-  half hs, ho;
-  vstore_half_rte(fmax(span * (1.0f / 15.0f), 0x1p-24f), 0, &hs);
-  const float s = vload_half(0, &hs);
-  vstore_half_rte(lo / s, 0, &ho);
-  const float o = vload_half(0, &ho);
-  qc[d] = (uint)clamp(rint(x / s - o), 0.0f, 15.0f);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  const size_t row = (size_t)slot * kv_stride + pos;
-  const size_t kh = is_k ? (w - Q_HEADS) : (w - Q_HEADS - KV_HEADS);
-  if (d < 16u) {
-    const uint b = d * 8u;
-    const uint packed =
-        qc[b] | (qc[b + 1u] << 4) | (qc[b + 2u] << 8) | (qc[b + 3u] << 12) |
-        (qc[b + 4u] << 16) | (qc[b + 5u] << 20) | (qc[b + 6u] << 24) | (qc[b + 7u] << 28);
-    if (is_k)
-      kc[(row * KV_HEADS + kh) * 16u + d] = packed;
-    else
-      vc[(row * KV_HEADS + kh) * 16u + d] = packed;
-  }
-  if (is_k) {
-    if (d < 64u && (d & 15u) == 0u)
-      kv_so[(row * KV_HEADS + kh) * 8u + (d >> 4)] = (uint)as_ushort(hs) | ((uint)as_ushort(ho) << 16);
-  } else {
-    if ((d & 31u) == 0u)
-      kv_so[(row * KV_HEADS + kh) * 8u + 4u + (d >> 5)] = (uint)as_ushort(hs) | ((uint)as_ushort(ho) << 16);
-  }
-}
-#endif
-
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_gate_q(__global const ushort* restrict o, __global const ushort* restrict g,
@@ -617,7 +519,6 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_gate_q_tab(__global const ushort* restrict o, __global const ushort* restrict g,
                               __global const ushort* restrict sig_tab, __global char* restrict xq,
                               __global float* restrict xs, __global float* restrict xsum, uint Mp) {
-  (void)sig_tab;
   __local float tmp[16];
   __local int gsum[VPT4_Q * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
@@ -630,8 +531,8 @@ __kernel void muse_gate_q_tab(__global const ushort* restrict o, __global const 
     if (col < Q_N) {
       const ushort4 ov = vload4(0, orow + col);
       const ushort4 gv = vload4(0, grow + col);
-      y[i] = (float4)(rf(fast_sig(bf16f(gv.s0)) * bf16f(ov.s0)), rf(fast_sig(bf16f(gv.s1)) * bf16f(ov.s1)),
-                      rf(fast_sig(bf16f(gv.s2)) * bf16f(ov.s2)), rf(fast_sig(bf16f(gv.s3)) * bf16f(ov.s3)));
+      y[i] = (float4)(rf(bf16f(sig_tab[gv.s0]) * bf16f(ov.s0)), rf(bf16f(sig_tab[gv.s1]) * bf16f(ov.s1)),
+                      rf(bf16f(sig_tab[gv.s2]) * bf16f(ov.s2)), rf(bf16f(sig_tab[gv.s3]) * bf16f(ov.s3)));
       am = fmax(am, fmax(fmax(fabs(y[i].s0), fabs(y[i].s1)), fmax(fabs(y[i].s2), fabs(y[i].s3))));
     } else {
       y[i] = (float4)(0.0f);
@@ -778,64 +679,6 @@ __kernel void muse_post_add_q_tp(__global const ushort* restrict p0, __global co
   am = wg_max(am, tmp);
   QUANT_ROW_I8_V4(VPT4_H, a[i], HIDDEN, xq, xs, xsum, Mp);
 }
-// Group-32 int8 + fp16 scale variant of muse_post_add_q_tp (matches muse_pf_gemm_w4a8 OUT_G32_I8=1).
-__attribute__((reqd_work_group_size(WG, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(32)))
-__kernel void muse_post_add_q_tp_g32(__global const char* restrict p0, __global const char* restrict p1,
-                                     __global const float* restrict post, __global ushort* restrict h,
-                                     __global const float* restrict next, __global char* restrict xq,
-                                     __global float* restrict xs, __global float* restrict xsum, uint Mp) {
-  __local float tmp[16];
-  __local int gsum[VPT4_H * 16];
-  const uint m = get_group_id(1), l = get_local_id(0);
-  __global const char* restrict p0r = p0 + (size_t)m * HIDDEN;
-  __global const char* restrict p1r = p1 + (size_t)m * HIDDEN;
-  __global const half* restrict s0r = (__global const half*)(p0 + (size_t)Mp * HIDDEN) + (size_t)m * (HIDDEN / 32);
-  __global const half* restrict s1r = (__global const half*)(p1 + (size_t)Mp * HIDDEN) + (size_t)m * (HIDDEN / 32);
-  __global ushort* restrict hr = h + (size_t)m * HIDDEN;
-  float4 a[VPT4_H];
-  float ss = 0.0f;
-  for (uint i = 0; i < VPT4_H; ++i) {
-    const uint k = i * (4u * WG) + l * 4u;
-    if (k < HIDDEN) {
-      const char4 q0 = vload4(0, p0r + k);
-      const char4 q1 = vload4(0, p1r + k);
-      const float sc0 = (float)s0r[k >> 5];
-      const float sc1 = (float)s1r[k >> 5];
-      a[i] = (float4)(rf((float)q0.s0 * sc0 + (float)q1.s0 * sc1), rf((float)q0.s1 * sc0 + (float)q1.s1 * sc1),
-                      rf((float)q0.s2 * sc0 + (float)q1.s2 * sc1), rf((float)q0.s3 * sc0 + (float)q1.s3 * sc1));
-      ss += a[i].s0 * a[i].s0 + a[i].s1 * a[i].s1 + a[i].s2 * a[i].s2 + a[i].s3 * a[i].s3;
-    } else {
-      a[i] = (float4)(0.0f);
-    }
-  }
-  const float ra = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + POST_EPS);
-  ss = 0.0f;
-  for (uint i = 0; i < VPT4_H; ++i) {
-    const uint k = i * (4u * WG) + l * 4u;
-    if (k < HIDDEN) {
-      const ushort4 hv = vload4(0, hr + k);
-      const float4 pw = vload4(0, post + k);
-      a[i] = (float4)(rf(bf16f(hv.s0) + rf(a[i].s0 * ra * pw.s0)), rf(bf16f(hv.s1) + rf(a[i].s1 * ra * pw.s1)),
-                      rf(bf16f(hv.s2) + rf(a[i].s2 * ra * pw.s2)), rf(bf16f(hv.s3) + rf(a[i].s3 * ra * pw.s3)));
-      vstore4((ushort4)(rne_bf16(a[i].s0), rne_bf16(a[i].s1), rne_bf16(a[i].s2), rne_bf16(a[i].s3)), 0, hr + k);
-      ss += a[i].s0 * a[i].s0 + a[i].s1 * a[i].s1 + a[i].s2 * a[i].s2 + a[i].s3 * a[i].s3;
-    }
-  }
-  const float rh = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + RMS_EPS);
-  float am = 0.0f;
-  for (uint i = 0; i < VPT4_H; ++i) {
-    const uint k = i * (4u * WG) + l * 4u;
-    if (k < HIDDEN) {
-      const float4 nw = vload4(0, next + k);
-      a[i] = (float4)(rf(a[i].s0 * rh * nw.s0), rf(a[i].s1 * rh * nw.s1),
-                      rf(a[i].s2 * rh * nw.s2), rf(a[i].s3 * rh * nw.s3));
-      am = fmax(am, fmax(fmax(fabs(a[i].s0), fabs(a[i].s1)), fmax(fabs(a[i].s2), fabs(a[i].s3))));
-    }
-  }
-  am = wg_max(am, tmp);
-  QUANT_ROW_I8_V4(VPT4_H, a[i], HIDDEN, xq, xs, xsum, Mp);
-}
 #endif
 #else
 __kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __global const float* restrict post,
@@ -881,44 +724,6 @@ __kernel void muse_post_add_q_tp(__global const ushort* restrict p0, __global co
     if (k < HIDDEN) {
       const size_t at = (size_t)m * HIDDEN + k;
       a[i] = rf(bf16f(p0[at]) + bf16f(p1[at]));
-    } else {
-      a[i] = 0.0f;
-    }
-    ss += a[i] * a[i];
-  }
-  const float ra = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + POST_EPS);
-  ss = 0.0f;
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
-    if (k < HIDDEN) {
-      const size_t at = (size_t)m * HIDDEN + k;
-      a[i] = rf(bf16f(h[at]) + rf(a[i] * ra * post[k]));
-      h[at] = rne_bf16(a[i]);
-      ss += a[i] * a[i];
-    }
-  }
-  const float rh = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + RMS_EPS);
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
-    a[i] = k < HIDDEN ? rf(a[i] * rh * next[k]) : 0.0f;
-  }
-  QUANT_ROW(VPT_H, a, HIDDEN, xq + (size_t)m * HIDDEN);
-}
-__attribute__((reqd_work_group_size(WG, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(32)))
-__kernel void muse_post_add_q_tp_g32(__global const char* restrict p0, __global const char* restrict p1,
-                                     __global const float* restrict post, __global ushort* restrict h,
-                                     __global const float* restrict next, __global ushort* restrict xq, uint Mp) {
-  __local float tmp[WG];
-  const uint m = get_group_id(1), l = get_local_id(0);
-  __global const half* restrict s0r = (__global const half*)(p0 + (size_t)Mp * HIDDEN) + (size_t)m * (HIDDEN / 32);
-  __global const half* restrict s1r = (__global const half*)(p1 + (size_t)Mp * HIDDEN) + (size_t)m * (HIDDEN / 32);
-  float a[VPT_H], ss = 0.0f;
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
-    if (k < HIDDEN) {
-      const size_t at = (size_t)m * HIDDEN + k;
-      a[i] = rf((float)p0[at] * (float)s0r[k >> 5] + (float)p1[at] * (float)s1r[k >> 5]);
     } else {
       a[i] = 0.0f;
     }
@@ -989,70 +794,40 @@ __kernel void muse_post_a(__global const PART_T* restrict part, uint ns, __globa
 }
 
 #if TP_WORLD == 2 && !PART_BF16
-inline float wg128_sum(float v, __local float* s) {
-  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
-  for (uint d = 8; d > 0; d >>= 1) v += intel_sub_group_shuffle_down(v, v, d);
-  if (lane == 0) s[sg] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float r = 0.0f;
-  if (sg == 0) {
-    r = lane < 8u ? s[lane] : 0.0f;
-    for (uint d = 4; d > 0; d >>= 1) r += intel_sub_group_shuffle_down(r, r, d);
-  }
-  return r;
-}
-
-// Fused TP=2 decode/verify mailbox all-reduce + muse_post_a with bf16-packed pairs (two bf16s per 32-bit mailbox word:
-// 2x fewer P2P bytes and system-scope loads than fp32, cutting M=16 verify P2P from 44.3 MB to 22.1 MB). Both cards
-// round their own partial to bf16 before summing in fixed card-0 + card-1 order -> bitwise card 0 == card 1 and
-// bitwise Property R across M=1..16. One binary serves both ranks via `rank`.
-__attribute__((reqd_work_group_size(128, 1, 1)))
+// Fused TP=2 decode/verify exact fp32 P2P mailbox all-reduce + muse_post_a: each card exchanges full fp32 GEMV
+// partials, sums in fixed card-0 + card-1 order in fp32, and rounds to bf16 once (matching 1-card accumulation and
+// keeping card 0 == card 1 bitwise across M=1..16). One binary serves both ranks via `rank`.
+__attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void muse_post_a_tp(__global const float* restrict part, uint ns, __global uint* peer_land,
                              __global uint* land, __global uint* ctr, __global uint* state, uint spin_limit,
                              uint rank, __global ushort* restrict a_out, __global float* restrict ss_out) {
-  __local float s[8];
+  __local float s[16];
   __local uint s_n;
   const uint g = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
-  const uint k0 = g * 256u + 2u * lid;
+  const uint k = g * 256u + lid;
   const uint j = g * TP_MROWS + m;
   if (lid == 0u) s_n = tp_next(ctr, g, m);
   barrier(CLK_LOCAL_MEM_FENCE);
-  const size_t row = (size_t)(s_n & 1u) * DATA_WORDS + (size_t)m * (HIDDEN / 2);
-  ushort b0 = 0, b1 = 0;
-  if (k0 + 1u < HIDDEN) {
-    float loc0 = 0.0f, loc1 = 0.0f;
+  const size_t row = (size_t)(s_n & 1u) * DATA_WORDS + (size_t)m * HIDDEN;
+  float loc = 0.0f;
+  if (k < HIDDEN) {
     if (ns == 1u) {
-      const size_t off = (size_t)m * HIDDEN + k0;
-      loc0 = part[off];
-      loc1 = part[off + 1u];
+      loc = part[(size_t)m * HIDDEN + k];
     } else {
-      for (uint sl = 0; sl < ns; ++sl) {
-        const size_t off = ((size_t)sl * M + m) * HIDDEN + k0;
-        loc0 += part[off];
-        loc1 += part[off + 1u];
-      }
+      for (uint sl = 0; sl < ns; ++sl) loc += part[((size_t)sl * M + m) * HIDDEN + k];
     }
-    b0 = rne_bf16(loc0);
-    b1 = rne_bf16(loc1);
-    const uint p = (uint)b0 | ((uint)b1 << 16);
-    mail_put(peer_land + row + (k0 >> 1), as_float(p == ~0u ? 0x7fc07fc0u : p));
+    mail_put(peer_land + row + k, loc);
   }
-  float sq = 0.0f;
-  if (k0 + 1u < HIDDEN) {
-    const uint w = as_uint(mail_take(land, row + (k0 >> 1), state, spin_limit, j));
-    const float a0 = bf16f(b0), a1 = bf16f(b1);
-    const float r0 = bf16f((ushort)(w & 0xFFFFu)), r1 = bf16f((ushort)(w >> 16));
-    const float s0 = (rank == 0u) ? ((0.0f + a0) + r0) : ((0.0f + r0) + a0);
-    const float s1 = (rank == 0u) ? ((0.0f + a1) + r1) : ((0.0f + r1) + a1);
-    const ushort o0 = rne_bf16(s0), o1 = rne_bf16(s1);
-    const size_t out_off = (size_t)m * HIDDEN + k0;
-    a_out[out_off] = o0;
-    a_out[out_off + 1u] = o1;
-    const float f0 = bf16f(o0), f1 = bf16f(o1);
-    sq = f0 * f0 + f1 * f1;
+  float a = 0.0f;
+  if (k < HIDDEN) {
+    const float rem = mail_take(land, row + k, state, spin_limit, j);
+    const float sum = (rank == 0u) ? ((0.0f + loc) + rem) : ((0.0f + rem) + loc);
+    const ushort ob = rne_bf16(sum);
+    a_out[(size_t)m * HIDDEN + k] = ob;
+    a = bf16f(ob);
   }
-  const float sum_sq = wg128_sum(sq, s);
+  const float sum_sq = wg256_sum(a * a, s);
   if (lid == 0u) ss_out[(size_t)m * get_num_groups(0) + g] = sum_sq;
 }
 #endif
@@ -1236,10 +1011,10 @@ __kernel void muse_swiglu_q_sg(__global const PART_T* restrict part, __global us
       const float g0 = rf(gv.s0), g1 = rf(gv.s1), g2 = rf(gv.s2), g3 = rf(gv.s3);
       const float u0 = rf(uv.s0), u1 = rf(uv.s1), u2 = rf(uv.s2), u3 = rf(uv.s3);
 #endif
-      const ushort y0 = rne_bf16(g0 * native_recip(1.0f + native_exp2(g0 * (-1.4426950408889634f))) * u0);
-      const ushort y1 = rne_bf16(g1 * native_recip(1.0f + native_exp2(g1 * (-1.4426950408889634f))) * u1);
-      const ushort y2 = rne_bf16(g2 * native_recip(1.0f + native_exp2(g2 * (-1.4426950408889634f))) * u2);
-      const ushort y3 = rne_bf16(g3 * native_recip(1.0f + native_exp2(g3 * (-1.4426950408889634f))) * u3);
+      const ushort y0 = rne_bf16(g0 * sigmoid_f(g0) * u0);
+      const ushort y1 = rne_bf16(g1 * sigmoid_f(g1) * u1);
+      const ushort y2 = rne_bf16(g2 * sigmoid_f(g2) * u2);
+      const ushort y3 = rne_bf16(g3 * sigmoid_f(g3) * u3);
       y[i] = (ushort4)(y0, y1, y2, y3);
       am = fmax(am, fmax(fmax(fabs(bf16f(y0)), fabs(bf16f(y1))), fmax(fabs(bf16f(y2)), fabs(bf16f(y3)))));
     } else {
@@ -1297,7 +1072,6 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_swiglu_q_tab(__global const PART_T* restrict part, __global const float* restrict silu_tab,
                                 __global char* restrict xq, __global float* restrict xs,
                                 __global float* restrict xsum, uint Mp) {
-  (void)silu_tab;
   __local float tmp[16];
   __local int gsum[VPT4_I * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
@@ -1310,11 +1084,10 @@ __kernel void muse_swiglu_q_tab(__global const PART_T* restrict part, __global c
     if (k < INTER) {
       const ushort4 gv = vload4(0, gt_r + k);
       const ushort4 uv = vload4(0, up_r + k);
-      const float g0 = bf16f(gv.s0), g1 = bf16f(gv.s1), g2 = bf16f(gv.s2), g3 = bf16f(gv.s3);
-      const ushort y0 = rne_bf16(g0 * fast_sig(g0) * bf16f(uv.s0));
-      const ushort y1 = rne_bf16(g1 * fast_sig(g1) * bf16f(uv.s1));
-      const ushort y2 = rne_bf16(g2 * fast_sig(g2) * bf16f(uv.s2));
-      const ushort y3 = rne_bf16(g3 * fast_sig(g3) * bf16f(uv.s3));
+      const ushort y0 = rne_bf16(silu_tab[gv.s0] * bf16f(uv.s0));
+      const ushort y1 = rne_bf16(silu_tab[gv.s1] * bf16f(uv.s1));
+      const ushort y2 = rne_bf16(silu_tab[gv.s2] * bf16f(uv.s2));
+      const ushort y3 = rne_bf16(silu_tab[gv.s3] * bf16f(uv.s3));
       y[i] = (ushort4)(y0, y1, y2, y3);
       am = fmax(am, fmax(fmax(fabs(bf16f(y0)), fabs(bf16f(y1))), fmax(fabs(bf16f(y2)), fabs(bf16f(y3)))));
     } else {
@@ -1462,63 +1235,6 @@ __kernel void muse_kv_widen(__global const uint* restrict kc, __global const uin
 #pragma unroll
   for (uint i = 0; i < 8u; ++i) vo8[i] = rne_bf16(((float)((vw >> (4u * i)) & 0xFu) + vo) * vs);
   vstore8(vload8(0, vo8), 0, wv + base * HD + l * 8u);
-}
-
-// One-pass widen of packed 4-bit global K -> int8 [depth][KV_HEADS][128] + coalesced scale [KV_HEADS][ksc_stride]
-// (half the K footprint/bandwidth, feeding i8 x i8 k32 Q*K^T) and packed 4-bit V -> bf16 [depth][KV_HEADS][128].
-__attribute__((reqd_work_group_size(256, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void muse_kv_widen_i8k(__global const uint* restrict kc, __global const uint* restrict vc,
-                                __global const uint* restrict kv_so, __global uint2* restrict wk_i8,
-                                __global float* restrict wk_sc, __global uint4* restrict wv,
-                                uint depth, uint ksc_stride) {
-  __local float sm_sc[16];
-  const uint sg = get_sub_group_id(), l = get_sub_group_local_id();
-  const uint row0 = get_group_id(0) * 16u;
-  const uint row = row0 + sg;
-  const uint j = get_group_id(1);
-  if (row < depth) {
-    const size_t base = (size_t)row * KV_HEADS + j;
-    const uint kw = kc[base * 16u + l];
-    const uint kso = kv_so[base * 8u + ((l >> 1) & 3u)];
-    const float ks = (float)as_half((ushort)(kso & 0xFFFFu)), ko = (float)as_half((ushort)(kso >> 16));
-    float kf[8];
-    float am = 0.0f;
-#pragma unroll
-    for (uint i = 0; i < 8u; ++i) {
-      kf[i] = ((float)((kw >> (4u * i)) & 0xFu) + ko) * ks;
-      am = fmax(am, fabs(kf[i]));
-    }
-    const float sc = fmax(sub_group_reduce_max(am) * (1.0f / 127.0f), 0x1p-24f);
-    const float inv = 1.0f / sc;
-    if (l == 0u) sm_sc[sg] = sc;
-    char8 ki8 = (char8)((char)clamp(rint(kf[0] * inv), -127.0f, 127.0f),
-                        (char)clamp(rint(kf[1] * inv), -127.0f, 127.0f),
-                        (char)clamp(rint(kf[2] * inv), -127.0f, 127.0f),
-                        (char)clamp(rint(kf[3] * inv), -127.0f, 127.0f),
-                        (char)clamp(rint(kf[4] * inv), -127.0f, 127.0f),
-                        (char)clamp(rint(kf[5] * inv), -127.0f, 127.0f),
-                        (char)clamp(rint(kf[6] * inv), -127.0f, 127.0f),
-                        (char)clamp(rint(kf[7] * inv), -127.0f, 127.0f));
-    wk_i8[base * 16u + l] = as_uint2(ki8);
-
-    const uint vw = vc[base * 16u + l];
-    const uint vso = kv_so[base * 8u + 4u + (l >> 2)];
-    const float vs = (float)as_half((ushort)(vso & 0xFFFFu)), vo = (float)as_half((ushort)(vso >> 16));
-    ushort8 vo8 = (ushort8)(rne_bf16(((float)((vw >> 0u) & 0xFu) + vo) * vs),
-                            rne_bf16(((float)((vw >> 4u) & 0xFu) + vo) * vs),
-                            rne_bf16(((float)((vw >> 8u) & 0xFu) + vo) * vs),
-                            rne_bf16(((float)((vw >> 12u) & 0xFu) + vo) * vs),
-                            rne_bf16(((float)((vw >> 16u) & 0xFu) + vo) * vs),
-                            rne_bf16(((float)((vw >> 20u) & 0xFu) + vo) * vs),
-                            rne_bf16(((float)((vw >> 24u) & 0xFu) + vo) * vs),
-                            rne_bf16(((float)((vw >> 28u) & 0xFu) + vo) * vs));
-    wv[base * 16u + l] = as_uint4(vo8);
-  } else if (l == 0u) {
-    sm_sc[sg] = 0.0f;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg == 0u && row0 + l < ksc_stride) wk_sc[(size_t)j * ksc_stride + row0 + l] = sm_sc[l];
 }
 #endif
 #endif

@@ -271,6 +271,54 @@ int main() {
       std::printf("  reduce_gate+quant %s pos %u: %zu one step apart, %zu further\n", c.sliding ? "sliding" : "global",
                   c.pos, gdiff, gfar);
       if (gfar || gdiff > (QH * HD) / 100) ++bad;
+
+      // Also verify the runtime's fused sliding (muse_attn_reduce_gate_q) and global (muse_attn_reduce_gate_h2 +
+      // muse_quant_row) paths match exact sigmoid_f within the same bound.
+      l0::Mem d_xq2(ctx, l0::MemKind::Device, QH * HD * 2), d_am2(ctx, l0::MemKind::Device, 2 * QH * 4);
+      l0::CmdList gl2 = l0::CmdList::regular(ctx);
+      if (c.sliding) {
+        l0::Kernel rgq = mod.kernel("muse_attn_reduce_gate_q");
+        rgq.group_size(QH * 32u);
+        rgq.arg_ptr(0, d_ctrl.ptr());
+        rgq.arg_ptr(1, d_acc.ptr());
+        rgq.arg_ptr(2, d_ms.ptr());
+        rgq.arg_ptr(3, d_g.ptr());
+        rgq.arg_ptr(4, d_xq2.ptr());
+        gl2.launch(rgq, 1, 1);
+      } else {
+        l0::Kernel rgh2 = mod.kernel("muse_attn_reduce_gate_h2");
+        rgh2.group_size(64);
+        rgh2.arg_ptr(0, d_ctrl.ptr());
+        rgh2.arg_ptr(1, d_acc.ptr());
+        rgh2.arg_ptr(2, d_ms.ptr());
+        rgh2.arg_ptr(3, d_g.ptr());
+        rgh2.arg_ptr(4, d_out.ptr());
+        rgh2.arg_ptr(5, d_am2.ptr());
+        l0::Kernel qr2 = pmod.kernel("muse_quant_row");
+        qr2.group_size(256);
+        qr2.arg_ptr(0, d_out.ptr());
+        qr2.arg_ptr(1, d_am2.ptr());
+        qr2.arg(2, 2u * QH);
+        qr2.arg(3, QH * HD);
+        qr2.arg_ptr(4, d_xq2.ptr());
+        gl2.launch(rgh2, 2u * QH, 1);
+        gl2.launch(qr2, QH * HD / 256, 1);
+      }
+      gl2.close();
+      q.execute(gl2, &fence);
+      fence.wait();
+      std::vector<uint16_t> got_q2(QH * HD);
+      imm.copy(got_q2.data(), d_xq2.ptr(), got_q2.size() * 2);
+      size_t gdiff2 = 0, gfar2 = 0;
+      for (uint32_t i = 0; i < QH * HD; ++i) {
+        const float d = std::fabs(common::bf16_to_f32(got_q2[i]) - common::bf16_to_f32(want_q[i]));
+        gdiff2 += d != 0;
+        gfar2 += d > step;
+      }
+      std::printf("  %s %s pos %u: %zu one step apart, %zu further\n",
+                  c.sliding ? "reduce_gate_q" : "reduce_gate_h2+quant", c.sliding ? "sliding" : "global", c.pos, gdiff2,
+                  gfar2);
+      if (gfar2 || gdiff2 > (QH * HD) / 100) ++bad;
     }
   }
 
@@ -500,152 +548,12 @@ int main() {
     for (size_t i = 0; i < href.size(); ++i) {
       const float r = common::bf16_to_f32(href[i]), g = common::bf16_to_f32(hsh[i]);
       const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(double(r)), 0x1p-8)) - 7);
-      // Single-term bf16 P (muse_attn_decode_shared) vs hi+lo bf16 P (muse_attn_decode) can differ by up to ~5e-5
-      // on cancelling near-zero sums; allow max(1 bf16 ulp, 1e-4).
-      if (std::fabs(double(g) - double(r)) > std::max(ulp, 1e-4) && sh_bad++ < 5)
+      if (std::fabs(double(g) - double(r)) > ulp && sh_bad++ < 5)
         std::fprintf(stderr, "shared global M=%u qh=%u pos %u idx %zu: shared %.6g, base %.6g\n", M, qh, POS, i, g, r);
     }
-    std::printf("shared global M=%u qh=%u pos %u (RG=%u, TGT=%u): %zu of %zu outside tol\n", M, qh, POS, RG, TGT,
-                sh_bad, href.size());
+    std::printf("shared global M=%u qh=%u pos %u (RG=%u, TGT=%u): %zu of %zu outside one bf16 ulp\n", M, qh, POS, RG,
+                TGT, sh_bad, href.size());
     bad += sh_bad;
-  }
-
-  // Global prefill INT8 Q*K^T (KT=128, I8_QK=1): non-split and split-K (KT=128, span aligned to 128) against exact
-  // BF16 muse_pf_attn_Q32KV2_F at pos=4096, C=64.
-  {
-    constexpr uint32_t POS = 4096, C = 64, DEPTH = POS + C, KSC_S = (DEPTH + 127u) & ~127u;
-    std::vector<uint16_t> q_bf(size_t(C) * QH * HD);
-    std::vector<int8_t> q_i8(size_t(C) * QH * HD);
-    std::vector<float> q_sc(size_t(C) * QH);
-    for (uint32_t r = 0; r < C; ++r) {
-      for (uint32_t h = 0; h < QH; ++h) {
-        float tmp[HD], am = 0.0f;
-        for (uint32_t d = 0; d < HD; ++d) {
-          const uint16_t b = common::f32_to_bf16(4.0f * nd(rng));
-          q_bf[(size_t(r) * QH + h) * HD + d] = b;
-          tmp[d] = common::bf16_to_f32(b);
-          am = std::max(am, std::fabs(tmp[d]));
-        }
-        const float sc = std::max(am / 127.0f, 0x1p-24f);
-        q_sc[size_t(r) * QH + h] = sc;
-        for (uint32_t d = 0; d < HD; ++d)
-          q_i8[(size_t(r) * QH + h) * HD + d] = int8_t(std::clamp(std::nearbyint(tmp[d] / sc), -127.0f, 127.0f));
-      }
-    }
-    std::vector<uint16_t> k_bf(size_t(DEPTH) * KVH * HD), v_bf(size_t(DEPTH) * KVH * HD);
-    std::vector<int8_t> k_i8(size_t(DEPTH) * KVH * HD);
-    std::vector<float> k_sc(size_t(KVH) * KSC_S, 0.0f);
-    for (uint32_t t = 0; t < DEPTH; ++t) {
-      for (uint32_t j = 0; j < KVH; ++j) {
-        float tmp[HD], am = 0.0f;
-        for (uint32_t d = 0; d < HD; ++d) {
-          const uint16_t kb = common::f32_to_bf16(nd(rng)), vb = common::f32_to_bf16(nd(rng));
-          k_bf[(size_t(t) * KVH + j) * HD + d] = kb;
-          v_bf[(size_t(t) * KVH + j) * HD + d] = vb;
-          tmp[d] = common::bf16_to_f32(kb);
-          am = std::max(am, std::fabs(tmp[d]));
-        }
-        const float sc = std::max(am / 127.0f, 0x1p-24f);
-        k_sc[size_t(j) * KSC_S + t] = sc;
-        for (uint32_t d = 0; d < HD; ++d)
-          k_i8[(size_t(t) * KVH + j) * HD + d] = int8_t(std::clamp(std::nearbyint(tmp[d] / sc), -127.0f, 127.0f));
-      }
-    }
-    l0::Mem d_qbf(ctx, l0::MemKind::Device, q_bf.size() * 2), d_qi8(ctx, l0::MemKind::Device, q_i8.size()),
-        d_qsc(ctx, l0::MemKind::Device, q_sc.size() * 4), d_kbf(ctx, l0::MemKind::Device, k_bf.size() * 2),
-        d_ki8(ctx, l0::MemKind::Device, k_i8.size()), d_ksc(ctx, l0::MemKind::Device, k_sc.size() * 4),
-        d_vbf(ctx, l0::MemKind::Device, v_bf.size() * 2), d_obf(ctx, l0::MemKind::Device, q_bf.size() * 2),
-        d_ofast(ctx, l0::MemKind::Device, q_bf.size() * 2), d_ospl(ctx, l0::MemKind::Device, q_bf.size() * 2),
-        d_part(ctx, l0::MemKind::Device, size_t(8) * C * QH * HD * 4 + (1u << 20));
-    imm.copy(d_qbf.ptr(), q_bf.data(), q_bf.size() * 2);
-    imm.copy(d_qi8.ptr(), q_i8.data(), q_i8.size());
-    imm.copy(d_qsc.ptr(), q_sc.data(), q_sc.size() * 4);
-    imm.copy(d_kbf.ptr(), k_bf.data(), k_bf.size() * 2);
-    imm.copy(d_ki8.ptr(), k_i8.data(), k_i8.size());
-    imm.copy(d_ksc.ptr(), k_sc.data(), k_sc.size() * 4);
-    imm.copy(d_vbf.ptr(), v_bf.data(), v_bf.size() * 2);
-    l0::Module m_bf(ctx, kernels::path("muse_pf_attn_Q32KV2_F"));
-    l0::Module m_fast(ctx, kernels::path("muse_pf_attn_Q32KV2_F_FAST"));
-    l0::Module m_spl(ctx, kernels::path("muse_pf_attn_Q32KV2_F_FAST_SPLIT"));
-    l0::CmdList L = l0::CmdList::regular(ctx);
-    {
-      l0::Kernel k = m_bf.kernel("muse_pf_flash_attn");
-      k.group_size(64);
-      k.arg_ptr(0, d_qbf.ptr());
-      k.arg_ptr(1, d_kbf.ptr());
-      k.arg_ptr(2, d_vbf.ptr());
-      k.arg_ptr(3, d_obf.ptr());
-      k.arg(4, POS);
-      k.arg(5, C);
-      L.launch(k, (C + 1) / 2, KVH, 1);
-    }
-    {
-      l0::Kernel k = m_fast.kernel("muse_pf_flash_attn");
-      k.group_size(64);
-      k.arg_ptr(0, d_qi8.ptr());
-      k.arg_ptr(1, d_qsc.ptr());
-      k.arg_ptr(2, d_ki8.ptr());
-      k.arg_ptr(3, d_ksc.ptr());
-      k.arg_ptr(4, d_vbf.ptr());
-      k.arg_ptr(5, d_ofast.ptr());
-      k.arg(6, POS);
-      k.arg(7, C);
-      k.arg(8, KSC_S);
-      L.launch(k, (C + 1) / 2, KVH, 1);
-    }
-    const uint32_t span = ((DEPTH + 3u) / 4u + 127u) / 128u * 128u;
-    const uint32_t nsp = (DEPTH + span - 1u) / span;
-    const size_t ml_off = (size_t(nsp) * C * QH * HD * 4 + 255u) & ~size_t(255u);
-    void* ml_ptr = static_cast<char*>(d_part.ptr()) + ml_off;
-    {
-      l0::Kernel k = m_spl.kernel("muse_pf_flash_attn");
-      k.group_size(64);
-      k.arg_ptr(0, d_qi8.ptr());
-      k.arg_ptr(1, d_qsc.ptr());
-      k.arg_ptr(2, d_ki8.ptr());
-      k.arg_ptr(3, d_ksc.ptr());
-      k.arg_ptr(4, d_vbf.ptr());
-      k.arg_ptr(5, d_part.ptr());
-      k.arg_ptr(6, ml_ptr);
-      k.arg(7, POS);
-      k.arg(8, C);
-      k.arg(9, span);
-      k.arg(10, KSC_S);
-      L.launch(k, (C + 1) / 2, KVH, nsp);
-      l0::Kernel mg = m_spl.kernel("muse_pf_attn_merge");
-      mg.group_size(HD);
-      mg.arg_ptr(0, d_part.ptr());
-      mg.arg_ptr(1, ml_ptr);
-      mg.arg_ptr(2, d_ospl.ptr());
-      mg.arg(3, POS);
-      mg.arg(4, C);
-      mg.arg(5, nsp);
-      mg.arg(6, span);
-      L.launch(mg, QH, C, 1);
-    }
-    L.close();
-    q.execute(L, &fence);
-    fence.wait();
-    std::vector<uint16_t> hbf(q_bf.size()), hfast(q_bf.size()), hspl(q_bf.size());
-    imm.copy(hbf.data(), d_obf.ptr(), hbf.size() * 2);
-    imm.copy(hfast.data(), d_ofast.ptr(), hfast.size() * 2);
-    imm.copy(hspl.data(), d_ospl.ptr(), hspl.size() * 2);
-    auto cos_bf = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
-      double dot = 0, na = 0, nb = 0;
-      for (size_t i = 0; i < a.size(); ++i) {
-        const double x = common::bf16_to_f32(a[i]), y = common::bf16_to_f32(b[i]);
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-      }
-      return dot / std::sqrt(na * nb);
-    };
-    const double c_fast = cos_bf(hfast, hbf), c_spl = cos_bf(hspl, hbf), c_eq = cos_bf(hspl, hfast);
-    std::printf("prefill global I8_QK pos %u C=%u: fast/bf16=%.6f split/bf16=%.6f split/fast=%.6f\n", POS, C, c_fast,
-                c_spl, c_eq);
-    CHECK(c_fast > 0.999);
-    CHECK(c_spl > 0.999);
-    CHECK(c_eq > 0.9999);
   }
 
   CHECK_EQ(bad, size_t(0));

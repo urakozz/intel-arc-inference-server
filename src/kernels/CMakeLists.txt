@@ -1749,20 +1749,8 @@ add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_D
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 EXP2=1 Q_REG=1 PIPE_QK=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=128 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192 PV_ONE=1 FAST_EXP=1 Q_REG=1
-                         PIPE_QK=1 PIPE_PV=1
-                 OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(muse_pf_attn_Q32KV2_F_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=128 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
-                         PIPE_QK=1 PIPE_PV=1 I8_QK=1
-                 OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F_SPLIT SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 EXP2=1 Q_REG=1 PIPE_QK=1 SPLIT=1
-                 OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(muse_pf_attn_Q32KV2_F_FAST_SPLIT SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=128 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
-                         PIPE_QK=1 PIPE_PV=1 I8_QK=1 SPLIT=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_gemm_fq4_A8_B1_S4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm.cl
                  DEFINES NA=8 NB=1 SN=4 PFD=2 OPTIONS -cl-intel-256-GRF-per-thread)
@@ -1887,20 +1875,8 @@ add_ocloc_kernel(muse_pf_attn_Q16KV1_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_D
 add_ocloc_kernel(muse_pf_attn_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=2 Q_HEADS=16 KV_HEADS=1 PF_C=4096 WINDOW=0 RING=0 EXP2=1 Q_REG=1 PIPE_QK=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(muse_pf_attn_Q16KV1_W2048_R8192_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=128 RPW=2 Q_HEADS=16 KV_HEADS=1 PF_C=4096 WINDOW=2048 RING=8192 PV_ONE=1 FAST_EXP=1 Q_REG=1
-                         PIPE_QK=1 PIPE_PV=1
-                 OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(muse_pf_attn_Q16KV1_F_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=128 RPW=2 Q_HEADS=16 KV_HEADS=1 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
-                         PIPE_QK=1 PIPE_PV=1 I8_QK=1
-                 OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_attn_Q16KV1_F_SPLIT SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=2 Q_HEADS=16 KV_HEADS=1 PF_C=4096 WINDOW=0 RING=0 EXP2=1 Q_REG=1 PIPE_QK=1 SPLIT=1
-                 OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(muse_pf_attn_Q16KV1_F_FAST_SPLIT SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=128 RPW=2 Q_HEADS=16 KV_HEADS=1 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
-                         PIPE_QK=1 PIPE_PV=1 I8_QK=1 SPLIT=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 foreach(_b 0 101024)
   add_ocloc_kernel(muse_tp_argmax_B${_b} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl
@@ -1913,8 +1889,6 @@ foreach(_b 0 101024)
   list(APPEND _muse_tp_kernels kernel_muse_tp_argmax_B${_b} kernel_muse_tp_argmax_W16_B${_b}
        kernel_muse_df_topk_B${_b})
 endforeach()
-add_ocloc_kernel(muse_pf_gemm_w4a8_RG8_G32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm_w4a8.cl
-                 DEFINES RASTER_G=8 OUT_G32_I8=1 OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_df_embed_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_df_embed.cl
                  DEFINES H=6656 CTRL_CUR=32 TP_WORLD=2)
 add_ocloc_kernel(muse_df_prep_M16_TP SOURCE ${DF_DIR}/df_prep.cl
@@ -1930,11 +1904,9 @@ add_ocloc_kernel(muse_df_attn_reduce_M16_TP SOURCE ${DF_DIR}/df_attn_rows.cl
 add_ocloc_kernel(muse_df_proj_wide_TP SOURCE ${DF_DIR}/df_proj_wide.cl
                  DEFINES H=6656 WG=256 EPS=1e-05f NKV=4 HD=128 RING=2048 ROPE_INV=1)
 list(APPEND _muse_tp_kernels kernel_muse_prep_M4096_W2048_R8192_TP kernel_muse_prep_M4096_W0_TP
-     kernel_muse_prep_M4096_I8_TP kernel_muse_pf_gemm_w4a8_RG8_G32 kernel_muse_pf_attn_Q16KV1_W2048_R8192
-     kernel_muse_pf_attn_Q16KV1_F kernel_muse_pf_attn_Q16KV1_W2048_R8192_FAST kernel_muse_pf_attn_Q16KV1_F_FAST
-     kernel_muse_pf_attn_Q16KV1_F_SPLIT kernel_muse_pf_attn_Q16KV1_F_FAST_SPLIT kernel_muse_df_embed_TP
-     kernel_muse_df_prep_M16_TP kernel_muse_df_attn_part_M16_TP kernel_muse_df_attn_reduce_M16_TP
-     kernel_muse_df_proj_wide_TP)
+     kernel_muse_prep_M4096_I8_TP kernel_muse_pf_attn_Q16KV1_W2048_R8192 kernel_muse_pf_attn_Q16KV1_F
+     kernel_muse_pf_attn_Q16KV1_F_SPLIT kernel_muse_df_embed_TP kernel_muse_df_prep_M16_TP
+     kernel_muse_df_attn_part_M16_TP kernel_muse_df_attn_reduce_M16_TP kernel_muse_df_proj_wide_TP)
 set(B70_MUSE_TP_KERNELS ${_muse_tp_kernels} CACHE INTERNAL "Muse Glimmer 1.5 TP=2 device binaries")
 
 # ==== Kolibri-1 prefill ==== (begin) ====

@@ -27,7 +27,7 @@
 //     every sandwich post-norm so both cards hold bit-identical residuals; vocab-sharded tp_argmax merged on host.
 //   - Prompt pass (prefill): 2 chunks in flight over dual per-card lanes with BCS copy-engine P2P DMA + SyncEventPool
 //     events hiding o_proj / down_proj transfers behind the paired chunk's compute, plus prefix-cache hooks.
-//   - DFlash 2 drafter: TP-sharded 5-layer body (Q=16, KV=4, inter=9984/card) with parallel bf16-packed P2P mailbox
+//   - DFlash 2 drafter: TP-sharded 5-layer body (Q=16, KV=4, inter=9984/card) with parallel fp32 P2P mailbox
 //     all-reduce and GPU top-16 merge -> df_select in one submit.
 namespace runtime::muse {
 

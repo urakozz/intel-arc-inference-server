@@ -13,9 +13,9 @@
 // PAIR GQA-16 head folding (RB = 2, 2 SGs per row): each pair of sub-groups (k = 0, 1) owns ALL 16 query heads (two
 // 8-row BF16 DPAS blocks) of ONE query row, splitting the 128 output dims 64 + 64 (O = 8 float8 = 64 GRF/SG -> zero
 // spills). In Q*K^T, SG k scores its HKA = KT / 32 key atoms for both head-halves (batched K loads under PIPE_QK=1),
-// holding Q in registers (Q_REG=1); in P*V, SG k reads V for its 64 dims and multiplies both head-halves (batched V
-// loads under PIPE_PV=1, single bf16 P under PV_ONE=1 or hi + lo bf16 P under PV_ONE=0). Row blocks dispatch
-// heavy-first to eliminate causal-triangle tail waves.
+// holding Q in registers (Q_REG=1); in P*V, SG k reads V for its 64 dims and multiplies both head-halves using
+// exact hi + lo bf16 P (~15-bit accuracy, within 1 bf16 ulp of fp64). Row blocks dispatch heavy-first to eliminate
+// causal-triangle tail waves.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #ifndef KT
@@ -49,12 +49,6 @@
 #if SPLIT && SLIDING
 #error "muse_pf_attn: SPLIT=1 is for global layers only (WINDOW 0)"
 #endif
-#ifndef PV_ONE
-#define PV_ONE 0
-#endif
-#ifndef FAST_EXP
-#define FAST_EXP 0
-#endif
 #ifndef EXP2
 #define EXP2 0
 #endif
@@ -63,15 +57,6 @@
 #endif
 #ifndef PIPE_QK
 #define PIPE_QK 0
-#endif
-#ifndef PIPE_PV
-#define PIPE_PV 0
-#endif
-#ifndef I8_QK
-#define I8_QK 0
-#endif
-#if I8_QK && SLIDING
-#error "muse_pf_attn: I8_QK=1 is for global layers only (WINDOW 0)"
 #endif
 #define GQA 16
 #define SG 16
@@ -82,10 +67,7 @@
 #define HKA (NKA / 2)                                  /* 2 or 4 key atoms per SG */
 #define SGS (2 * RPW)                                  /* 2 SGs per row x RPW rows */
 #define SSCALE 0.08838834764831845f                    /* 1 / sqrt(128) */
-#if FAST_EXP
-#define SSCALE_E (SSCALE * 1.4426950408889634f)        /* (1 / sqrt(128)) * log2(e) */
-#define PF_EXP(x) native_exp2(x)
-#elif EXP2
+#if EXP2
 #define SSCALE_E (SSCALE * 1.4426950408889634f)        /* exact IEEE exp2 in log2 domain */
 #define PF_EXP(x) exp2(x)
 #else
@@ -100,13 +82,7 @@ inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (fl
 
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void muse_pf_flash_attn(
-#if I8_QK
-                                 __global const ushort* restrict Q, __global const float* restrict Q_sc,
-                                 __global const uint* restrict Kc, __global const float* restrict K_sc,
-#else
-                                 __global const ushort* restrict Q, __global const ushort* restrict Kc,
-#endif
+__kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global const ushort* restrict Kc,
                                  __global const ushort* restrict Vc,
 #if SPLIT
                                  __global float* restrict Op, __global float* restrict ML,
@@ -114,21 +90,14 @@ __kernel void muse_pf_flash_attn(
 #else
                                  __global ushort* restrict out, uint pos, uint C
 #endif
-#if I8_QK
-                                 , uint ksc_stride
-#endif
 ) {
-  // SLM per pair (KT=64 PV_ONE=0 or KT=128 PV_ONE=1 -> 8.75 KB total, fits 8 WGs/Xe-core at 32/32 thread slots):
+  // SLM per pair (KT=64 -> 8.75 KB total, fits 8 WGs/Xe-core at 32/32 thread slots):
   // sm_m: per-SG local tile max [pair][k][rb][8]
   // sm_l: per-SG local row psum [pair][k][rb][8]
-  // sm_p: bf16 P [pair][ka][rb][64 u32] (or hi/lo under PV_ONE=0) for block_write4 / block_read4
+  // sm_p: hi + lo bf16 P [pair][ka][rb][2][64 u32] for block_write4 / block_read4
   __local float sm_m[RPW][2][2][8];
   __local float sm_l[RPW][2][2][8];
-#if PV_ONE
-  __local uint sm_p[RPW][NKA][2][64];
-#else
   __local uint sm_p[RPW][NKA][2][2][64];
-#endif
 
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
   const uint p = s >> 1, k = s & 1u;
@@ -147,17 +116,8 @@ __kernel void muse_pf_flash_attn(
   const uint depth = pos + C;
   const uint p0 = pos + row_safe;
   const int kv_w = KV_HEADS * HD * 2, kv_p = KV_HEADS * HD * 2;
-#if I8_QK
-  const int q_w = HD, q_h = GQA, q_p = HD;
-  const int k_w = KV_HEADS * HD, k_p = k_w;
-  __global const ushort* restrict Q_row = Q + ((size_t)row_safe * Q_HEADS + h0) * (HD / 2);
-  __global const float* restrict Ksc_j = K_sc + (size_t)j * ksc_stride;
-  const float8 qsc0 = vload8(0, Q_sc + (size_t)row_safe * Q_HEADS + h0) * SSCALE_E;
-  const float8 qsc1 = vload8(0, Q_sc + (size_t)row_safe * Q_HEADS + h0 + 8u) * SSCALE_E;
-#else
   __global const ushort* restrict Q_row = Q + ((size_t)row_safe * Q_HEADS + h0) * HD;
   const int q_w = HD * 2, q_h = GQA, q_p = HD * 2;
-#endif
   const uint last_row = min(pos + row0 + (uint)RPW, depth);
 #if SLIDING
   const int rows_h = RING;
@@ -187,19 +147,7 @@ __kernel void muse_pf_flash_attn(
   m[0] = (float8)(-INFINITY); m[1] = (float8)(-INFINITY);
   lsum[0] = (float8)(0.0f);   lsum[1] = (float8)(0.0f);
 
-#if I8_QK
-  short8 qreg[2][4];
-#pragma unroll
-  for (uint kk2 = 0; kk2 < 2u; ++kk2) {
-    ushort qf[32];
-    intel_sub_group_2d_block_read_16b_16r16x2c((__global void*)Q_row, q_w, q_h, q_p, (int2)((int)(32u * kk2), 0), qf);
-#pragma unroll
-    for (uint c = 0; c < 2u; ++c) {
-      qreg[0][2u * kk2 + c] = as_short8(vload8(0, qf + c * 16u));
-      qreg[1][2u * kk2 + c] = as_short8(vload8(0, qf + c * 16u + 8u));
-    }
-  }
-#elif Q_REG
+#if Q_REG
   short8 qreg[2][NDA];
 #pragma unroll
   for (uint kk2 = 0; kk2 < NDA / 2; ++kk2) {
@@ -216,64 +164,6 @@ __kernel void muse_pf_flash_attn(
   for (uint t0 = tstart; t0 < last; t0 += KT) {
     const uint kr = KROW(t0);
     float8 sacc[2][HKA];
-#if I8_QK
-    int8 iacc[2][HKA];
-#pragma unroll
-    for (uint rb = 0; rb < 2u; ++rb)
-#pragma unroll
-      for (uint b = 0; b < HKA; ++b) iacc[rb][b] = (int8)(0);
-#pragma unroll
-    for (uint kk = 0; kk < 4u; ++kk) {
-      uint kb[HKA][8];
-#pragma unroll
-      for (uint b = 0; b < HKA; ++b)
-        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (__global void*)Kc, k_w, rows_h, k_p,
-            (int2)((int)((j * HD + 32u * kk) / 4u), (int)(kr + 16u * (HKA * k + b))), kb[b]);
-      const short8 qa0 = qreg[0][kk];
-      const short8 qa1 = qreg[1][kk];
-#pragma unroll
-      for (uint b = 0; b < HKA; ++b) {
-        const int8 km = as_int8(vload8(0, kb[b]));
-        iacc[0][b] = intel_sub_group_i8_i8_matrix_mad_k32(qa0, km, iacc[0][b]);
-        iacc[1][b] = intel_sub_group_i8_i8_matrix_mad_k32(qa1, km, iacc[1][b]);
-      }
-    }
-    float ksv[HKA];
-#if HKA == 4
-    const uint4 ksu = intel_sub_group_block_read4((__global const uint*)(Ksc_j + t0 + 64u * k));
-    ksv[0] = as_float(ksu.s0); ksv[1] = as_float(ksu.s1); ksv[2] = as_float(ksu.s2); ksv[3] = as_float(ksu.s3);
-#else
-    const uint2 ksu = intel_sub_group_block_read2((__global const uint*)(Ksc_j + t0 + 32u * k));
-    ksv[0] = as_float(ksu.s0); ksv[1] = as_float(ksu.s1);
-#endif
-    const bool full_tile = (t0 + (uint)KT <= pos + row0);
-#pragma unroll
-    for (uint b = 0; b < HKA; ++b) {
-      if (full_tile) {
-        sacc[0][b] = convert_float8(iacc[0][b]) * (qsc0 * ksv[b]);
-        sacc[1][b] = convert_float8(iacc[1][b]) * (qsc1 * ksv[b]);
-      } else {
-        const uint key = t0 + 16u * (HKA * k + b) + l;
-        const bool vis = (key <= p0);
-        sacc[0][b] = vis ? convert_float8(iacc[0][b]) * (qsc0 * ksv[b]) : (float8)(-INFINITY);
-        sacc[1][b] = vis ? convert_float8(iacc[1][b]) * (qsc1 * ksv[b]) : (float8)(-INFINITY);
-      }
-    }
-    float8 lm[2];
-#pragma unroll
-    for (uint rb = 0; rb < 2u; ++rb) {
-      float8 tmax = sacc[rb][0];
-#pragma unroll
-      for (uint b = 1; b < HKA; ++b) tmax = fmax(tmax, sacc[rb][b]);
-      lm[rb].s0 = sub_group_reduce_max(tmax.s0); lm[rb].s1 = sub_group_reduce_max(tmax.s1);
-      lm[rb].s2 = sub_group_reduce_max(tmax.s2); lm[rb].s3 = sub_group_reduce_max(tmax.s3);
-      lm[rb].s4 = sub_group_reduce_max(tmax.s4); lm[rb].s5 = sub_group_reduce_max(tmax.s5);
-      lm[rb].s6 = sub_group_reduce_max(tmax.s6); lm[rb].s7 = sub_group_reduce_max(tmax.s7);
-      if (l == 0u) vstore8(lm[rb], 0, &sm_m[p][k][rb][0]);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-#else
 #pragma unroll
     for (uint rb = 0; rb < 2u; ++rb)
 #pragma unroll
@@ -370,7 +260,6 @@ __kernel void muse_pf_flash_attn(
       if (l == 0u) vstore8(lm[rb], 0, &sm_m[p][k][rb][0]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-#endif
 
     // Step 2: Online softmax on SG k's HKA key atoms, rescale O[rb][0..3], exchange P + psum through SLM.
     float8 corr[2];
@@ -389,13 +278,6 @@ __kernel void muse_pf_flash_attn(
       for (uint b = 0; b < HKA; ++b) {
         const float8 pv = PF_EXP(sacc[rb][b] - msafe);
         psum += pv;
-#if PV_ONE
-        short8 pa;
-#define CV_H(r) pa.s##r = as_short(rne_bf16(pv.s##r));
-        CV_H(0) CV_H(1) CV_H(2) CV_H(3) CV_H(4) CV_H(5) CV_H(6) CV_H(7)
-#undef CV_H
-        intel_sub_group_block_write4(&sm_p[p][HKA * k + b][rb][0], as_uint4(pa));
-#else
         short8 pa, pl;
 #define CV_HL(r)                                                            \
   {                                                                         \
@@ -407,7 +289,6 @@ __kernel void muse_pf_flash_attn(
 #undef CV_HL
         intel_sub_group_block_write4(&sm_p[p][HKA * k + b][rb][0][0], as_uint4(pa));
         intel_sub_group_block_write4(&sm_p[p][HKA * k + b][rb][1][0], as_uint4(pl));
-#endif
       }
       float8 rsum;
       rsum.s0 = sub_group_reduce_add(psum.s0); rsum.s1 = sub_group_reduce_add(psum.s1);
@@ -425,43 +306,8 @@ __kernel void muse_pf_flash_attn(
       const float8 r1 = vload8(0, &sm_l[p][1][rb][0]);
       lsum[rb] = lsum[rb] * corr[rb] + (r0 + r1);
     }
-#if PIPE_PV && PV_ONE
 #pragma unroll
     for (uint b = 0; b < NKA; b += 2u) {
-      uint vb[2][32];
-      intel_sub_group_2d_block_read_transform_16b_32r16x2c(
-          (__global void*)Vc, kv_w, rows_h, kv_p,
-          (int2)((int)(j * HD + 16u * (k * NDAO)), (int)(kr + 16u * b)), vb[0]);
-      intel_sub_group_2d_block_read_transform_16b_32r16x2c(
-          (__global void*)Vc, kv_w, rows_h, kv_p,
-          (int2)((int)(j * HD + 16u * (k * NDAO + 2u)), (int)(kr + 16u * b)), vb[1]);
-      const short8 pa0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][0]));
-      const short8 pa1_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][1][0]));
-      const short8 pa0_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][0][0]));
-      const short8 pa1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][0]));
-#pragma unroll
-      for (uint h2 = 0; h2 < 2u; ++h2) {
-        const uint dd = h2 * 2u;
-#pragma unroll
-        for (uint c = 0; c < 2u; ++c) {
-          const int8 vv0 = as_int8(vload8(0, vb[h2] + c * 16u));
-          const int8 vv1 = as_int8(vload8(0, vb[h2] + c * 16u + 8u));
-          o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_0, vv0, o[0][dd + c]);
-          o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_0, vv0, o[1][dd + c]);
-          o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_1, vv1, o[0][dd + c]);
-          o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_1, vv1, o[1][dd + c]);
-        }
-      }
-    }
-#else
-#pragma unroll
-    for (uint b = 0; b < NKA; b += 2u) {
-#if PV_ONE
-      const short8 pa0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][0]));
-      const short8 pa1_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][1][0]));
-      const short8 pa0_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][0][0]));
-      const short8 pa1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][0]));
-#else
       const short8 pa0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][0][0]));
       const short8 pl0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][1][0]));
       const short8 pa1_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][1][0][0]));
@@ -470,7 +316,6 @@ __kernel void muse_pf_flash_attn(
       const short8 pl0_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][0][1][0]));
       const short8 pa1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][0][0]));
       const short8 pl1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][1][0]));
-#endif
 #pragma unroll
       for (uint dd = 0; dd < NDAO; dd += 2u) {
         uint vb[32];
@@ -482,25 +327,16 @@ __kernel void muse_pf_flash_attn(
           const int8 vv0 = as_int8(vload8(0, vb + c * 16u));
           const int8 vv1 = as_int8(vload8(0, vb + c * 16u + 8u));
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_0, vv0, o[0][dd + c]);
-#if !PV_ONE
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl0_0, vv0, o[0][dd + c]);
-#endif
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_0, vv0, o[1][dd + c]);
-#if !PV_ONE
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl1_0, vv0, o[1][dd + c]);
-#endif
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_1, vv1, o[0][dd + c]);
-#if !PV_ONE
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl0_1, vv1, o[0][dd + c]);
-#endif
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_1, vv1, o[1][dd + c]);
-#if !PV_ONE
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl1_1, vv1, o[1][dd + c]);
-#endif
         }
       }
     }
-#endif
   }
 #undef KROW
 

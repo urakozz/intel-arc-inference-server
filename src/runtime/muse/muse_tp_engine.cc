@@ -973,8 +973,7 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
           pf_ctrl_host_[r]->as<Control>() + j, chunk_media[j], cp.tap_row0, cp.tap_rows, profs[r].get());
       if (part_out) {
         const uint32_t c = u;
-        const size_t wire_bytes =
-            e.pf_w4a8() ? size_t((cp.C + 127u) & ~127u) * (H + (H / 32u) * 2u) : size_t(cp.C) * H * 2u;
+        const size_t wire_bytes = size_t(cp.C) * H * 2u;
         cl.barrier_signal(ready(j, c, r));
         copy_[r]->wait_event(ready(j, c, r));
         copy_[r]->copy(
