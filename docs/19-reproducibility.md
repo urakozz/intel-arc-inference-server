@@ -30,7 +30,7 @@ A request's ids do not depend on:
 | Qwen3.8-Flash-Next | (two cards only) | every case |
 | Qwen3.8-27B | every case; with `--prefill-backend l0-int8`, prefix cache hits and prompts read beside other requests need `--deterministic` | the same |
 | Inkling 2 Mini | every case; a verify deep in the cache (past 16,384 positions) needs `--deterministic` | the same |
-| Muse Glimmer 1.5 | every case (`--max-num-seqs 1`, including DFlash 2 vs `--spec off`); with `--prefill-backend l0-int8`, prefix cache hits need `--deterministic` | (one card only) |
+| Muse Glimmer 1.5 | every case; with `--prefill-backend l0-int8`, prefix cache hits need `--deterministic` | the same |
 
 `replica` runs one card's path on each card, so it holds as one card does. "Every case" means alone, again, beside
 2, 4 and 8 other requests, after a prefix cache hit, greedy and seeded, with the proposer and with `--spec off`.
