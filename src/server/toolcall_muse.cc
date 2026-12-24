@@ -73,7 +73,13 @@ std::vector<Delta> MuseOutputStream::push(const std::string& piece) {
   return out;
 }
 
-std::vector<Delta> MuseOutputStream::finish() {
+OutputParser::Run MuseOutputStream::read_run(const std::string&, size_t) const {
+  Run run;
+  run.kind = Run::Dead;
+  return run;
+}
+
+std::vector<Delta> MuseOutputStream::finish(bool /*eos*/) {
   std::vector<Delta> out;
   run(out, true);
   return out;
@@ -138,8 +144,8 @@ void MuseOutputStream::run(std::vector<Delta>& out, bool final) {
       const size_t to = header_.find("to=");
       const std::string recipient = to == std::string::npos ? "user" : trim(header_.substr(to + 3));
       kind_ = recipient == "self" ? Kind::Reasoning
-              : recipient == "user" || recipient == "commentary" ? Kind::Content
-                                                                 : Kind::Call;
+              : recipient == "user" || recipient == "commentary" || !parse_calls_ ? Kind::Content
+                                                                                  : Kind::Call;
       state_ = State::Body;
       continue;
     }

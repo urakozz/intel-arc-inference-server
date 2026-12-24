@@ -72,9 +72,9 @@ class MuseVisionSide : public server::VisionIface {
   }
   Decoded decode(const std::string& url) override {
     vision::Patches p = vision::preprocess_muse(vision::decode_image(vision::decode_data_url(url)), cfg_, max_tokens_);
-    return {{p.grid_t, p.grid_h, p.grid_w, p.digest, nullptr}, std::move(p.bf16)};
+    return {{p.grid_t, p.grid_h, p.grid_w, p.digest, nullptr}, std::move(p.bf16), {}};
   }
-  std::vector<uint16_t> run(const Decoded& d) override {
+  std::vector<uint16_t> run(Decoded& d) override {
     const Image& im = d.image;
     const uint32_t tokens = im.grid_t * (im.grid_h / desc_.merge) * (im.grid_w / desc_.merge);
     std::vector<uint16_t> features(size_t(tokens) * desc_.text_hidden);

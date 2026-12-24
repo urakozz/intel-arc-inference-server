@@ -315,8 +315,7 @@ struct MuseEngineAdapterT : server::EngineIface {
       eng.verify_spec(rows, spec_logits_);
       rt_.verified(k + 1);
       seed_key(sampling);
-      const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
-      a = server::accept_sampled(spec_logits_.data(), drafts.data(), k, vocab_, vocab_, sampling, noise(n), history);
+      a = server::accept_sampled(spec_logits_.data(), drafts.data(), k, vocab_, vocab_, sampling, noise(n), rows);
     }
     rt_.checked();
     pending_ = true;
@@ -594,10 +593,8 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
           a = server::accept_greedy(argmax.data() + ro, drafts[i].data(), k);
         } else {
           adapters_[s]->prepare_key(*rows[i].sampling);
-          const auto history =
-              rows[i].sampling->seen ? std::span<const uint32_t>(runs[ri].ids) : std::span<const uint32_t>{};
           a = server::accept_sampled(batch_logits_.data() + size_t(ro) * vocab_, drafts[i].data(), k, vocab_, vocab_,
-                                     *rows[i].sampling, adapters_[s]->noise_at(n), history);
+                                     *rows[i].sampling, adapters_[s]->noise_at(n), runs[ri].ids);
         }
         bpend_[s] = BatchedPend{true, n, a.accepted, ro, a.next_token, drafts[i]};
         out[i].reserve(size_t(a.accepted) + 1);

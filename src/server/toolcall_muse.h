@@ -12,6 +12,8 @@
 //                  <atem:parameter name="KEY">VALUE</atem:parameter>\n...</atem:invoke>\n</atem:function_calls>
 //                  - VALUE a string as written, any other type as its JSON (server::convert_value types it by the
 //                  tool's schema)
+// A request without tools: a to=NAME message is content, as written. The reasoning is a message of its own, closed
+// before a call's message opens, so no call stands in open reasoning.
 // A header without "to=" is content. A call body that does not parse is content, as written. A message cut by the
 // end of generation: reasoning or content keeps its text, a call is dropped (never executed half-written). Text
 // outside any message (drift) is content. Holds back only what may still be a marker. Pure host code.
@@ -30,12 +32,13 @@ class MuseOutputStream : public OutputParser {
  public:
   explicit MuseOutputStream(nlohmann::json tools, bool in_content = false);
   std::vector<Delta> push(const std::string& piece) override;
-  std::vector<Delta> finish() override;
+  std::vector<Delta> finish(bool eos = true) override;
 
  private:
   enum class State { Between, Header, Body };
   enum class Kind { Reasoning, Content, Call };
   void run(std::vector<Delta>& out, bool final);
+  Run read_run(const std::string& text, size_t at) const override;
   void emit(std::vector<Delta>& out, Delta::Kind kind, const std::string& text);
   void close_call(std::vector<Delta>& out);
 

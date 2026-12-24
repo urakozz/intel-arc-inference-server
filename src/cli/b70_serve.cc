@@ -671,6 +671,9 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
     throw std::runtime_error("--spec-max " + std::to_string(spec_max) +
                              ": Muse Glimmer 1.5's DFlash 2 drafter verifies 1..15 drafts");
   if (f.layers.given) throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Muse Glimmer 1.5 loads all 52 layers");
+  if (!f.vision_sidecar.empty())
+    throw std::runtime_error("--vision-sidecar: the sidecar serves the Qwen family's tower; Muse Glimmer 1.5's vision "
+                             "stays in this process - drop --vision-sidecar");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Muse Glimmer 1.5 is a dense model kept on the card; drop the flag");
   if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One && f.parallel != cli::Parallel::Tp)
