@@ -6998,20 +6998,20 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
   # Muse Glimmer 1.5 CLI refusals (host-only, before opening a device)
   b70_serve_reject(cli_reject_serve_muse_spec ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --spec mtp
     EXPECT "--spec mtp: Muse Glimmer 1.5 drafts with DFlash 2")
-  b70_serve_reject(cli_reject_serve_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --parallel tp
-    EXPECT "--parallel tp: Muse Glimmer 1.5 currently serves on one card")
+  b70_serve_reject(cli_reject_serve_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --parallel replica
+    EXPECT "--parallel replica: Muse Glimmer 1.5 serves on one card (--parallel 1) or two cards (--parallel tp or auto)")
   b70_serve_reject(cli_reject_serve_muse_kv ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --kv-cache int8
     EXPECT "--kv-cache int8: Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache")
   b70_serve_reject(cli_reject_serve_muse_seqs ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --max-num-seqs 9
-    EXPECT "--max-num-seqs 9: Muse Glimmer 1.5 serves 1..8 concurrent requests on one card")
+    EXPECT "--max-num-seqs 9: Muse Glimmer 1.5 serves 1..8 concurrent requests")
   set_tests_properties(cli_reject_serve_muse_spec cli_reject_serve_muse_parallel
     cli_reject_serve_muse_kv cli_reject_serve_muse_seqs PROPERTIES LABELS "muse;host")
 endif()
 if(TARGET b70-decode AND COMMAND b70_cli_reject)
   b70_cli_reject(cli_reject_decode_muse_spec ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --spec mtp
     EXPECT "--spec mtp: Muse Glimmer 1.5 drafts with DFlash 2")
-  b70_cli_reject(cli_reject_decode_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --parallel tp
-    EXPECT "--parallel tp: Muse Glimmer 1.5 currently runs on one card")
+  b70_cli_reject(cli_reject_decode_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --parallel replica
+    EXPECT "--parallel replica: Muse Glimmer 1.5 runs on one card (--parallel 1) or two cards (--parallel tp or auto)")
   b70_cli_reject(cli_reject_decode_muse_kv ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --kv-cache int8
     EXPECT "--kv-cache int8: Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache")
   set_tests_properties(cli_reject_decode_muse_spec cli_reject_decode_muse_parallel
