@@ -123,7 +123,9 @@ struct MuseEngineAdapterT : server::EngineIface {
 
   // --- DFlash 2 speculative decoding ---
   uint32_t mtp_k() override { return k_; }
-  uint32_t drafted(uint32_t k) override { return std::min(k, verified_); }
+  // With the draft stop every drafting round proposes the deepest block (step_many), so the drafts verified may
+  // exceed the K asked.
+  uint32_t drafted(uint32_t k) override { return stop_ ? verified_ : std::min(k, verified_); }
   bool drafts_deepest() override { return k_ > 0 && stop_; }
   uint32_t dflash_window() override { return lookup_ && k_ > 0 ? kLookupWindow : 0; }
   uint64_t drafter_key() override { return eng.drafter_key(); }
@@ -152,6 +154,8 @@ struct MuseEngineAdapterT : server::EngineIface {
     const uint32_t n = eng.position();
     const uint32_t left = eng.max_len() > n ? eng.max_len() - n : 0;
     const uint32_t room = left > 1 ? std::min(kMaxK, left - 1) : 0;
+    // The draft stop cuts the block where the drafter is unsure: any K the policy asks drafts the deepest block.
+    if (stop_ && k_req > 0) k_req = k_;
     uint32_t k = std::min({k_req, k_, room});
     verified_ = k;
     if (k == 0) {
