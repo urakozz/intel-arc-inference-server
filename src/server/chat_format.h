@@ -113,7 +113,11 @@ std::string loop_default_line(const ChatFormat& format, bool override_presence, 
 //   Kolibri       <tool_call>\n                      named: <tool_call>\n{"name": "NAME", "arguments":
 //   Inkling       <|message_model|>, its markers of a text, thinking or error block masked from there on (banned());
 //                                                    named: <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":
-// The answer starts after the reasoning's close (</think>, Inkling's <|end_message|> of its thinking block) and what
+//   Muse          <|start|>assistant to=             (the model names the recipient)
+//                                                    named: <|start|>assistant to=NAME<|message|><atem:function_calls>\n
+//                                                           <atem:invoke name="NAME">\n
+// The answer starts after the reasoning's close (</think>, Inkling's <|end_message|> of its thinking block, Muse's
+// <|eom|> of its to=self message) and what
 // the template writes after it (Qwen "\n\n"), or at the first id when there is no reasoning: the prompt closed it
 // (thinking off; Inkling's open text block is closed first), or a model that opens its own reasoning wrote something
 // else first. A named call stops where the arguments begin, so the model writes their first token as it would
@@ -135,12 +139,13 @@ class ToolOpener {
   enum class State { Open, Think, Due, Done };   // Open: the model may still open its reasoning
   State state_ = State::Done;
   std::string think_open_, think_close_, after_close_, call_, buf_, prefix_;
-  bool inkling_ = false;
+  bool inkling_ = false, muse_ = false;
   std::vector<std::string> banned_;
 };
 
 // tool_choice none: the format's call markers, masked on the logits for the whole request (Qwen, Qwen4, Kolibri
-// <tool_call>; Inkling <|content_invoke_tool_json|>)
+// <tool_call>; Inkling <|content_invoke_tool_json|>). Muse has none: its calls are messages to a tool, read as content
+// under tool_choice none.
 std::vector<std::string> tool_call_markers(const ChatFormat& format);
 
 // Where the system prompt and tools that open a chat's prompt end, in the prompt's ids: the ids below it are the same
@@ -150,6 +155,7 @@ std::vector<std::string> tool_call_markers(const ChatFormat& format);
 //   Inkling       the last <|message_system|> before another role's message: the template writes the thinking effort
 //                 there, after the tools and the system prompt, so chats at different efforts share what is before it
 //   Kolibri       none: its prompt pass stores a snapshot at every block end already
+//   Muse          none: its prompt pass stores snapshots on its own grid
 // A marker spelled out inside a system prompt can only end it early, at ids those chats share as well.
 class SystemEnd {
  public:

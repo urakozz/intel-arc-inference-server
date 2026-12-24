@@ -149,6 +149,58 @@ int main(int argc, char** argv) {
     CHECK_EQ(bad.content, std::string("not an atem block"));
   }
 
+  // A request without tools: a message to a tool is content, as written.
+  {
+    server::MuseOutputStream stream(json(nullptr));
+    stream.set_parse_calls(false);
+    const auto none = server::fold_output(
+        stream, " to=grep<|message|><atem:function_calls>\n<atem:invoke name=\"grep\">\n"
+                "<atem:parameter name=\"pattern\">foo</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>");
+    CHECK(none.tool_calls.empty());
+    CHECK(none.content.starts_with("<atem:function_calls>") && none.content.ends_with("</atem:function_calls>"));
+  }
+
+  // tool_choice: the call the server writes where the answer starts, read back by the output parser.
+  {
+    const std::string on = "<|start|>assistant", off = on + kAnswerStart;
+    const std::string call =
+        "<|start|>assistant to=grep<|message|><atem:function_calls>\n<atem:invoke name=\"grep\">\n";
+    const std::string rest = "<atem:parameter name=\"pattern\">foo</atem:parameter>\n</atem:invoke>\n"
+                             "</atem:function_calls><|eot|>";
+    // thinking off: the open answer message is closed empty, then the call
+    server::ToolOpener closed(fmt, off, "grep");
+    CHECK(closed.due());
+    const std::string closed_text = closed.take();
+    CHECK_EQ(closed_text, "<|eom|>" + call);
+    const auto a = server::parse_output_muse(closed_text + rest, kTools, /*in_content=*/true);
+    CHECK_EQ(a.tool_calls.size(), size_t(1));
+    CHECK_EQ(a.tool_calls[0].name, std::string("grep"));
+    CHECK(a.content.empty());
+    // thinking on: after the reasoning's <|eom|>
+    server::ToolOpener after(fmt, on, "grep");
+    CHECK(!after.due());
+    for (const char* piece : {" to", "=self", "<|message|>", "Think.", "<|eom|>"}) after.push(piece);
+    CHECK(after.due());
+    CHECK_EQ(after.take(), call);
+    const auto b = server::parse_output_muse(" to=self<|message|>Think.<|eom|>" + call + rest, kTools);
+    CHECK_EQ(b.reasoning, std::string("Think."));
+    CHECK_EQ(b.tool_calls.size(), size_t(1));
+    // the model opened another message: its header is closed as an empty message first
+    server::ToolOpener other(fmt, on, "grep");
+    for (const char* piece : {" to", "=user"}) other.push(piece);
+    CHECK(other.due());
+    const std::string other_text = other.take();
+    CHECK_EQ(other_text, "<|message|><|eom|>" + call);
+    const auto c = server::parse_output_muse(" to=user" + other_text + rest, kTools);
+    CHECK_EQ(c.tool_calls.size(), size_t(1));
+    CHECK(c.content.empty());
+    // required, no name: the header is left open for the model's recipient
+    server::ToolOpener any(fmt, off, "");
+    CHECK_EQ(any.take(), std::string("<|eom|><|start|>assistant to="));
+    CHECK(server::tool_call_markers(fmt).empty());
+    CHECK(!server::SystemEnd::opens(fmt, "<|begin_of_text|><|start|>system<|message|>"));
+  }
+
   // Reference Jinja oracle (used only for byte-for-byte parity assertions; Server runs with NoTemplate).
   chat::Template ref(argv[1]);
   Fixture f;

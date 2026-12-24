@@ -1220,6 +1220,8 @@ struct Server::TextRouter {
 std::string Server::structured_refusal(const Request& r) const {
   if (r.structured.json && opts_.chat_format.kind == ChatFormat::Kind::Inkling && r.chat)
     return "response_format: structured output is not supported for this model's chat format (Inkling 2 Mini)";
+  if (r.structured.json && opts_.chat_format.kind == ChatFormat::Kind::Muse && r.chat)
+    return "response_format: structured output is not supported for this model's chat format (Muse Glimmer 1.5)";
   return "";
 }
 
@@ -1228,7 +1230,8 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
   OutputSpec spec;
   spec.out = r.structured;
   const ChatFormat::Kind kind = opts_.chat_format.kind;
-  if (r.chat && kind == ChatFormat::Kind::Inkling) {   // calls in their own blocks: strict tools are not enforced
+  // calls in their own blocks (Inkling) or messages (Muse): strict tools are not enforced
+  if (r.chat && (kind == ChatFormat::Kind::Inkling || kind == ChatFormat::Kind::Muse)) {
     if (!spec.out.json) return nullptr;
     throw BadRequest(structured_refusal(r));
   }
@@ -1295,6 +1298,8 @@ void Server::tool_choice_setup(const Request& r, const std::string& prompt, Text
   // none: no call at all. Inkling's calls close the thinking they stand in, and the server then writes the required one.
   if (r.tool_choice == C::None || opts_.chat_format.kind == ChatFormat::Kind::Inkling)
     text.parser->set_open_calls(false);
+  // Muse's calls are messages with no marker of one id: under none a message to a tool is read as content.
+  if (r.tool_choice == C::None && opts_.chat_format.kind == ChatFormat::Kind::Muse) text.parser->set_parse_calls(false);
   if (r.tool_choice == C::None) {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
     for (const std::string& marker : tool_call_markers(opts_.chat_format))
@@ -2399,7 +2404,9 @@ constexpr double kPingSeconds = 10;
 
 std::string Server::sign_thinking(const std::vector<uint32_t>& out_ids, const std::string& text) {
   // the ids before the model's close of its reasoning (all of them when it never closed it)
-  const char* close_text = opts_.chat_format.kind == ChatFormat::Kind::Inkling ? "<|end_message|>" : "</think>";
+  const ChatFormat::Kind kind = opts_.chat_format.kind;
+  const char* close_text =
+      kind == ChatFormat::Kind::Inkling ? "<|end_message|>" : kind == ChatFormat::Kind::Muse ? "<|eom|>" : "</think>";
   std::vector<uint32_t> close;
   {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time

@@ -145,6 +145,18 @@ ToolOpener::ToolOpener(const ChatFormat& format, const std::string& prompt, cons
       state_ = ends_with(prompt, kInklingAnswer) ? State::Due : State::Open;
       if (state_ == State::Due) prefix_ = think_close_;
       return;
+    case ChatFormat::Kind::Muse:
+      // the prompt left the header open after "<|start|>assistant"; a header the model began for another message is
+      // closed as an empty one
+      muse_ = true;
+      think_open_ = "to=self<|message|>";
+      think_close_ = "<|eom|>";
+      call_ = "<|start|>assistant to=";
+      if (!name.empty()) call_ += name + "<|message|><atem:function_calls>\n<atem:invoke name=" + quoted + ">\n";
+      // thinking off: the prompt opened the answer's message, closed empty before the call
+      state_ = ends_with(prompt, kMuseAnswer) ? State::Due : State::Open;
+      if (state_ == State::Due) prefix_ = think_close_;
+      return;
     case ChatFormat::Kind::Kolibri:
       think_open_ = "<think>";
       after_close_ = "\n\n";
@@ -176,6 +188,7 @@ void ToolOpener::push(std::string_view piece) {
       // the model answers without reasoning: a block it opened (Inkling) is closed first
       state_ = State::Due;
       if (inkling_ && text.starts_with("<|message_model|>")) prefix_ = think_close_;
+      if (muse_) prefix_ = "<|message|>" + think_close_;
       return;
     }
     buf_.erase(0, lead + think_open_.size());
@@ -203,12 +216,14 @@ std::string ToolOpener::take() {
 
 std::vector<std::string> tool_call_markers(const ChatFormat& format) {
   if (format.kind == ChatFormat::Kind::Inkling) return {"<|content_invoke_tool_json|>"};
+  if (format.kind == ChatFormat::Kind::Muse) return {};
   return {"<tool_call>"};
 }
 
 bool SystemEnd::opens(const ChatFormat& format, std::string_view prompt) {
   switch (format.kind) {
-    case ChatFormat::Kind::Kolibri: return false;
+    case ChatFormat::Kind::Kolibri:
+    case ChatFormat::Kind::Muse: return false;
     case ChatFormat::Kind::Inkling: return prompt.starts_with("<|message_system|>");
     default: return prompt.starts_with("<|im_start|>");
   }
