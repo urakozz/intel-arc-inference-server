@@ -779,6 +779,17 @@ b70-serve $Q --parallel replica --max-num-seqs 16 --kv-cache int8
 The startup log prints the exact figure for the setup. The int8 prompt pass turns `--kv-cache int8` on, and an explicit
 `--kv-cache bf16` beside it is refused.
 
+### Hemmingway 1.5
+
+[michmill/Hemmingway-1.5-W4A16-g64](https://huggingface.co/michmill/Hemmingway-1.5-W4A16-g64) is a fine-tune of
+Qwen3.8-27B for writing prose, in the same format. It takes the flags above and the same DFlash 2 drafter. The export has
+no image part, so `--vision on` does not apply. Its license allows non-commercial use (CC BY-NC 4.0).
+
+```sh
+hf download michmill/Hemmingway-1.5-W4A16-g64   # 19 GB
+b70-serve michmill/Hemmingway-1.5-W4A16-g64 --parallel 1 --prefix-split-last
+```
+
 ### The DFlash draft model
 
 `--spec auto` takes `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` in every mode when it is downloaded. Naming it by

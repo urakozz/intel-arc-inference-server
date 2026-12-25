@@ -148,6 +148,11 @@ Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini, Muse Glimmer 1.5 and Qwen3.8-
 [Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini) and
 [Muse Glimmer 1.5's](docs/17-running-models.md#muse-glimmer-15)); d1 reads text only.
 
+This model also works: [Hemmingway 1.5](https://huggingface.co/michmill/Hemmingway-1.5-W4A16-g64), a fine-tune of
+Qwen3.8-27B for writing prose, quantised for this engine by [@michmill1970](https://github.com/michmill1970). It runs
+with [Qwen3.8-27B's flags and drafter](docs/17-running-models.md#hemmingway-15), text only; its license allows
+non-commercial use (CC BY-NC 4.0).
+
 ---
 
 ## Install
