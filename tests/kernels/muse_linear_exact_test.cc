@@ -336,7 +336,7 @@ void pf_gemm_fq4(Dev& dev, const PfShape& sh, Tally& t) {
     k.arg(7, sh.N);
     k.arg(8, sh.K);
     k.arg(9, sh.N);
-    dev.run(k, M / 64, sh.N / 64);
+    dev.run(k, (M + 63) / 64, sh.N / 64);
     return dev.down<uint16_t>(d_c, size_t(M) * sh.N);
   };
   {
@@ -344,7 +344,8 @@ void pf_gemm_fq4(Dev& dev, const PfShape& sh, Tally& t) {
     const OnCard w = upload(dev, src);
     const common::Fq4Packed f = src.view();
     size_t bad = 0, total = 0;
-    for (const uint32_t M : {64u, 320u}) {   // the chunk rounded up to 64 rows, as the engine launches it
+    // whole work-groups of 64 rows, as the engine launches a chunk, and a last one that is not full
+    for (const uint32_t M : {64u, 128u, 192u, 256u, 320u, 384u, 448u, 512u, 200u, 300u, 450u}) {
       const std::vector<uint32_t> ks = probe_ks(sh.K, M);
       std::vector<uint16_t> x(size_t(M) * sh.K, 0);
       for (uint32_t r = 0; r < M; ++r) x[size_t(r) * sh.K + ks[r]] = f32_to_bf16(probe_value(r));
@@ -363,32 +364,34 @@ void pf_gemm_fq4(Dev& dev, const PfShape& sh, Tally& t) {
   {
     const Src src = make_src(sh.K, sh.N, true);
     const OnCard w = upload(dev, src);
-    const uint32_t M = 64;
     std::uniform_int_distribution<int> uc(-31, 31);
-    std::vector<int8_t> c(size_t(M) * sh.K);
-    for (auto& v : c) v = int8_t(uc(rng));
-    std::vector<uint16_t> x(c.size());
-    for (size_t i = 0; i < c.size(); ++i) x[i] = f32_to_bf16(float(c[i]));
-    const auto got = run(x, M, w);
-    const std::vector<uint32_t> cols = some_columns(sh.N, 256);
-    size_t bad = 0, sure = 0;
-    for (uint32_t n : cols) {
-      std::vector<int> wi(sh.K);
-      for (uint32_t k = 0; k < sh.K; ++k) wi[k] = src.whole_at(n, k);
-      for (uint32_t r = 0; r < M; ++r) {
-        long long sum = 0, sum_abs = 0;
-        for (uint32_t k = 0; k < sh.K; ++k) {
-          const int p = int(c[size_t(r) * sh.K + k]) * wi[k];
-          sum += p;
-          sum_abs += std::abs(p);
+    size_t bad = 0, sure = 0, all = 0;
+    for (const uint32_t M : {64u, 320u, 512u}) {
+      std::vector<int8_t> c(size_t(M) * sh.K);
+      for (auto& v : c) v = int8_t(uc(rng));
+      std::vector<uint16_t> x(c.size());
+      for (size_t i = 0; i < c.size(); ++i) x[i] = f32_to_bf16(float(c[i]));
+      const auto got = run(x, M, w);
+      const std::vector<uint32_t> cols = some_columns(sh.N, 256);
+      all += cols.size() * M;
+      for (uint32_t n : cols) {
+        std::vector<int> wi(sh.K);
+        for (uint32_t k = 0; k < sh.K; ++k) wi[k] = src.whole_at(n, k);
+        for (uint32_t r = 0; r < M; ++r) {
+          long long sum = 0, sum_abs = 0;
+          for (uint32_t k = 0; k < sh.K; ++k) {
+            const int p = int(c[size_t(r) * sh.K + k]) * wi[k];
+            sum += p;
+            sum_abs += std::abs(p);
+          }
+          if (sum_abs >= (1 << 24)) continue;
+          ++sure;
+          const uint16_t want = f32_to_bf16(float(sum)), g = got[size_t(r) * sh.N + n];
+          bad += !(g == want || ((g | want) & 0x7FFF) == 0);
         }
-        if (sum_abs >= (1 << 24)) continue;
-        ++sure;
-        const uint16_t want = f32_to_bf16(float(sum)), g = got[size_t(r) * sh.N + n];
-        bad += !(g == want || ((g | want) & 0x7FFF) == 0);
       }
     }
-    CHECK(sure * 10 >= cols.size() * M * 9);
+    CHECK(sure * 10 >= all * 9);
     t.fail(tag + " whole numbers", bad, sure);
     dev.release();
   }

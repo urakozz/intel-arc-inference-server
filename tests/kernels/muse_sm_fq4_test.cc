@@ -3,17 +3,23 @@
 // the form for up to 8 rows and the one for more).
 //
 //   - Row counts: a row's output bits are the same alone (one row, the plain step's launch) and as any row of a list of
-//     2, 3, 4, 5, 8, 9, 13 and 16 rows, so also the same in the two binaries of a shape.
+//     2, 3, 4, 5, 8, 9, 13 and 16 rows, so also the same in the two binaries of a shape; of 17, 24, 31 and 32 rows too
+//     where the 32-row binary exists.
 //   - The format: every row against a host reference in double over the trained bf16 weights (common/fq4.h
 //     Fq4Packed::bf16_at, w = bf16((q + offset) x scale)) and the qat recipe's activations (act_int8 /
 //     act_int8_value). Bound: 1e-4 of the row's sum of |w x| (fp32 accumulation over up to 19,968 k). Wide outputs are
 //     referenced on a subset of columns that reaches every sub-group lane.
 //
+// --time: each shape's launch at 16, 24 and 32 rows, where the 32-row binary exists.
+//
 // The weights are a random packed fractional_q4 linear repacked by loader::muse_repack_rows.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -35,7 +41,7 @@
 
 namespace {
 
-constexpr uint32_t kRows = 16;
+constexpr uint32_t kRows = 32;
 
 struct Src {
   uint32_t K, N;
@@ -84,12 +90,14 @@ struct Shape {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool timing = argc > 1 && std::strcmp(argv[1], "--time") == 0;
   // runtime::muse::MuseEngine::gemv's choice: the K split of 3 for q|k|v|g on one card and for down on a card of two
   const Shape shapes[] = {{6656, 8704, true, "q|k|v|g"},       {4096, 6656, false, "o_proj"},
                           {6656, 39936, false, "gate|up"},     {19968, 6656, false, "down"},
                           {6656, 202048, false, "lm_head"},    {6656, 4352, false, "q|k|v|g, 2 cards"},
-                          {2048, 6656, false, "o_proj, 2 cards"}, {9984, 6656, true, "down, 2 cards"}};
+                          {2048, 6656, false, "o_proj, 2 cards"}, {9984, 6656, true, "down, 2 cards"},
+                          {6656, 19968, false, "gate|up, 2 cards"}, {6656, 101024, false, "lm_head, 2 cards"}};
   l0::Context ctx(0);
   l0::Queue q(ctx);
   l0::Fence fence(q);
@@ -110,11 +118,19 @@ int main() {
     imm.copy(ob.ptr(), lin.offset.data(), lin.offset.size() * 2);
     l0::Module mod8(ctx, kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M8" : "muse_sm_fq4_M8"));
     l0::Module mod16(ctx, kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M16" : "muse_sm_fq4"));
+    std::optional<l0::Module> mod32;
+    const std::string p32 = kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M32" : "muse_sm_fq4_KS4_M32");
+    if (std::filesystem::exists(p32)) mod32.emplace(ctx, p32);
+    // one card's shapes and o_proj's half: the form of two column tiles a sub-group, grid N / 32
+    const std::string pairs = kernels::path("muse_sm_fq4_KS4_M32_C2");
+    const bool paired = !sh.ks3 && sh.N != 4352 && sh.N != 19968 && sh.N != 101024 && std::filesystem::exists(pairs);
+    if (paired) mod32.emplace(ctx, pairs);
+    double us = 0;   // the last launch
     // rows [r0, r0 + M) of x as a list of M rows, in the binary the engine takes at M
     auto run = [&](uint32_t r0, uint32_t M) {
       imm.copy(xb.ptr(), x.data() + size_t(r0) * sh.K, size_t(M) * sh.K * 2);
       imm.fill(cb.ptr(), 0u, size_t(kRows) * sh.N * 4);
-      l0::Kernel k = (M <= 8 ? mod8 : mod16).kernel("muse_sm_fq4");
+      l0::Kernel k = (M <= 8 ? mod8 : M <= 16 ? mod16 : *mod32).kernel("muse_sm_fq4");
       k.group_size(sh.ks3 ? 48u : 64u);
       k.arg_ptr(0, xb.ptr());
       k.arg_ptr(1, wb.ptr());
@@ -127,14 +143,32 @@ int main() {
       k.arg(8, 0u);
       k.arg(9, sh.N);
       l0::CmdList list = l0::CmdList::regular(ctx);
-      list.launch(k, sh.N / 16, 1, 1);
+      list.launch(k, sh.N / (paired && M > 16 ? 32 : 16), 1, 1);
       list.close();
+      const auto t0 = std::chrono::steady_clock::now();
       q.execute(list, &fence);
       fence.wait();
+      us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
       std::vector<float> out(size_t(M) * sh.N);
       imm.copy(out.data(), cb.ptr(), out.size() * 4);
       return out;
     };
+    if (timing) {
+      const uint32_t sizes[] = {16, 24, 32};
+      std::vector<double> t[3];
+      for (int i = 0; i < 25; ++i)
+        for (int j = 0; j < (mod32 ? 3 : 1); ++j) {
+          (void)run(0, sizes[j]);
+          if (i >= 4) t[j].push_back(us);
+        }
+      std::printf("%-18s %6u %7u", sh.name, sh.K, sh.N);
+      for (int j = 0; j < (mod32 ? 3 : 1); ++j) {
+        std::ranges::sort(t[j]);
+        std::printf("   %u rows %8.1f us", sizes[j], t[j][t[j].size() / 2]);
+      }
+      std::printf("\n");
+      continue;
+    }
     // every row alone: the plain step's launch
     std::vector<float> one(size_t(kRows) * sh.N);
     for (uint32_t r = 0; r < kRows; ++r) {
@@ -142,7 +176,8 @@ int main() {
       std::copy(o.begin(), o.end(), one.begin() + size_t(r) * sh.N);
     }
     size_t rows_bad = 0;
-    for (const uint32_t M : {2u, 3u, 4u, 5u, 8u, 9u, 13u, 16u}) {
+    for (const uint32_t M : {2u, 3u, 4u, 5u, 8u, 9u, 13u, 16u, 17u, 24u, 31u, 32u}) {
+      if (M > 16 && !mod32) break;
       // the list's first row is row kRows - M, so a row sits at another place in every list size
       const uint32_t r0 = kRows - M;
       const std::vector<float> o = run(r0, M);

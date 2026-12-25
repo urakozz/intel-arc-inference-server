@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <print>
@@ -394,14 +395,16 @@ struct MuseEngineAdapterT : server::EngineIface {
 // Single-card multi-slot batched server adapter for Muse Glimmer 1.5 (b70-serve --max-num-seqs 2..8):
 // - A lone active row delegates to its slot's MuseEngineAdapterT (the ids of --max-num-seqs 1, at most the K asked).
 // - Multiple active rows pack into ONE MuseEngine::verify_rows pass (M in {2, 4, 8, 16}), reading the 13.67 GB weights
-//   once across all concurrent requests (plain batched decode or batched DFlash 2 with row_budget = 16).
+//   once across all concurrent requests (plain batched decode or batched DFlash 2, row_budget; 32 rows where the build
+//   holds the linears' forms for them).
 template <class Engine>
 class MuseSlotsEngineT final : public server::BatchEngineIface {
  public:
   using Adapter = MuseEngineAdapterT<Engine>;
 
   MuseSlotsEngineT(Engine& engine, uint32_t vocab, uint32_t spec_k, bool hooked)
-      : eng_(engine), vocab_(vocab), spec_k_(spec_k), hooked_(hooked), bpend_(engine.slots()) {
+      : eng_(engine), vocab_(vocab), spec_k_(spec_k), hooked_(hooked), bpend_(engine.slots()),
+        saving_(engine.slots(), false) {
     adapters_.reserve(engine.slots());
     for (uint32_t s = 0; s < engine.slots(); ++s)
       adapters_.push_back(std::make_unique<Adapter>(engine, vocab, spec_k));
@@ -411,8 +414,12 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   void set_live_costs(server::LiveCost* live) {
     for (auto& a : adapters_) a->set_live_costs(live);
   }
+  // on: a step of several requests verifies of each request's drafts the ones likely to be kept (step_spec), a lone one
+  // its adapter's stop.
   void set_draft_stop(bool on) {
     for (auto& a : adapters_) a->set_draft_stop(on, /*deepest=*/false);
+    calib_.reset();
+    if (on) calib_.emplace(server::kMuseDflash2CalibSeed, 100.0);
   }
 
   uint32_t slots() override { return eng_.slots(); }
@@ -426,6 +433,7 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   }
 
   void reset(uint32_t slot) override {
+    saved(slot);
     bpend_[slot].on = false;
     eng_.select_slot(slot);
     adapters_[slot]->reset();
@@ -443,9 +451,20 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
                                        eng_.restore_grid_on());
   }
 
+  // Beside decoding requests a call reads this many rows and ends at a multiple of 64 positions: a row's bits depend on
+  // its position alone, but for l0-int8's split attention, which no chunk above split_rows() takes. One card's `l0` pass
+  // reads 256 rows in 200 to 230 ms up to 32k ids, 80 % of its widest calls' speed; past 448 it unpacks each weight
+  // first, and 512 rows take twice as long. The others read 512 in 160 to 270 ms.
+  uint32_t cut_rows() override { return eng_.pf_w4a8() || eng_.is_tp() ? 512 : 256; }
+  uint32_t min_pass_rows() override {
+    return eng_.pf_w4a8() && !eng_.restore_grid_on() ? runtime::muse::split_rows(eng_.is_tp() ? 2 : 1) + runtime::kRestoreGrid
+                                                      : 0;
+  }
+
   void prefill(const std::vector<Chunk>& chunks) override {
     flush_all();
     for (const Chunk& ch : chunks) {
+      saved(ch.slot);
       eng_.select_slot(ch.slot);
       std::vector<uint32_t> ids(ch.ids, ch.ids + ch.n);
       if (ch.replay)
@@ -492,11 +511,13 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
     }
     if (!runs.empty()) {
       const std::vector<uint32_t> argmax = eng_.verify_rows(runs, need_logits ? &batch_logits_ : nullptr);
+      std::vector<typename Engine::CommitRun> keep;
+      for (uint32_t r = 0; r < uint32_t(runs.size()); ++r) keep.push_back({runs[r].slot, 1, r});
+      eng_.commit_rows(keep);
       for (uint32_t r = 0; r < uint32_t(runs.size()); ++r) {
         const uint32_t i = run_row[r];
         const uint32_t s = rows[i].slot;
         const uint32_t id = emitted[i];
-        eng_.commit_slot(s, 1, r);
         const uint32_t nxt = rows[i].sampling->greedy
                                  ? argmax[r]
                                  : adapters_[s]->draw_row(*rows[i].sampling,
@@ -510,13 +531,15 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   }
 
   uint32_t spec_k() override { return spec_k_; }
-  // The drafter runs once a request, one after another, so a round's drafts cost more with each request, while plain rows
-  // of all requests share one list. Up to this many requests drafts win: served, 4 requests write 156 t/s against 111
-  // plain on one card and 215 against 178 on two, 8 requests 149 against 175 and 200 against 278; between them the
-  // lists' and the drafter's costs decide.
+  // The shared draft pass packs the requests' rows into 8-row blocks: two requests take one each (up to 7 drafts), more
+  // share them in pairs (3 drafts each), so four draft and verify in 16 rows and eight in 32. Without the shared pass
+  // each request's drafts cost a pass of their own and plain rows win from 7 requests on one card and 6 on two; without
+  // the 32-row list four are the most that draft 3 each.
   static constexpr uint32_t kDraftRequestsOne = 6, kDraftRequestsTp = 5;
   uint32_t row_budget(uint32_t active) override {
     if (spec_k_ == 0 || active < 2) return 0;
+    const uint32_t rows = active == 2 ? 16u : 4 * active;
+    if (rows <= eng_.max_rows() && eng_.draft_pass_rows(std::vector<uint32_t>(active, rows / active - 1)) != 0) return rows;
     return active > (eng_.is_tp() ? kDraftRequestsTp : kDraftRequestsOne) ? active : 16u;   // active: none left to draft
   }
 
@@ -531,22 +554,24 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
     }
     std::vector<uint32_t> xs(rows.size()), ks(rows.size(), 0), row_off(rows.size(), 0), start_pos(rows.size(), 0);
     std::vector<std::vector<uint32_t>> drafts(rows.size());
+    std::vector<std::vector<float>> odds(rows.size());   // each draft's probability in the drafter's own choice
     std::vector<typename Engine::RowRun> runs;
     runs.reserve(rows.size());
+    std::vector<typename Engine::DraftRun> to_draft;
     std::vector<uint32_t> active_idx;
     bool need_logits = false;
-    uint32_t budget_left = 16u;
+    const uint32_t budget = std::max(16u, row_budget(uint32_t(rows.size())));
     for (size_t i = 0; i < rows.size(); ++i) {
       const uint32_t s = rows[i].slot;
       eng_.select_slot(s);
       xs[i] = *adapters_[s]->pending_id(*rows[i].sampling);
       start_pos[i] = eng_.position_of(s);
     }
-    // Reserve 1 row per active slot, then allocate drafts up to the 16-row verify budget.
+    // Reserve 1 row per active slot, then allocate drafts up to the verify list's rows.
     uint32_t active_count = 0;
     for (size_t i = 0; i < rows.size(); ++i)
       if (start_pos[i] < eng_.max_len()) ++active_count;
-    uint32_t draft_budget = budget_left > active_count ? budget_left - active_count : 0u;
+    uint32_t draft_budget = budget > active_count ? budget - active_count : 0u;
     uint32_t total_rows = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
       const uint32_t s = rows[i].slot;
@@ -562,23 +587,44 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
       ks[i] = k;
       draft_budget -= k;
       if (rows[i].drafted) *rows[i].drafted = k;
-      typename Engine::RowRun rr{s, {xs[i]}};
       if (k > 0) {
-        eng_.select_slot(s);
-        float T = 0.f;
-        uint64_t seed = 0;
+        typename Engine::DraftRun d{s, xs[i], k};
         if (!rows[i].sampling->greedy) {
           adapters_[s]->prepare_key(*rows[i].sampling);
-          T = server::dflash_temperature(*rows[i].sampling);
-          seed = adapters_[s]->request_key();
+          d.temperature = server::dflash_temperature(*rows[i].sampling);
+          d.seed = adapters_[s]->request_key();
         }
-        const runtime::dflash::DFlashDraftOut& o = eng_.propose(xs[i], k, T, seed);
-        drafts[i].resize(k);
-        for (uint32_t j = 0; j < k; ++j) {
-          drafts[i][j] = o.id(j);
-          rr.ids.push_back(drafts[i][j]);
-        }
+        to_draft.push_back(d);
       }
+    }
+    draft_all(to_draft, [&](const typename Engine::DraftRun& d, const runtime::dflash::DFlashDraftOut& o) {
+      const size_t i = std::ranges::find(rows, d.slot, &SpecRow::slot) - rows.begin();
+      for (uint32_t j = 0; j < d.k; ++j) drafts[i].push_back(o.id(j));
+      const float t = d.temperature > 0.f ? d.temperature : 1.f;
+      for (uint32_t j = 0; calib_ && j < d.k; ++j)
+        odds[i].push_back(float(server::dflash_q(o.cand_row(j), o.scores_row(j),
+                                                 runtime::dflash::DFlashDraftOut::kTopK, t)
+                                    .prob(o.id(j))));
+    });
+    if (calib_ && !to_draft.empty()) {   // the drafts are made: the verify list with the most expected ids a ms
+      const StepMs c = step_ms(*std::ranges::max_element(start_pos));
+      const double made = drafts_ms(c, ks);
+      std::vector<std::vector<double>> kept(rows.size());
+      for (size_t i = 0; i < rows.size(); ++i) {
+        double p = 1.0;
+        for (uint32_t j = 0; j < ks[i]; ++j) kept[i].push_back(p *= calib_->rate(j, odds[i][j]));
+      }
+      ks = server::deal_by_cost(kept, ks, budget,
+                                [&](const std::vector<uint32_t>& x) { return verify_ms(c, x) + made; });
+      for (size_t i = 0; i < rows.size(); ++i) {
+        drafts[i].resize(ks[i]);
+        if (rows[i].drafted) *rows[i].drafted = ks[i];
+      }
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (start_pos[i] >= eng_.max_len()) continue;
+      typename Engine::RowRun rr{rows[i].slot, {xs[i]}};
+      rr.ids.insert(rr.ids.end(), drafts[i].begin(), drafts[i].end());
       if (!rows[i].sampling->greedy) need_logits = true;
       row_off[i] = total_rows;
       total_rows += uint32_t(rr.ids.size());
@@ -610,6 +656,8 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
           a = server::accept_sampled(batch_logits_.data() + size_t(ro) * vocab_, drafts[i].data(), k, vocab_, vocab_,
                                      *rows[i].sampling, adapters_[s]->noise_at(n), runs[ri].ids);
         }
+        for (uint32_t j = 0; calib_ && j < k && j <= a.accepted; ++j)
+          calib_->observe(j, odds[i][j], j < a.accepted);
         bpend_[s] = BatchedPend{true, n, a.accepted, ro, a.next_token, drafts[i]};
         out[i].reserve(size_t(a.accepted) + 1);
         out[i].push_back(xs[i]);
@@ -646,26 +694,85 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   uint64_t drafter_key() override { return eng_.drafter_key(); }
 
   void save_state(uint32_t slot, void* host) override {
+    saving_.at(slot) = saving_[slot] || beside_;
     flush_slot(slot);
     eng_.select_slot(slot);
     adapters_[slot]->save_state(host);
   }
   void load_state(uint32_t slot, const void* host, uint32_t pos) override {
+    saved(slot);
     bpend_[slot].on = false;
     eng_.select_slot(slot);
     adapters_[slot]->load_state(host, pos);
   }
   void save_kv(uint32_t slot, uint32_t b, uint32_t e, void* host) override {
+    saving_.at(slot) = saving_[slot] || beside_;
     flush_slot(slot);
     eng_.select_slot(slot);
     adapters_[slot]->save_kv(b, e, host);
   }
   void load_kv(uint32_t slot, uint32_t b, uint32_t e, const void* host) override {
+    saved(slot);
     eng_.select_slot(slot);
     adapters_[slot]->load_kv(b, e, host);
   }
+  bool snap_beside(bool on) override {
+    eng_.snap_beside(on);
+    beside_ = on;
+    return true;
+  }
+  void snap_beside_wait() override {
+    eng_.snap_beside_wait();
+    saving_.assign(saving_.size(), false);
+  }
 
  private:
+  // Before a call that changes `slot`: its snapshot's copies have read it.
+  void saved(uint32_t slot) {
+    if (saving_.at(slot)) snap_beside_wait();
+  }
+  // Measured medians by context length (muse_verify_rows_bitwise_test --time --seqs 4 and 8, l0-int8, --draft): the
+  // verify lists of 2 to 32 rows, one request's draft pass, the shared one of 16 and of 32 rows.
+  struct StepMs {
+    uint32_t depth;
+    double v2, v4, v8, v16, v32, lone, pass16, pass32;
+  };
+  StepMs step_ms(uint32_t pos) const {
+    static constexpr StepMs kOne[] = {{4096, 28.9, 29.9, 32.3, 37.6, 51.1, 5.6, 5.9, 11.2},
+                                      {32768, 29.8, 31.3, 35.2, 42.8, 61.4, 5.6, 5.9, 11.2},
+                                      {60000, 30.6, 32.4, 37.7, 47.6, 71.1, 5.6, 5.9, 11.2}};
+    static constexpr StepMs kTp[] = {{4096, 17.3, 18.4, 20.6, 26.4, 39.0, 4.0, 4.3, 7.7},
+                                     {32768, 17.9, 19.4, 22.5, 29.8, 46.1, 4.1, 4.3, 7.7},
+                                     {60000, 18.4, 20.2, 24.2, 32.8, 51.8, 4.1, 4.3, 7.8}};
+    const auto& t = eng_.is_tp() ? kTp : kOne;
+    const size_t i = pos < t[1].depth ? 0 : 1;
+    const double f = std::max(0.0, (double(pos) - t[i].depth) / (double(t[i + 1].depth) - t[i].depth));
+    const auto at = [&](double StepMs::* m) { return t[i].*m + f * (t[i + 1].*m - t[i].*m); };
+    return {pos,
+            at(&StepMs::v2),
+            at(&StepMs::v4),
+            at(&StepMs::v8),
+            at(&StepMs::v16),
+            at(&StepMs::v32),
+            at(&StepMs::lone),
+            at(&StepMs::pass16),
+            at(&StepMs::pass32)};
+  }
+
+  double verify_ms(const StepMs& c, const std::vector<uint32_t>& ks) const {
+    uint32_t rows = 0;
+    for (uint32_t k : ks) rows += k + 1;
+    if (rows > eng_.max_rows()) return std::numeric_limits<double>::infinity();
+    return rows <= 2 ? c.v2 : rows <= 4 ? c.v4 : rows <= 8 ? c.v8 : rows <= 16 ? c.v16 : c.v32;
+  }
+  double drafts_ms(const StepMs& c, const std::vector<uint32_t>& ks) const {
+    std::vector<uint32_t> drafts;
+    for (uint32_t k : ks)
+      if (k > 0) drafts.push_back(k);
+    const uint32_t rows = drafts.size() > 1 ? eng_.draft_pass_rows(drafts) : 0;
+    return rows == 0 ? double(drafts.size()) * c.lone : rows <= 16 ? c.pass16 : c.pass32;
+  }
+
   struct BatchedPend {
     bool on = false;
     uint32_t pos = 0;
@@ -674,6 +781,23 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
     uint32_t next_id = 0;
     std::vector<uint32_t> drafts;
   };
+
+  // Every request's drafts: one pass over all of them where their blocks fit it, else a pass a request. `take` reads a
+  // request's drafts before the next pass overwrites them.
+  template <class F>
+  void draft_all(const std::vector<typename Engine::DraftRun>& runs, F&& take) {
+    std::vector<uint32_t> ks;
+    for (const auto& r : runs) ks.push_back(r.k);
+    if (runs.size() > 1 && eng_.draft_pass_rows(ks) != 0) {
+      eng_.draft_rows(runs);
+      for (const auto& r : runs) take(r, eng_.slot_draft(r.slot));
+      return;
+    }
+    for (const auto& r : runs) {
+      eng_.select_slot(r.slot);
+      take(r, eng_.propose(r.anchor, r.k, r.temperature, r.seed));
+    }
+  }
 
   void flush_slot(uint32_t s) {
     if (bpend_[s].on) {
@@ -688,7 +812,18 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   }
 
   void flush_all() {
-    for (uint32_t s = 0; s < eng_.slots(); ++s) flush_slot(s);
+    std::vector<typename Engine::CommitRun> keep;
+    for (uint32_t s = 0; s < eng_.slots(); ++s)
+      if (bpend_[s].on) keep.push_back({s, bpend_[s].accepted + 1, bpend_[s].row_off});
+    if (!keep.empty()) eng_.commit_rows(keep);
+    for (uint32_t s = 0; s < eng_.slots(); ++s) {
+      if (bpend_[s].on) {
+        bpend_[s].on = false;
+        adapters_[s]->set_pending_next(bpend_[s].next_id);
+      } else {
+        flush_slot(s);
+      }
+    }
   }
 
   Engine& eng_;
@@ -697,7 +832,10 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   bool hooked_;
   std::vector<std::unique_ptr<Adapter>> adapters_;
   std::vector<BatchedPend> bpend_;
+  bool beside_ = false;        // snap_beside
+  std::vector<bool> saving_;   // the slots whose snapshot copies may still run
   std::vector<float> batch_logits_;
+  std::optional<server::DraftCalib> calib_;   // set_draft_stop
 };
 
 }  // namespace cli::muse

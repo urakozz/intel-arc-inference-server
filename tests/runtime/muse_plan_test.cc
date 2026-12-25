@@ -224,16 +224,20 @@ int main() {
     const size_t commit_taps = size_t(rm::kDflashM) * rm::kDflashTaps * d.hidden * 2;      // a row step's kept rows
     for (uint32_t tw : {1u, 2u}) {
       CHECK(rm::muse_dflash_bytes(d, 1, tw) > tw * staging);
-      for (uint32_t seqs = 2; seqs <= rm::kMaxSeqs; ++seqs)
-        // the verify scratch is the plan's with several requests (sizes), the drafter's with one: counted once
-        CHECK_EQ(rm::muse_dflash_bytes(d, seqs, tw) + rm::verify_scratch_bytes(d, tw),
-                 rm::muse_dflash_bytes(d, 1, tw) + (seqs - 1) * ring_pair * (8u / tw) + commit_taps);
+      // the verify scratch is the plan's with several requests (sizes), the drafter's with one: counted once; several
+      // also have the kept rows' staging and the scratch of a draft pass of 32 rows in place of 16 (at most 64 MB)
+      const size_t one = rm::muse_dflash_bytes(d, 1, tw) + ring_pair * (8u / tw) + commit_taps;
+      const size_t two = rm::muse_dflash_bytes(d, 2, tw) + rm::verify_scratch_bytes(d, tw);
+      CHECK(two > one && two - one < (size_t(64) << 20));
+      for (uint32_t seqs = 3; seqs <= rm::kMaxSeqs; ++seqs)   // each further request: its rings and a control block
+        CHECK_EQ(rm::muse_dflash_bytes(d, seqs, tw),
+                 rm::muse_dflash_bytes(d, 2, tw) + (seqs - 2) * (ring_pair * (8u / tw) + 128));
       for (bool pf_w4a8 : {false, true}) {   // a second request: its rings, its global K/V and the row steps' scratch
         const rm::Plan one = rm::plan(d, 4096, pf_w4a8, 1, tw);
         CHECK_EQ(rm::sizes(d, 4096, pf_w4a8, 2, tw).total() - rm::sizes(d, 4096, pf_w4a8, 1, tw).total(),
                  one.persistent.ring_k + one.persistent.ring_v +
                      size_t(4096) * (rm::bytes_per_pos(d, 2, tw) - rm::bytes_per_pos(d, 1, tw)) +
-                     rm::verify_scratch_bytes(d, tw));
+                     rm::verify_scratch_bytes(d, tw, rm::kRowsMost) + rm::tp_mail_bytes(d.hidden) + rm::tp_ctr_bytes(d.hidden));
       }
     }
     // a call's chunks: (tapped positions, the ring's window whole at `at`)
@@ -259,7 +263,7 @@ int main() {
       return chunks;
     };
     const uint32_t starts[] = {0, 64, 1984, 2048, 4096, 6144, 12352};
-    const uint32_t lens[] = {1, 63, 64, 320, 1023, 1024, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 10000, 32785};
+    const uint32_t lens[] = {1, 63, 64, 320, 384, 448, 449, 1023, 1024, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 10000, 32785};
     for (uint32_t tw : {1u, 2u}) {
       for (bool pf_w4a8 : {false, true}) {
         for (bool det : {false, true}) {

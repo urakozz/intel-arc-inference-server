@@ -85,6 +85,15 @@ the reduce; DSpine's bridge linears (gemv_bf16) their bf16 weights; a tp card's 
 --cross-us a crossing plus its rows' fp32 sums at --link-gbs. Qwen3.8-27B's tp drafter: tp_dflash_test <model> <drafter> cost <depth> with B70_TP_LAUNCHES.
 
 usage: step_budget.py --draft <rounds.out> [--gbs 600]
+
+--recorded (--model muse-glimmer-1.5): a file of one pass's or one list's launches in their order, a line each
+  launch <variant> <entry> <x>x<y>x<z groups> <us it adds> <us nothing ran before it>
+a prompt pass, a decode or verify list, the drafter's list, one card's or a tp card's: what it is follows from the
+variants. The rows, the chunks and their positions come from the grids; --depth is the context of a decode list,
+--requests its requests, --at the position of a prompt chunk recorded alone. Compute, bytes and link as --prompt counts them; the time in which nothing ran on the card is
+a row of its own, its floor the launches x --launch-us.
+
+usage: step_budget.py --recorded <launches.txt> --model muse-glimmer-1.5 [--depth 4096] [--requests 1]
 """
 import argparse
 import re
@@ -1232,10 +1241,186 @@ def draft(a):
                   f"{walls[name]:.3f} | {(fl_sum + gap_floor) / walls[name] * 100:.0f} % |")
 
 
+MUSE = dict(H=6656, q=32, kv=2, hd=128, I=19968, V=202048, layers=52, window=2048, wgroup=256, kvgroup=32,
+            draft=dict(q=32, kv=8, hd=128, I=19968, ring=2048, taps=5, rank=256))
+MUSE_GROUPS = ["linears q|k|v|g", "linears o_proj", "linears gate|up", "linears down", "head", "unpacking the weights",
+               "attention prep", "attention, sliding", "attention, global", "attention reduce + gate", "K and V widened",
+               "norms, residual", "tp exchange", "SwiGLU", "embedding, taps",
+               "drafter linears", "drafter convolutions (bf16 linears)", "drafter attention", "drafter norms, glue",
+               "drafter top 16, selector", "other"]
+
+
+def muse_launches(ls, depth, reqs, at=0):
+    """(group, {dtype: FLOPs}, {memory: bytes}, crossings) of each launch (variant, entry, x, y, z) of a pass or list."""
+    m, d = MUSE, MUSE["draft"]
+    H, hd = m["H"], m["hd"]
+    names = " ".join(v for v, *_ in ls)
+    t = 2 if "KV1_" in names or re.search(r"_TP\b|_TP ", names + " ") else 1
+    qn, kvn, I, V = m["q"] // t * hd, m["kv"] // t * hd, m["I"] // t, m["V"] // t
+    i4k = lambda k, n: k * n / 2 + k / m["wgroup"] * n * 4       # codes, an fp16 scale and offset a 256-k group
+    kv4 = 2 * (kvn / 2 + kvn / m["kvgroup"] * 4)                 # a position of a global layer's K and V
+    out, pos, C, prev, rows, sub = [], at, 0, "", 0, 0
+    for v, e, x, y, z in ls:
+        M = num(r"_M(\d+)", v, rows) or rows
+        f, b, cross = {}, {}, 0
+        prompt = "_M4096_" in v or "_pf_" in v or v.startswith("pf_")
+        if e == "muse_embed":
+            g, rows = "embedding, taps", y
+            if prompt:
+                pos, C = pos + C, y
+            b = dict(bytes=y * (i4k(H, 1) + H * 2))
+        elif e in ("muse_sm_fq4", "muse_sm_bf16") or e.startswith("muse_sm_fq4"):
+            col = 32 if "_C2" in v else 16
+            n = x * col
+            if e == "muse_sm_bf16":
+                k, g, w = H, "drafter convolutions (bf16 linears)", H * n * 2
+            else:
+                k = H
+                if n == V:
+                    g = "head"
+                elif prev in ("df_qkv_prep", "df_attn_part", "df_attn_reduce", "df_conv_prep", "df_silu_mul") or \
+                        "drafter" in (out[-1][0] if out else ""):
+                    g = "drafter linears"
+                    k = d["q"] // t * d["hd"] if prev == "df_attn_reduce" else d["I"] // t if prev == "df_silu_mul" else H
+                elif n == H:
+                    k, g = (I, "linears down") if prev == "muse_swiglu_q_sg" else (qn, "linears o_proj")
+                else:
+                    g = "linears gate|up" if n == 2 * I else "linears q|k|v|g"
+                w = i4k(k, n)
+            r = 32 if "_M32" in v else 8 if v.endswith("_M8") else min(rows, 16) or 16
+            f = dict(bf16=2.0 * r * k * n)
+            b = dict(bytes=w + r * (k * 2 + n * 4))
+        elif "pf_gemm" in e:
+            n = y * (64 if "fq4" in e else 256)
+            c = C
+            if n == H:
+                k, g = (I, "linears down") if prev.startswith("muse_swiglu") else (qn, "linears o_proj")
+            else:
+                k, g = H, "linears gate|up" if n == 2 * I else "linears q|k|v|g"
+            i8 = "w4a8" in e
+            f = {"int8" if i8 else "bf16": 2.0 * c * k * n}
+            b = dict(bytes=(k * n * 2 if e == "pf_gemm" else i4k(k, n)) + c * (k * (1 if i8 else 2) + n * 2))
+        elif e == "muse_dequant":
+            g, b = "unpacking the weights", dict(bytes=i4k(y * 8, x * 256) + y * 8 * x * 256 * 2)
+        elif e.startswith("muse_attn_prep"):
+            g, w = "attention prep", (2 * qn + 2 * kvn) * (2 if prompt else 4)
+            b = dict(bytes=y * (w + 2 * qn * 2 + (kv4 if "_W0" in v else 2 * kvn * 2)))
+        elif e in ("muse_attn_decode", "muse_attn_decode_shared"):
+            sl = "_W2048" in v
+            n = min(depth, m["window"]) if sl else depth
+            blocks = -(-n // 64) if sl else min(y, -(-n // 32))
+            g = "attention, sliding" if sl else "attention, global"
+            f = dict(bf16=M * n * (qn * 2 * 3))   # the scores, the values by a high and a low half of the weights
+            b = dict(bytes=reqs * n * (2 * kvn * 2 if sl else kv4) + M * qn * 2 + M * qn // hd * blocks * (hd + 2) * 4)
+        elif e.startswith("muse_attn_reduce"):
+            sl = "_W2048" in v
+            n = min(depth, m["window"]) if sl else depth
+            blocks = -(-n // 64) if sl else min(256 * t, -(-n // 32))
+            g, b = "attention reduce + gate", dict(bytes=M * (qn // hd * blocks * (hd + 2) * 4 + qn * 4))
+        elif e in ("muse_quant_row", "muse_gate_q_tab"):
+            c = y
+            g, b = "attention reduce + gate", dict(bytes=c * qn * (4 if e == "muse_quant_row" else 5 if "_I8" in v else 6))
+        elif e == "muse_kv_widen":
+            g, b = "K and V widened", dict(bytes=x * 16 * (kv4 + 2 * kvn * 2))
+        elif e == "muse_pf_flash_attn":
+            sl = "_W2048" in v
+            c = x * 2
+            p0 = pos + (0 if sl else sub)   # a global layer's rows go in several launches
+            cap = m["window"] if sl else 1 << 40
+            keys = span(p0 + c, cap) - span(p0, cap)
+            sub = 0 if sl or sub + c >= C else sub + c
+            n = min(p0 + c, m["window"] + c) if sl else p0 + c
+            g = "attention, sliding" if sl else "attention, global"
+            f = dict(bf16=keys * qn * 4.0)
+            b = dict(bytes=n * 2 * kvn * 2 + c * qn * 4)
+        elif e.startswith("muse_post_a"):
+            if e.endswith("_tp") and not prompt:
+                g, b, cross = "tp exchange", dict(bytes=M * H * 6, link=M * H * 2), 1
+            elif e.startswith("muse_post_add"):
+                g = "norms, residual"
+                b = dict(bytes=y * H * (2 * (2 if e.endswith("_tp") else 1) + 4 + (1 if "_I8" in v else 2)) + H * 8)
+            else:
+                g, b = "norms, residual", dict(bytes=M * H * 6)
+        elif e == "muse_post_h":
+            g, b = "norms, residual", dict(bytes=M * H * 6 + H * 8)
+        elif e in ("muse_post_norm_q", "muse_norm_q"):
+            c = y if prompt else M
+            g, b = "norms, residual", dict(bytes=c * H * (3 if "_I8" in v else 4) + H * 4)
+        elif e.startswith("muse_swiglu"):
+            c = y
+            g, b = "SwiGLU", dict(bytes=c * I * ((2 * 2 + (1 if "_I8" in v else 2)) if prompt else 10))
+        elif e == "muse_head" or "argmax" in e:
+            g, b = "head", dict(bytes=0 if "stage2" in e else y * V * (8 if e == "muse_head" else 4))
+        elif e in ("muse_df_tap_copy", "muse_df_embed"):
+            g, b = "embedding, taps", dict(bytes=y * H * (4 if e == "muse_df_tap_copy" else 6))
+        elif e == "muse_df_mail_sum":
+            g, b, cross = "tp exchange", dict(bytes=y * H * 8, link=y * H * 2), 1
+        elif e in ("muse_df_topk_send", "muse_df_topk_merge"):
+            g, b, cross = "tp exchange", dict(bytes=x * 16 * 8, link=x * 16 * 8), 1
+        elif e in ("df_attn_part", "df_attn_reduce", "df_qkv_prep"):
+            q, kv = d["q"] // t * d["hd"], d["kv"] // t * d["hd"]
+            r = num(r"_M(\d+)", v, 16)
+            parts = d["q"] // t * (d["ring"] // 64) * r * (d["hd"] + 2) * 4
+            n = min(depth, d["ring"])
+            g = "drafter attention"
+            b = dict(bytes=dict(df_attn_part=(z if z > 1 else 1) * n * kv * 4 + r * q * 6 + parts,
+                                df_attn_reduce=parts + r * (q * 4 + 2 * kv * 4 + q * 2),
+                                df_qkv_prep=r * ((q + 2 * kv) * 4 + q * 10 + 2 * kv * 4))[e])
+        elif e in ("df_norm", "df_conv_prep", "df_conv_add", "df_silu_mul"):
+            r = y
+            g = "drafter norms, glue"
+            b = dict(bytes=r * (d["I"] // t * 10 if e == "df_silu_mul" else H * (10 if e == "df_norm" else 8 if e == "df_conv_prep" else 12)))
+        elif e.startswith("df_topk") or e == "df_select":
+            g, b = "drafter top 16, selector", dict(bytes=y * V * 4 if e.endswith("stage1") else 0)
+        else:
+            g = "other"
+        if e.startswith("muse_") or e.startswith("df_") or "gemm" in e:
+            if e != "muse_dequant":
+                prev = e
+        out.append((g, f, b, cross))
+    return out, t
+
+
+def recorded(a):
+    ls = []
+    for l in open(a.profile):
+        w = l.split()
+        if w and w[0] == "launch":
+            ls.append((w[1], w[2], *map(int, re.split("[x,]", w[3])), float(w[4]), float(w[5])))
+    work, t = muse_launches([l[:5] for l in ls], a.depth, a.requests or 1, a.at)
+    peak = {"bf16": 32 * 2048 * a.ghz * 1e9, "int8": 2 * 32 * 2048 * a.ghz * 1e9}
+    us, n, fl, fp, by = defaultdict(float), defaultdict(int), defaultdict(Floor), defaultdict(float), defaultdict(float)
+    for (g, f, b, cross), l in zip(work, ls):
+        us[g] += l[5]
+        n[g] += 1
+        fl[g].add(compute=sum(x / peak[d] for d, x in f.items()) * 1000, bytes=b.get("bytes", 0) / (a.gbs * 1e6),
+                  link=b.get("link", 0) / (a.link_gbs * 1e6) + cross * a.cross_us / 1000, launches=a.launch_us / 1000)
+        fp[g] += sum(f.values())
+        by[g] += b.get("bytes", 0)
+    total, idle = sum(us.values()) / 1000, sum(l[6] for l in ls) / 1000
+    print(f"{open(a.profile).readline().strip(' #').strip()}; {'a tp card' if t == 2 else 'one card'}")
+    print("| group | launches | GFLOP | MB | floor ms | measured ms | % of floor | over the floor, ms | bound by |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    tot = 0.0
+    for g in MUSE_GROUPS:
+        if g in us:
+            x, ms = fl[g].ms(), us[g] / 1000
+            tot += x
+            print(f"| {g} | {n[g]} | {fp[g] / 1e9:,.0f} | {by[g] / 1e6:,.0f} | {x:.2f} | {ms:.2f} | {x / ms * 100:.0f} % | "
+                  f"{ms - x:.2f} | {fl[g].bound()} |")
+    print(f"| launches (sum) | {len(ls)} | {sum(fp.values()) / 1e9:,.0f} | {sum(by.values()) / 1e6:,.0f} | {tot:.2f} | {total:.2f} | "
+          f"{tot / total * 100:.0f} % | {total - tot:.2f} | |")
+    print(f"| nothing ran on the card | | | | 0.00 | {idle:.2f} | | {idle:.2f} | |")
+    sent = sum(l[3] * MUSE["H"] * 2 for l in ls if l[1] == "muse_post_add_q_tp")
+    if sent:
+        print(f"| (beside the launches: rows to the other card) | | | {sent / 1e6:,.0f} | {sent / (a.link_gbs * 1e6):.2f} | | | | link |")
+    print(f"| start to end | | | | {tot:.2f} | {total + idle:.2f} | {tot / (total + idle) * 100:.0f} % | {total + idle - tot:.2f} | |")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("profile")
-    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(set(MODELS) | set(PROMPT)))
+    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(set(MODELS) | set(PROMPT) | {"muse-glimmer-1.5"}))
     ap.add_argument("--device", default="0")
     ap.add_argument("--wall", type=float, help="the list's wall ms when the file has no wall line")
     ap.add_argument("--experts", type=float, help="distinct routed experts a layer")
@@ -1262,7 +1447,11 @@ def main():
     ap.add_argument("--chunk", type=int, default=4096, help="--prompt with no profile: the chunk rows")
     ap.add_argument("--draft", action="store_true", help="the DFlash drafter's lists (qwen4_dflash_rounds --launches)")
     ap.add_argument("--audio", action="store_true", help="--prompt: d1-Omni-2B's audio encoder (--audio-seconds runs)")
+    ap.add_argument("--at", type=int, default=0, help="--recorded: the position of a prompt pass's first row")
+    ap.add_argument("--recorded", action="store_true", help="the profile is a file of launch lines (Muse Glimmer 1.5)")
     a = ap.parse_args()
+    if a.recorded:
+        return recorded(a)
     if a.draft:
         return draft(a)
     if a.prompt:

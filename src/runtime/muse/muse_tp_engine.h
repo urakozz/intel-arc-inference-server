@@ -50,7 +50,10 @@ class MuseTpEngine {
   uint32_t position_of(uint32_t slot) const { return lead().position_of(slot); }
 
   std::vector<uint32_t> verify_rows(const std::vector<RowRun>& runs, std::vector<float>* logits_out = nullptr);
-  void commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off = 0);
+  uint32_t max_rows() const { return lead().max_rows(); }
+  using CommitRun = MuseEngine::CommitRun;
+  void commit_rows(const std::vector<CommitRun>& runs);
+  void commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off = 0) { commit_rows({{slot, keep_n, row_off}}); }
 
   uint32_t step(uint32_t id, uint32_t pos);
   uint32_t prefill(const std::vector<uint32_t>& ids, double* seconds = nullptr,
@@ -65,6 +68,10 @@ class MuseTpEngine {
   uint64_t drafter_key() const { return lead().drafter_key(); }
 
   const dflash::DFlashDraftOut& propose(uint32_t anchor, uint32_t k, float temperature = 0.0f, uint64_t seed = 0);
+  using DraftRun = MuseEngine::DraftRun;
+  void draft_rows(const std::vector<DraftRun>& runs);
+  uint32_t draft_pass_rows(const std::vector<uint32_t>& ks) const { return lead().draft_pass_rows(ks); }
+  const dflash::DFlashDraftOut& slot_draft(uint32_t slot) const { return cards_[0]->slot_draft(slot); }
   void verify_spec(const std::vector<uint32_t>& ids, std::vector<float>& logits_out);
   std::vector<uint32_t> verify_spec_greedy(const std::vector<uint32_t>& ids);
   void commit_spec(uint32_t keep_n);
@@ -96,6 +103,11 @@ class MuseTpEngine {
   void load_state(const void* host, uint32_t pos);
   void save_kv(uint32_t begin, uint32_t end, void* host);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // them. The caller waits before it changes the request they read.
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait();
 
   std::vector<float> logits();
   void read_logits(std::span<float> dst);
@@ -137,6 +149,8 @@ class MuseTpEngine {
   MuseEngine& lead() { return *cards_[0]; }
   const MuseEngine& lead() const { return *cards_[0]; }
   void run_lists(std::array<l0::CmdList*, 2> lists, const char* what, bool check_crossings = true);
+  // each card's closed lists, in order, as one submission
+  void run_lists(std::array<std::vector<ze_command_list_handle_t>, 2> lists, const char* what, bool check_crossings);
   void check_crossings(const char* what);
   // A call failed with the crossings' state unknown: its requests (call_slots_; the selected one without any) lose
   // their state, and the crossings restart before the next call. The other requests' buffers were not written.
@@ -162,9 +176,10 @@ class MuseTpEngine {
   // The requests whose state is not valid until their own reset() or load_state(): those of a call that failed, the
   // one whose prompt pass stopped part way.
   std::vector<bool> lost_;
-  std::vector<uint32_t> call_slots_;   // the requests of a call over several (verify_rows, commit_slot)
+  std::vector<uint32_t> call_slots_;   // the requests of a call over several (verify_rows, commit_rows)
   BlockHook block_hook_;
   bool in_mid_hook_ = false;
+  bool snap_beside_ = false;
   uint32_t mid_hook_pos_ = 0;
   size_t vision_skipped_ = 0;
   double load_seconds_ = 0.0;

@@ -902,6 +902,12 @@ BatchEngineIface::Chunk Scheduler::next_chunk(const Job& j, bool cut) {
   const uint32_t engine_cut = engine_.prefill_cut(slot, j.prefilled, n);
   if (engine_cut != 0) n = std::min(n, engine_cut);
   else if (cut && opts_.chunk != 0) n = std::min(n, opts_.chunk);
+  if (const uint32_t w = cut && opts_.stall_ms > 0 ? engine_.cut_rows() : 0; w != 0 && n > w) {
+    // a call beside decoding requests: up to `w` rows, ending on the grid; its cut's last rows whole where fewer than
+    // the engine's floor would be left
+    const uint32_t cut_n = (j.prefilled + w) / kPassRowAlign * kPassRowAlign - j.prefilled;
+    if (n - cut_n >= engine_.min_pass_rows()) n = cut_n;
+  }
   if (j.system_at > j.prefilled) n = std::min(n, j.system_at - j.prefilled);   // a call ends at this snapshot point too
   // a cut at the prompt's grid point, where the engine copies the state inside a pass: the chunk goes on to the next
   // cut after it, the point's snapshot taken during the call (the tail's few ids no call of their own)
@@ -2176,6 +2182,7 @@ bool Scheduler::tick() {
     const bool prefill = prefill_plan(call);
     double pf_ms = 0;
     if (prefill) {
+      ready_now();   // a prompt call is far longer than a step: the last step's ids go out before it, not at its first wait
       std::exception_ptr error;
       const double t0 = now();
       try {

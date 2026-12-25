@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -19,6 +20,7 @@
 #include "loader/muse15_layout.h"
 #include "loader/muse15_repack.h"
 #include "model/muse15.h"
+#include "runtime/control.h"
 #include "runtime/dflash/dflash_control.h"
 #include "runtime/muse/muse_dflash.h"
 #include "runtime/muse/muse_sizes.h"
@@ -34,7 +36,7 @@
 //   lm_head GEMV -> muse_head (soft cap) -> argmax (ctrl.out_token[0]; it also sets the next current token and
 //   advances ctrl.pos)
 //
-// The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: short chunks (C <= 320) use
+// The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: short chunks (direct_rows) use
 // direct on-the-fly FQ4 GEMM (muse_pf_gemm_fq4); longer chunks use exact muse_dequant + pf_gemm_T0_B16_RG8 by default,
 // or opt-in native group-256 W4A8 (muse_pf_gemm_w4a8_RG8 + fused OUT_I8 muse_prep_M4096_I8, zero dequant) when
 // pf_w4a8 is set (--prefill-backend l0-int8); muse_pf_attn.cl's PAIR RB=2 flash attention; then the last row's head and argmax.
@@ -70,7 +72,32 @@ class MuseEngine {
     std::vector<uint32_t> ids;
   };
   std::vector<uint32_t> verify_rows(const std::vector<RowRun>& runs, std::vector<float>* logits_out = nullptr);
-  void commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off = 0);
+  // The rows a verify_rows list takes: 16, or 32 with several requests where the build holds the linears' 32-row forms.
+  uint32_t max_rows() const;
+  // A verify_rows call's list: its rows (M: the list's), its Controls (one a 16 rows) and each row's result in them.
+  struct RowsCall {
+    uint32_t total = 0, M = 2;
+    bool shared = false;
+    std::array<Control, 2> ctrl{};
+    size_t bytes() const { return (M > kDflashM ? 2 : 1) * sizeof(Control); }
+    struct Out {
+      uint32_t id, value;   // value: a card's best logit (fp32 bits), two cards only
+    };
+    Out out(const Control* c, uint32_t row) const {
+      const Control& h = c[row / kDflashM];
+      const uint32_t i = row % kDflashM;
+      return M > 8 ? Out{h.wide_out[i], h.deep_out[i]} : Out{h.out_token[i], h.out_value[i]};
+    }
+  };
+  RowsCall rows_call(const std::vector<RowRun>& runs) const;
+  void note_rows(const std::vector<RowRun>& runs);   // before the list: it may fail part way
+  // Keeps the first `keep_n` rows of a request's run in the last verify_rows, which starts at row `row_off` of its list.
+  // Several requests' runs commit together: the drafter reads all their rows in one submission.
+  struct CommitRun {
+    uint32_t slot = 0, keep_n = 0, row_off = 0;
+  };
+  void commit_rows(const std::vector<CommitRun>& runs);
+  void commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off = 0) { commit_rows({{slot, keep_n, row_off}}); }
 
   // Runs `id` at position `pos` through the model; returns the greedy next id.
   uint32_t step(uint32_t id, uint32_t pos);
@@ -101,6 +128,16 @@ class MuseEngine {
   // Speculative round: propose k (1..15) drafts from anchor at pos_, verify [anchor, drafts...] without advancing
   // pos_, then commit_spec(keep_n) to advance pos_ by keep_n (1..n) and project only those committed tap rows.
   const dflash::DFlashDraftOut& propose(uint32_t anchor, uint32_t k, float temperature = 0.0f, uint64_t seed = 0);
+  // Drafts for several requests in one pass (MuseDFlash::draft_rows), each at its own position; slot_draft reads one's.
+  struct DraftRun {
+    uint32_t slot = 0, anchor = 0, k = 0;
+    float temperature = 0.0f;
+    uint64_t seed = 0;
+  };
+  void draft_rows(const std::vector<DraftRun>& runs);
+  uint32_t draft_pass_rows(const std::vector<uint32_t>& ks) const { return drafter_ ? drafter_->pass_rows(ks) : 0; }
+  const dflash::DFlashDraftOut& slot_draft(uint32_t slot) const { return drafter_->slot_out(slot); }
+  std::vector<MuseDFlash::SlotDraft> slot_drafts(const std::vector<DraftRun>& runs) const;
   void verify_spec(const std::vector<uint32_t>& ids, std::vector<float>& logits_out);
   // GPU-argmax speculative verify for greedy rounds: reads back only Control (256 B) instead of M x vocab fp32 logits.
   std::vector<uint32_t> verify_spec_greedy(const std::vector<uint32_t>& ids);
@@ -140,6 +177,11 @@ class MuseEngine {
   void load_state(const void* host, uint32_t pos);
   void save_kv(uint32_t begin, uint32_t end, void* host);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // them. The caller waits before it changes the request they read.
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait();
   // The last step's soft-capped fp32 logits.
   std::vector<float> logits();
   void read_logits(std::span<float> dst);
@@ -252,7 +294,7 @@ class MuseEngine {
   void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam, uint32_t M = 1,
             void* part_out = nullptr);
   void record(l0::CmdList& L, Prof* prof);
-  void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, bool shared = false);
+  void record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, Prof* prof, bool shared = false);
   void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices,
                     uint32_t tap_row0 = 0, uint32_t tap_rows = 0);
   void ensure_verify_scratch();
@@ -275,6 +317,8 @@ class MuseEngine {
   l0::Queue q_;
   l0::Fence fence_;
   l0::CmdList imm_;
+  std::unique_ptr<l0::CmdList> snap_copy_;   // the snapshots' copies under snap_beside (the copy engine, lazy)
+  bool snap_beside_ = false;
   model::Muse15Desc d_;
   Tp tp_{};
   uint32_t max_len_;

@@ -68,8 +68,8 @@ The DSpark rows run `--spec mtp`, the drafter inside the model's own release; th
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 146 | 169 | 199 | 207 | 75 | 210 | 56 | 91 | 193 |
-| Two cards, `tp` | 190 | 218 | 246 | 270 | 101 | 274 | 82 | 113 | 246 |
+| One card | 151 | 169 | 207 | 237 | 77 | 205 | 56 | 81 | 186 |
+| Two cards, `tp` | 206 | 232 | 279 | 301 | 111 | 286 | 81 | 98 | 262 |
 
 ### Qwen3.8-27B
 
@@ -98,8 +98,8 @@ for the 16-request cells.
 | Qwen3.8-27B | One card | 121 | - | - | 302 | - |
 | Qwen3.8-27B | Two cards, `tp` | 179 | - | - | 402 | - |
 | Qwen3.8-27B | Two cards, `replica` | - | - | - | - | 452 |
-| Muse Glimmer 1.5 30B | One card | 102 | 132 | 157 | 178 | - |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | 147 | 186 | 211 | 251 | - |
+| Muse Glimmer 1.5 30B | One card | 104 | 149 | 201 | 253 | - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 153 | 223 | 283 | 358 | - |
 | Inkling 2 Mini | One card | 164 | - | - | 236 | - |
 | Inkling 2 Mini | Two cards, `tp` | 205 | - | - | 329 | - |
 | Inkling 2 Mini | Two cards, `replica` | - | - | - | - | 395 |
@@ -141,10 +141,10 @@ flag alone); **bf16** is the default pass.
 | Inkling 2 Mini | One card | int8 | 6,052 | 5,130 |
 | Inkling 2 Mini | Two cards, `tp` | bf16 | 7,979 | 7,748 |
 | Inkling 2 Mini | Two cards, `tp` | int8 | 10,699 | 9,869 |
-| Muse Glimmer 1.5 30B | One card | bf16 | 1,893 | 1,802 |
-| Muse Glimmer 1.5 30B | One card | int8 | 3,558 | 2,911 |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | bf16 | 3,491 | 3,562 |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | int8 | 5,705 | 5,095 |
+| Muse Glimmer 1.5 30B | One card | bf16 | 1,967 | 1,851 |
+| Muse Glimmer 1.5 30B | One card | int8 | 3,784 | 3,056 |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | bf16 | 3,631 | 3,612 |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | int8 | 5,963 | 5,315 |
 | Qwen3.8-27B | One card | bf16 | 2,088 | 1,707 |
 | Qwen3.8-27B | One card | int8 | 3,386 | 2,846 |
 | Qwen3.8-27B | Two cards, `tp` | bf16 | 3,696 | 3,200 |

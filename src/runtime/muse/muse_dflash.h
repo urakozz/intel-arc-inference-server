@@ -15,6 +15,7 @@
 #include "l0/queue.h"
 #include "model/dflash.h"
 #include "runtime/dflash/dflash_control.h"
+#include "runtime/dflash/dflash_rows.h"
 #include "runtime/muse/muse_sizes.h"
 
 // Muse Glimmer 1.5's DFlash 2 drafter on one card (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant):
@@ -63,6 +64,18 @@ class MuseDFlash {
   // rings at positions [pos, pos + n).
   void project_commit(uint32_t pos, uint32_t n, uint32_t row_off = 0);
 
+  // One request's kept rows of a step of several requests: rows [row_off, row_off + n) of step_taps_ into `slot`'s
+  // rings at [pos, pos + n).
+  struct SlotRows {
+    uint32_t slot = 0, pos = 0, n = 0, row_off = 0;
+  };
+  // The projection of the kept rows of every request of one step, as one submission: the step's rows (at most kM) go
+  // through fc, the norm and the layers' k||v once, then each request's rows are stored into its rings. A row's bits are
+  // project_commit's.
+  void project_rows(const std::vector<SlotRows>& rows);
+  // The closed lists of project_rows, in order; valid until the next call.
+  std::vector<ze_command_list_handle_t>& prepare_project_rows(const std::vector<SlotRows>& rows);
+
   // Projects `n` (1..2048) prefill tap rows from pf_taps_ lane `lane` into the active slot's 5 sliding KV rings at
   // [pos0, pos0 + n).
   void project_prefill(uint32_t pos0, uint32_t n, uint32_t lane = 0);
@@ -76,6 +89,23 @@ class MuseDFlash {
   l0::CmdList& prepare_draft(uint32_t anchor, uint32_t pos, uint32_t k, float temperature = 0.0f, uint64_t seed = 0);
   const dflash::DFlashDraftOut& draft_out() const { return *static_cast<const dflash::DFlashDraftOut*>(out_->ptr()); }
   l0::CmdList& prepare_project_commit(uint32_t pos, uint32_t n, uint32_t row_off = 0);
+
+  // One request's part of a draft pass over several: k (1..7) drafts after `anchor` at `pos`.
+  struct SlotDraft {
+    uint32_t slot = 0, anchor = 0, pos = 0, k = 0;
+    float temperature = 0.0f;
+    uint64_t seed = 0;
+  };
+  static constexpr uint32_t kRowsDraftMost = kernels::dflash::kR;   // a request's drafts in such a pass
+  // The rows of the list one pass over these requests' drafts takes, their blocks packed; 0: no list whose kernels the
+  // build holds takes them.
+  uint32_t pass_rows(const std::vector<uint32_t>& ks) const;
+  // Drafts for every request of `runs` in one pass, each what draft() gives it alone; slot_out reads a request's.
+  void draft_rows(const std::vector<SlotDraft>& runs);
+  l0::CmdList& prepare_draft_rows(const std::vector<SlotDraft>& runs);
+  const dflash::DFlashDraftOut& slot_out(uint32_t slot) const {
+    return rows_out_->as<const dflash::DFlashDraftOut>()[rows_block_.at(slot)];
+  }
 
   void reset();
 
@@ -108,7 +138,19 @@ class MuseDFlash {
   void upload_fq4(const std::string& bin_name, const std::vector<uint32_t>& codes, const std::vector<uint16_t>& scale,
                   const std::vector<uint16_t>& offset, uint32_t K, uint32_t N, Fq4Linear& dst);
   void record_draft_list(uint32_t slot);
+  // The pass over several requests: its rows, its blocks (requests), the rings its blocks read.
+  struct RowsList {
+    uint32_t M = 0, blocks = 0;
+    std::vector<uint32_t> slots;   // block z reads slots[z]'s rings
+    l0::CmdList list;
+  };
+  void record_draft_rows(RowsList& r);
+  // launch_sm_* over M > 16 rows, 16 at a time
+  void launch_rows_fq4(l0::CmdList& L, const Fq4Linear& w, const void* A, void* C, uint32_t M, uint32_t N);
+  void launch_rows_bf16(l0::CmdList& L, const void* B, const void* A, void* C, uint32_t M, uint32_t K, uint32_t N);
   void record_project_list(uint32_t slot);
+  void record_project_kv(l0::CmdList& L, const void* taps, uint32_t M, void* kv);
+  void record_ctx_store(l0::CmdList& L, const void* ctl, uint32_t slot, uint32_t row_off);
   void launch_sm_fq4(l0::CmdList& L, const Fq4Linear& w, const void* A, void* C, uint32_t M, uint32_t N,
                      uint32_t n_off = 0);
   void launch_sm_fq4_raw(l0::CmdList& L, const void* codes, const void* scale, const void* offset, uint32_t K,
@@ -149,6 +191,17 @@ class MuseDFlash {
   std::unique_ptr<l0::Mem> pf_bf16_, pf_f32_, pf_x_;
 
   std::vector<l0::CmdList> draft_lists_, project_lists_;
+  // project_rows: the step's rows to kv_ (at most 8 rows, at most 16), and one ring store a (slot, first row), recorded
+  // when first used; rows_ctl_: two control blocks a slot, one a half
+  std::vector<l0::CmdList> rows_kv_lists_;
+  std::map<std::pair<uint32_t, uint32_t>, l0::CmdList> rows_store_lists_;
+  std::vector<ze_command_list_handle_t> rows_handles_;
+  std::unique_ptr<l0::Mem> rows_ctl_;
+  // draft_rows: its lists, the row table and each row's id to embed, and per block a Control and a readback
+  std::vector<std::unique_ptr<RowsList>> rows_lists_;
+  std::unique_ptr<l0::Mem> rows_table_, rows_ids_, rows_cur_, rows_out_;
+  std::vector<uint32_t> rows_block_;   // per slot its block in the last pass
+  std::vector<dflash::SeqsList> rows_forms_;   // the lists whose kernels the build holds, ascending
   l0::Fence fence_;
   uint64_t key_ = 0;
   size_t device_bytes_ = 0;

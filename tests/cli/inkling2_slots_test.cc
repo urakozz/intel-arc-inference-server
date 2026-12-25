@@ -25,6 +25,8 @@
 //       form): the row the lookup answers is held to its K, left out of the draft pass, and dealt beside the drafter's
 //       rows by the odds its drafts are kept - all 3 at 0.97, none at 0.05, told through SpecRow::proposed; alone it
 //       verifies all 7. Every request's ids are its ids alone.
+//   S13 an engine that verifies a request of a row step by the request's own list, whose rows move the engine's position
+//       until the commit: the slot's position is the last id kept, what the prefix cache stores the answer at.
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -216,6 +218,12 @@ struct MockRows : MockInk {
     drafted.clear();
     for (const DraftRun& r : runs) drafted.push_back(r.slot);
     MockInk::draft_rows(runs);
+  }
+  // S13: a verified request's position is past its list's rows (4 or 8) until its commit
+  bool own_lists = false;
+  uint32_t pos() const {
+    const size_t n = seqs[cur].verified.size();
+    return position() + (own_lists && n != 0 ? (n <= 4 ? 4u : 8u) : 0u);
   }
 };
 struct RowsAdapter : cli::inkling2::Inkling2EngineAdapterT<MockRows> {
@@ -570,6 +578,27 @@ int main() {
     CHECK(std::equal(lone[0].begin(), lone[0].end(), alone[0].begin() + runs[0].size()));
     std::printf("S12: priced lists, lookup drafts kept at %.2f: %zu of 3 verified beside three drafting rows, 7 "
                 "alone\n", alpha, runs[0].size() - 1);
+  }
+  // S13
+  {
+    MockRows m(ctx, 4);
+    m.own_lists = true;
+    cli::SlotsEngineT<MockRows> e(m, D::vocab_used, 7, false, false, kRows, true);
+    std::mt19937_64 rng;
+    uint32_t n[2];
+    for (uint32_t s = 0; s < 2; ++s) {
+      const auto p = prompt(s, 40 + 7 * s);
+      e.prefill({{s, p.data(), uint32_t(p.size()), true}});
+      n[s] = uint32_t(p.size());
+    }
+    for (int i = 0; i < 4; ++i) {
+      const auto runs = e.step_spec({{0, &greedy, &rng, 3}, {1, &greedy, &rng, 3}});
+      for (uint32_t s = 0; s < 2; ++s) {
+        n[s] += uint32_t(runs[s].size());
+        CHECK_EQ(e.pos(s), n[s]);
+      }
+    }
+    std::printf("S13: a slot's position after a row step is the last id kept, whatever list verified it\n");
   }
   std::printf("inkling2_slots_test OK\n");
   return 0;

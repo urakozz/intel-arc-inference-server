@@ -16,7 +16,7 @@ API built for long coding-agent sessions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-dark.png">
-  <img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-light.png" width="900" alt="Writing and prompt speeds of Qwen4-35B-A3B and Qwen3.8-Flash-Next on two Arc Pro B70">
+  <img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-light.png" width="900" alt="Writing and prompt speeds of Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 on two Arc Pro B70">
 </picture>
 
 <sub>Speeds of the latest release, [how they are measured](#performance)</sub>
@@ -82,8 +82,8 @@ alone, for scale.
 | Qwen3.8-27B | One card | 121 | 302 | - |
 | Qwen3.8-27B | Two cards, `tp` | 179 | 402 | - |
 | Qwen3.8-27B | Two cards, `replica` (a model copy per card) | - | - | 452 |
-| Muse Glimmer 1.5 30B | One card | 102 | 178 | - |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | 147 | 251 | - |
+| Muse Glimmer 1.5 30B | One card | 104 | 253 | - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 153 | 358 | - |
 | Inkling 2 Mini | One card | 164 | 236 | - |
 | Inkling 2 Mini | Two cards, `tp` | 205 | 329 | - |
 | Inkling 2 Mini | Two cards, `replica` (a model copy per card) | - | - | 395 |
@@ -98,8 +98,8 @@ alone, for scale.
 | Inkling 2 Mini | two cards, `tp` | 249 | 276 | 171 | 10,699 (4k, int8) |
 | Inkling 2 Mini | one card, DSpark drafter | 141 | 152 | 93 | 6,052 (4k, int8) |
 | Inkling 2 Mini | two cards, `tp`, DSpark drafter | 187 | 207 | 115 | 10,699 (4k, int8) |
-| Muse Glimmer 1.5 30B | one card | 146 | 169 | 56 | 3,558 (4k, int8) |
-| Muse Glimmer 1.5 30B | two cards, `tp` | 190 | 218 | 82 | 5,705 (4k, int8) |
+| Muse Glimmer 1.5 30B | one card | 151 | 169 | 56 | 3,784 (4k, int8) |
+| Muse Glimmer 1.5 30B | two cards, `tp` | 206 | 232 | 81 | 5,963 (4k, int8) |
 | Qwen3.8-27B | one card | 136 | 169 | 71 | 3,386 (4k, int8) |
 | Qwen3.8-27B | one card, DSpine drafter | 142 | 168 | 58 | 3,386 (4k, int8) |
 | Qwen3.8-27B | two cards, `tp` | 187 | 224 | 104 | 6,498 (4k, int8) |
@@ -156,7 +156,7 @@ You need Linux with the `xe` kernel driver. Two cards also need peer-to-peer bet
 and GuC firmware 70.83.0 or newer on the cards ([how to check and update](docs/guc-firmware.md)).
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.14.0
+docker pull urakozz/intel-arc-inference-server:1.14.1
 ```
 
 The image runs on the Arc Pro B70 and B65. The Arc Pro B60 is another die and takes its own build: the image
@@ -210,15 +210,15 @@ repository and on every GitHub release:
 
 ```sh
 curl -LO https://raw.githubusercontent.com/urakozz/intel-arc-inference-server/main/cosign.pub
-cosign verify --key cosign.pub urakozz/intel-arc-inference-server:1.14.0
+cosign verify --key cosign.pub urakozz/intel-arc-inference-server:1.14.1
 ```
 
 `cosign verify` lists the checks it made and exits non-zero when no valid signature matches the key. To read the SBOM
 or the provenance:
 
 ```sh
-docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.14.0 --format '{{ json .SBOM.SPDX }}'
-docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.14.0 --format '{{ json .Provenance.SLSA }}'
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.14.1 --format '{{ json .SBOM.SPDX }}'
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.14.1 --format '{{ json .Provenance.SLSA }}'
 ```
 
 </details>
@@ -232,14 +232,14 @@ both to a stick formatted exFAT or ext4 (FAT32 stops at 4 GB a file). A tar file
 links, which exFAT cannot hold:
 
 ```sh
-docker save urakozz/intel-arc-inference-server:1.14.0 | gzip > /media/usb/b70-serve-1.14.0.tar.gz
+docker save urakozz/intel-arc-inference-server:1.14.1 | gzip > /media/usb/b70-serve-1.14.1.tar.gz
 tar -C ~/.cache/huggingface -cf /media/usb/hf-models.tar hub/models--urakozz--Qwen4-35B-A3B-*
 ```
 
 On the offline machine:
 
 ```sh
-docker load -i /media/usb/b70-serve-1.14.0.tar.gz
+docker load -i /media/usb/b70-serve-1.14.1.tar.gz
 mkdir -p ~/.cache/huggingface && tar -C ~/.cache/huggingface -xf /media/usb/hf-models.tar
 ```
 
@@ -267,8 +267,8 @@ sudo apt install libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.44.40734.11-1~26
 ```
 
 ```sh
-tar -xzf intel-inference-server-1.14.0-linux-x86_64.tar.gz
-./intel-inference-server-1.14.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+tar -xzf intel-inference-server-1.14.1-linux-x86_64.tar.gz
+./intel-inference-server-1.14.1/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 ```
 
 </details>
@@ -294,7 +294,7 @@ ctest --test-dir build
 
 ```sh
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.14.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.14.1"
 
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --prefix-split-last
 ```

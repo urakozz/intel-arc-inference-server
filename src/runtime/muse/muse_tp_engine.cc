@@ -409,6 +409,11 @@ void MuseTpEngine::check_crossings(const char* what) {
 }
 
 void MuseTpEngine::run_lists(std::array<l0::CmdList*, 2> lists, const char* what, bool do_check) {
+  run_lists({std::vector{lists[0]->handle()}, std::vector{lists[1]->handle()}}, what, do_check);
+}
+
+void MuseTpEngine::run_lists(std::array<std::vector<ze_command_list_handle_t>, 2> lists, const char* what,
+                             bool do_check) {
   // A call that failed left the crossings out of step: they start from zero once its lists have ended. The requests
   // that were not in it kept their state and go on here.
   if (broken_) restart_crossings();
@@ -418,7 +423,7 @@ void MuseTpEngine::run_lists(std::array<l0::CmdList*, 2> lists, const char* what
     if (int(r) == drop) return;
     if (int(r) == refuse)
       throw std::runtime_error("muse tp: card " + std::to_string(r) + "'s list refused (refuse_next)");
-    cards_[r]->q_.execute(*lists[r], &cards_[r]->fence_);
+    cards_[r]->q_.execute(uint32_t(lists[r].size()), lists[r].data(), &cards_[r]->fence_);
     pending_[r] = true;
   };
   side_.start([&] { submit(1); });
@@ -729,81 +734,48 @@ void MuseTpEngine::commit_spec(uint32_t keep_n) {
 }
 
 std::vector<uint32_t> MuseTpEngine::verify_rows(const std::vector<RowRun>& runs, std::vector<float>* logits_out) {
-  uint32_t total = 0;
-  for (const RowRun& r : runs) {
-    if (r.slot >= slots()) throw std::out_of_range("muse tp: verify_rows slot out of range");
-    need_state(r.slot);
-    if (r.ids.empty()) throw std::invalid_argument("muse tp: verify_rows empty run");
-    if (position_of(r.slot) + uint32_t(r.ids.size()) > max_len())
-      throw std::out_of_range("muse tp: verify_rows past max_len");
-    total += uint32_t(r.ids.size());
-  }
-  if (total == 0 || total > 16) throw std::invalid_argument("muse tp: verify_rows expects 1..16 total rows");
+  for (const RowRun& r : runs) need_state(r.slot);
+  const MuseEngine::RowsCall call = lead().rows_call(runs);
   // before any request's rows are counted: a failed call that still runs refuses this one whole, with no request named
   if (broken_) restart_crossings();
-  uint32_t M = 2;
-  while (M < total) M <<= 1;
-  Control c{};
-  c.n_active = total;
-  uint32_t* tok_dst = M > 8 ? c.wide_cur : c.cur_token;
-  uint32_t row = 0;
-  for (const RowRun& r : runs) {
-    const uint32_t p = position_of(r.slot);
-    for (uint32_t j = 0; j < uint32_t(r.ids.size()); ++j, ++row) {
-      tok_dst[row] = r.ids[j];
-      c.deep_cur[row] = p + j;
-      c.deep_cur[16 + row] = r.slot;
-    }
-    for (auto& e : cards_) {
-      auto& st = e->slots_[r.slot];
-      st.kv_dirty_pos = std::max(st.kv_dirty_pos, st.pos + uint32_t(r.ids.size()));
-      st.spec_verified_n = uint32_t(r.ids.size());
-    }
-  }
-  for (uint32_t i = total; i < M; ++i) {
-    tok_dst[i] = tok_dst[0];
-    c.deep_cur[i] = c.deep_cur[0];
-    c.deep_cur[16 + i] = c.deep_cur[16];
-  }
-  c.deep_cur[32] = max_len();
-  // one request's rows, a run of positions
-  const bool shared = runs.size() == 1 && lead().shares_blocks(M, c.deep_cur[0], c.deep_cur[total - 1]);
-  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, shared),
-                                    &cards_[1]->ensure_verify_list(M, shared)};
-  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
+  for (auto& e : cards_) e->note_rows(runs);
+  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(call.M, call.shared),
+                                    &cards_[1]->ensure_verify_list(call.M, call.shared)};
+  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), call.ctrl.data(), call.bytes());
   call_slots_.clear();   // a failure of this step takes these requests' state, no other's
   for (const RowRun& r : runs) call_slots_.push_back(r.slot);
   run_lists(lists, "a batched verify step");
-  const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
-  const auto* out1 = cards_[1]->ctrl_out_host_->as<Control>();
-  if (logits_out) read_verify_logits_merged(total, *logits_out);
-  const uint32_t* ids0 = M > 8 ? out0->wide_out : out0->out_token;
-  const uint32_t* vals0 = M > 8 ? out0->deep_out : out0->out_value;
-  const uint32_t* ids1 = M > 8 ? out1->wide_out : out1->out_token;
-  const uint32_t* vals1 = M > 8 ? out1->deep_out : out1->out_value;
-  std::vector<uint32_t> merged(total);
-  for (uint32_t i = 0; i < total; ++i) merged[i] = merge_argmax_pair(ids0[i], vals0[i], ids1[i], vals1[i]);
+  if (logits_out) read_verify_logits_merged(call.total, *logits_out);
+  std::vector<uint32_t> merged(call.total);
+  for (uint32_t i = 0; i < call.total; ++i) {
+    const auto a = call.out(cards_[0]->ctrl_out_host_->as<Control>(), i);
+    const auto b = call.out(cards_[1]->ctrl_out_host_->as<Control>(), i);
+    merged[i] = merge_argmax_pair(a.id, a.value, b.id, b.value);
+  }
   return merged;
 }
 
-void MuseTpEngine::commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off) {
-  if (slot >= slots()) throw std::out_of_range("muse tp: commit_slot slot out of range");
-  if (keep_n == 0 || (lead().slots_[slot].spec_verified_n > 0 && keep_n > lead().slots_[slot].spec_verified_n))
-    throw std::invalid_argument("muse tp: commit_slot keep_n out of range");
-  if (has_drafter()) {
-    const uint32_t keep_slot = active_slot();
-    const uint32_t p = position_of(slot);
-    for (auto& e : cards_) e->drafter_->select_slot(slot);
-    std::array<l0::CmdList*, 2> proj{&cards_[0]->drafter_->prepare_project_commit(p, keep_n, row_off),
-                                     &cards_[1]->drafter_->prepare_project_commit(p, keep_n, row_off)};
-    if (broken_) restart_crossings();
-    call_slots_.assign(1, slot);   // a failure of this commit takes this request's state
-    run_lists(proj, "dflash project_commit", /*check_crossings=*/false);
-    for (auto& e : cards_) e->drafter_->select_slot(keep_slot);
+void MuseTpEngine::commit_rows(const std::vector<CommitRun>& runs) {
+  std::vector<MuseDFlash::SlotRows> rows;
+  for (const CommitRun& r : runs) {
+    if (r.slot >= slots()) throw std::out_of_range("muse tp: commit_rows slot out of range");
+    const uint32_t verified = lead().slots_[r.slot].spec_verified_n;
+    if (r.keep_n == 0 || (verified > 0 && r.keep_n > verified))
+      throw std::invalid_argument("muse tp: commit_rows keep_n out of range");
+    rows.push_back({r.slot, position_of(r.slot), r.keep_n, r.row_off});
   }
-  for (auto& e : cards_) {
-    e->slots_[slot].pos += keep_n;
-    e->slots_[slot].spec_verified_n = 0;
+  if (has_drafter() && !rows.empty()) {
+    if (broken_) restart_crossings();
+    call_slots_.clear();   // a failure of this commit takes these requests' state
+    for (const CommitRun& r : runs) call_slots_.push_back(r.slot);
+    run_lists({cards_[0]->drafter_->prepare_project_rows(rows), cards_[1]->drafter_->prepare_project_rows(rows)},
+              "dflash project_rows", /*check_crossings=*/false);
+  }
+  for (const CommitRun& r : runs) {
+    for (auto& e : cards_) {
+      e->slots_[r.slot].pos += r.keep_n;
+      e->slots_[r.slot].spec_verified_n = 0;
+    }
   }
 }
 
@@ -838,6 +810,17 @@ const dflash::DFlashDraftOut& MuseTpEngine::propose(uint32_t anchor, uint32_t k,
                                     &cards_[1]->drafter_->prepare_draft(anchor, pos, k, temperature, seed)};
   run_lists(lists, "a dflash draft pass", /*check_crossings=*/true);
   return cards_[0]->drafter_->draft_out();
+}
+
+void MuseTpEngine::draft_rows(const std::vector<DraftRun>& runs) {
+  for (const DraftRun& r : runs) need_state(r.slot);
+  if (broken_) restart_crossings();
+  const std::vector<MuseDFlash::SlotDraft> drafts = lead().slot_drafts(runs);
+  std::array<l0::CmdList*, 2> lists{&cards_[0]->drafter_->prepare_draft_rows(drafts),
+                                    &cards_[1]->drafter_->prepare_draft_rows(drafts)};
+  call_slots_.clear();   // a failure of this pass takes these requests' state
+  for (const DraftRun& r : runs) call_slots_.push_back(r.slot);
+  run_lists(lists, "a dflash draft pass", /*check_crossings=*/true);
 }
 
 void MuseTpEngine::project_prefill_both(uint32_t pos0, uint32_t n, uint32_t lane) {
@@ -1166,12 +1149,17 @@ size_t MuseTpEngine::kv_bytes(uint32_t positions) const {
   return cards_[0]->kv_bytes(positions) + cards_[1]->kv_bytes(positions);
 }
 
+void MuseTpEngine::snap_beside_wait() {
+  for (auto& l : kv_copy_)
+    if (l) l->host_synchronize();
+}
+
 void MuseTpEngine::save_state(void* host) {
   need_state(active_slot());
   auto* dst = static_cast<uint8_t*>(host);
   const uint32_t pos = in_mid_hook_ ? mid_hook_pos_ : position();
   const size_t rb = cards_[0]->rings_state_bytes();
-  if (in_mid_hook_) {
+  if (in_mid_hook_ || snap_beside_) {
     for (uint32_t r = 0; r < 2; ++r) {
       if (!kv_copy_[r]) kv_copy_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(cards_[r]->ctx_));
       cards_[r]->save_rings(dst + size_t(r) * rb, pos, kv_copy_[r].get());
@@ -1181,7 +1169,7 @@ void MuseTpEngine::save_state(void* host) {
       cards_[0]->drafter_->save_ring(dst + 2 * rb, kv_copy_[0].get());
       cards_[1]->drafter_->save_ring(dst + 2 * rb + drb, kv_copy_[1].get());
     }
-    for (uint32_t r = 0; r < 2; ++r) kv_copy_[r]->host_synchronize();
+    if (!snap_beside_) snap_beside_wait();
   } else {
     cards_[0]->save_rings(dst, pos);
     cards_[1]->save_rings(dst + rb, pos);
@@ -1226,12 +1214,12 @@ void MuseTpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   if (count == 0) return;
   auto* dst = static_cast<uint8_t*>(host);
   const size_t half = cards_[0]->kv_bytes(count);
-  if (in_mid_hook_) {
+  if (in_mid_hook_ || snap_beside_) {
     for (uint32_t r = 0; r < 2; ++r) {
       if (!kv_copy_[r]) kv_copy_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(cards_[r]->ctx_));
       cards_[r]->save_global_kv(begin, end, dst + size_t(r) * half, kv_copy_[r].get());
     }
-    for (uint32_t r = 0; r < 2; ++r) kv_copy_[r]->host_synchronize();
+    if (!snap_beside_) snap_beside_wait();
   } else {
     cards_[0]->save_global_kv(begin, end, dst);
     cards_[1]->save_global_kv(begin, end, dst + half);

@@ -104,6 +104,11 @@ struct BatchEngineIface {
   // scheduler's Interleave, one chunk of the oldest prefilling request a call. With a pass the scheduler shares a
   // call's rows among every prefilling request (Scheduler's pack_pass); each chunk is still cut by prefill_cut.
   virtual uint32_t pass_rows() { return 0; }
+  // An engine without shared passes: the rows of a prompt call while other requests decode, where it may end at any
+  // multiple of 64 positions with at least min_pass_rows() rows on both sides (a row's bits there do not depend on the
+  // chunk it is read in): the width that keeps a call near the stall budget and most of the prompt's speed. 0 (the
+  // default): every call takes prefill_cut's whole cut.
+  virtual uint32_t cut_rows() { return 0; }
   virtual uint32_t passes() { return 1; }
   // The fewest rows the stall budget may cut a call to (0: kMinPassRun's floor only; on passes in flight, every
   // pass's together): a pass engine whose linears change form at some pass width keeps every cut above it, so the cuts

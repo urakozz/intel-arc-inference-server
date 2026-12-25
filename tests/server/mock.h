@@ -739,6 +739,8 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t passes() override { return n_passes; }
   uint32_t min_pass = 0;   // min_pass_rows
   uint32_t min_pass_rows() override { return min_pass; }
+  uint32_t beside_rows = 0;   // cut_rows
+  uint32_t cut_rows() override { return beside_rows; }
   uint32_t next_cap = 0;            // set_pass_cap's, for the next prefill
   std::vector<uint32_t> pass_caps;  // each pass engine prefill call's
   void set_pass_cap(uint32_t, uint32_t rows) override { next_cap = rows; }
@@ -898,7 +900,9 @@ struct MockBatchEngine : server::BatchEngineIface {
     if (pool != 0) release(i);
     events.push_back(ev("reset", i, 0));
   }
+  std::function<void()> at_prefill;   // called as a prompt call starts
   void prefill(const std::vector<Chunk>& chunks) override {
+    if (at_prefill) at_prefill();
     for (const Chunk& c : chunks) saved(c.slot);
     if (pass != 0) pass_caps.push_back(std::exchange(next_cap, 0u));
     std::string e = chunks.size() == 1 && chunks[0].replay ? "replay" : "prefill";

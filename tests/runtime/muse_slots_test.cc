@@ -140,6 +140,23 @@ int main(int argc, char** argv) {
   }
   std::printf("  [PASS] slot 2 prefix-cache save/overwrite/restore at pos %u: 8/8 tokens exact\n", snap_pos);
 
+  // The same request's snapshot with its copies beside steps of the others: byte for byte the waited one.
+  {
+    const uint32_t at = slots.pos(2);
+    std::vector<uint8_t> state(slots.state_bytes()), kv(slots.kv_bytes(at)), state2(state.size()), kv2(kv.size());
+    slots.save_state(2, state.data());
+    slots.save_kv(2, 0, at, kv.data());
+    CHECK_EQ(slots.snap_beside(true), true);
+    slots.save_state(2, state2.data());
+    slots.save_kv(2, 0, at, kv2.data());
+    slots.snap_beside(false);
+    for (uint32_t t = 0; t < 2; ++t) (void)slots.step_batch({{0, &greedy, &rng}, {1, &greedy, &rng}, {3, &greedy, &rng}});
+    slots.reset(2);   // waits for the copies
+    CHECK_EQ(state == state2, true);
+    CHECK_EQ(kv == kv2, true);
+    std::printf("  [PASS] slot 2's snapshot beside two steps of the others: %zu bytes equal\n", state.size() + kv.size());
+  }
+
   // --- 4) Batched DFlash 2 speculative decode (step_spec, 4 slots, row_budget = 16) + mid-stream truncate_to ---
   eng.attach_drafter(dflash);
   cli::muse::MuseSlotsEngineT<runtime::muse::MuseEngine> spec_slots(eng, eng.desc().vocab, /*spec_k=*/15,
@@ -147,9 +164,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(spec_slots.row_budget(1), 0u);
   CHECK_EQ(spec_slots.row_budget(2), 16u);
   CHECK_EQ(spec_slots.row_budget(4), 16u);
-  CHECK_EQ(spec_slots.row_budget(6), 16u);
-  CHECK_EQ(spec_slots.row_budget(7), 7u);   // the pending ids alone: no drafts
-  CHECK_EQ(spec_slots.row_budget(8), 8u);
+  CHECK_EQ(spec_slots.row_budget(8), eng.max_rows() == 32 ? 32u : 8u);   // 8: the pending ids alone, no drafts
 
   for (uint32_t s = 0; s < kSlots; ++s) {
     spec_slots.reset(s);

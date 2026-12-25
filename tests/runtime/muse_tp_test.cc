@@ -170,8 +170,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(mixed[1], ref_ids[5]);
     CHECK_EQ(mixed[2], ref1[3]);
     CHECK_EQ(mixed[3], ref1[4]);
-    eng.commit_slot(0, 2, 0);
-    eng.commit_slot(1, 2, 2);
+    eng.commit_rows({{0, 2, 0}, {1, 2, 2}});
     eng.select_slot(0);
     }
     std::printf("  [2] multi-row verify (M=2,4,8,16) + multi-slot verify_rows bitwise M=1 OK\n");

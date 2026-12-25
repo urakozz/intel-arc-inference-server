@@ -116,25 +116,31 @@ struct Sizes {
 };
 
 inline constexpr uint32_t kDflashM = 16;
+inline constexpr uint32_t kRowsMost = 2 * kDflashM;   // several requests: the most rows of a verify list
 inline constexpr uint32_t kDflashRing = 2048;
 inline constexpr uint32_t kDflashLayers = 5;
 inline constexpr uint32_t kDflashTaps = 5;
 
+// A step's mailbox for the all-reduce of 16 rows: 2 slots x 16 rows x hidden fp32, and its (hidden / 256 x 16) counters.
+inline constexpr size_t tp_mail_bytes(uint32_t hidden) { return size_t(2) * kDflashM * hidden * 4; }
+inline constexpr size_t tp_ctr_bytes(uint32_t hidden) { return size_t(hidden / 256) * kDflashM * 4; }
+
 // The target's scratch for a list of up to 16 rows on a card (MuseEngine's VerifyBufs, local widths; a global layer's
 // kFullTgt x tp_world key blocks a row, as the plain step's): the drafter's verify with one request, every row step
-// with several. sizes() counts it with several requests, muse_dflash_bytes with one.
-inline size_t verify_scratch_bytes(const model::Muse15Desc& d, uint32_t tp_world = 1) {
-  const size_t m = kDflashM, H = d.hidden, I = d.inter / tp_world, V = d.vocab / tp_world;
+// with several (`rows` 32: the attention's partials stay 16 rows). sizes() counts it with several requests,
+// muse_dflash_bytes with one.
+inline size_t verify_scratch_bytes(const model::Muse15Desc& d, uint32_t tp_world = 1, uint32_t rows = kDflashM) {
+  const size_t m = rows, H = d.hidden, I = d.inter / tp_world, V = d.vocab / tp_world;
   const size_t q_heads = d.q_heads / tp_world, q_n = q_heads * d.head_dim, kv_n = d.kv_heads / tp_world * d.head_dim;
   const size_t part = std::max({2 * (2 * q_n + 2 * kv_n), 4 * H, 2 * I, 4 * V});
   const size_t tgt = std::max<size_t>(kSlidingTgt, size_t(kFullTgt) * tp_world);
   return m * (H * 2 + I * 2 + part * 4 + 3 * q_n * 2 + V * 4 + (V + 1023) / 1024 * 8 + I * 2 + I / 256 * 4 + H * 2 +
               4 * (H / 256) * 4) +
-         q_heads * tgt * m * (d.head_dim * 4 + 8);
+         q_heads * tgt * kDflashM * (d.head_dim * 4 + 8);
 }
 
 // Device VRAM of Muse Glimmer 1.5's DFlash 2 drafter per card (fractional_q4 g256 linears + bf16 conv/selector +
-// seqs x 5 x 2048-slot bf16 KV rings + M=16 draft/verify/project scratch + 5-tap staging up to kDflashRing rows).
+// seqs x 5 x 2048-slot bf16 KV rings + draft/verify/project scratch + 5-tap staging up to kDflashRing rows).
 // Under TP=2 the 5-layer drafter body (qkv/o/gate_up/down + KV rings + attention scratch) and target M=16 verify
 // scratch shard across both cards; selector tables live on Card 0 only (upper bound returned here).
 inline size_t muse_dflash_bytes(const model::Muse15Desc& d, uint32_t seqs = 1, uint32_t tp_world = 1) {
@@ -151,23 +157,26 @@ inline size_t muse_dflash_bytes(const model::Muse15Desc& d, uint32_t seqs = 1, u
   w += H * rank * 2 + 2 * size_t(d.vocab) * rank * 2 + H * 4;  // sel_proj + pred/succ + mask_row
   // Persistent rings: seqs x 5 layers x 2048 x kv_n_loc bf16 K and V.
   const size_t rings = size_t(seqs) * 2 * kDflashLayers * kDflashRing * kv_n_loc * 2;
-  // Draft/project scratch (M = 16) + target verify M=16 scratch + staged prefill taps (up to kDflashRing rows).
-  const size_t m = kDflashM;
+  // Draft/project scratch + target verify M=16 scratch + staged prefill taps (up to kDflashRing rows).
+  const size_t m = kDflashM, dm = seqs > 1 ? 2 * m : m;   // dm: a draft pass's rows, 32 over several requests
   size_t sc = 64 + 16384 + 64 * 4;                                           // dctl + out + inv_freq
-  sc += (seqs > 1 ? 2 : 1) * m * kDflashTaps * H * 2;                        // step taps (+ commit taps for seqs > 1)
+  sc += size_t(seqs) * 128;                                                  // two control blocks a request
+  if (seqs > 1) sc += 96 * 4 + 64 * 4 + 8 * 256 + 8 * 24576;                 // the row table, its ids, Controls, readbacks
+  sc += (seqs > 1 ? 3 : 1) * m * kDflashTaps * H * 2;                        // step taps (+ commit taps for seqs > 1)
   sc += (tp_world > 1 ? 2 : 1) * size_t(kDflashRing) * kDflashTaps * H * 2;  // prefill tap staging (2 lanes under TP)
-  sc += m * H * (4 + 4 + 2) + m * I_loc * 2;                                 // resid, h, x, xa
-  sc += m * (2 * I_loc) * 4 + m * kproj_n * 4;                               // gout, co
-  sc += m * q_n_loc * (4 + 6) + 2 * m * kv_n_loc * 4;                        // q (+ split3), kb, vb
-  sc += q_heads_loc * (kDflashRing / 64) * m * (128 + 2) * 4;                // attn part
-  sc += size_t(kDflashLayers) * m * 2 * kv_n_loc * 4;                        // proj kv
-  sc += (m - 1) * vocab_loc * 4;                                             // draft logits (15 x vocab_loc f32)
-  sc += (m - 1) * ((vocab_loc + 4095) / 4096) * 16 * 8 + (m - 1) * 16 * 8;   // topk part + cand/unary
-  sc += m * rank * 4;                                                        // selector hid
+  sc += dm * H * (4 + 4 + 2) + dm * I_loc * 2;                               // resid, h, x, xa
+  sc += dm * (2 * I_loc) * 4 + dm * kproj_n * 4;                             // gout, co
+  sc += dm * q_n_loc * (4 + 6) + 2 * dm * kv_n_loc * 4;                      // q (+ split3), kb, vb
+  sc += q_heads_loc * (kDflashRing / 64) * dm * (128 + 2) * 4;               // attn part
+  sc += size_t(kDflashLayers) * dm * 2 * kv_n_loc * 4;                       // proj kv
+  sc += (dm - 1) * vocab_loc * 4;                                            // draft logits (a row less than the pass)
+  sc += (dm - 1) * ((vocab_loc + 4095) / 4096) * 16 * 8 + (dm - 1) * 16 * 8;   // topk part + cand/unary
+  sc += dm * rank * 4;                                                       // selector hid
   sc += 64 * (std::max(H, qkv_n_loc) * 2 + std::max(H, 2 * kv_n_loc) * 4 + H * 2);   // prompt rows' projection
   if (tp_world > 1u) {
-    // 2-slot bf16-packed P2P mailbox + (H/256 x 16) WG counters + 2-slot top-16 merge box + counters.
-    sc += size_t(2) * m * (H / 2) * 4 + (H / 256) * m * 4 + size_t(2) * (m - 1) * 32 * 4 + (m - 1) * 4;
+    // a 2-slot bf16-packed P2P mailbox + (H/256 x 16) WG counters a 16 rows, a 2-slot top-16 merge box + counters a 15
+    const size_t boxes = (dm - 1 + m - 2) / (m - 1);
+    sc += size_t(2) * dm * (H / 2) * 4 + (H / 256) * dm * 4 + boxes * (size_t(2) * (m - 1) * 32 * 4 + (m - 1) * 4);
   }
   if (seqs == 1) sc += verify_scratch_bytes(d, tp_world);   // several requests: sizes() has it, drafter or not
   return w + rings + sc;
@@ -188,6 +197,13 @@ inline TapRows prefill_tap_rows(uint32_t c0, uint32_t rows, uint32_t end, bool h
   const uint32_t a = std::max(c0, end > kDflashRing ? end - kDflashRing : 0u), b = c0 + rows;
   return a < b ? TapRows{a - c0, b - a} : TapRows{};
 }
+
+// l0-int8 without --deterministic: a chunk of at most this many rows, 4,096 positions deep or more, reads the global
+// layers' keys in spans cut from its own length and depth, so its rows round as no wider chunk's do.
+inline constexpr uint32_t split_rows(uint32_t tp_world) { return 192u * tp_world; }
+// `l0` chunks of up to this many rows multiply straight from the packed weights; longer ones unpack each weight to bf16
+// first, the same bits: one card's 384 rows take 298 ms against 385, 512 rows 398 against 399.
+inline constexpr uint32_t direct_rows(uint32_t tp_world) { return tp_world == 1 ? 448u : 320u; }
 
 // The widest chunk of a prefill call of `n` ids: MuseEngine::prefill's and MuseTpEngine::prefill's one rule. Two cards
 // split a call of 1,024 to 4,096 ids in two when nothing fixes the cut (no explicit `chunk_rows`, no --deterministic,
@@ -278,9 +294,9 @@ inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, uin
   p.decode.post_ssh = size_t(d.hidden / 256) * 4;
   p.decode.post_mh = size_t(d.hidden / 256) * 4;
   p.decode.post_mn = size_t(d.hidden / 256) * 4;
-  // 2 mailbox slots x 16 rows x hidden fp32 + (hidden/256 x 16) u32 counters + 8 u32 shared state words: one card
-  // allocates them too.
-  p.decode.tp_mail = size_t(2) * kDflashM * d.hidden * 4 + size_t(d.hidden / 256) * kDflashM * 4 + 32u;
+  // The mailbox (two with several requests: one a half of a 32-row list) and its counters + 8 u32 shared state words:
+  // one card allocates them too.
+  p.decode.tp_mail = (seqs > 1 ? 2 : 1) * (tp_mail_bytes(d.hidden) + tp_ctr_bytes(d.hidden)) + 32u;
 
   const size_t lanes = tp_world > 1u ? 2u : 1u;
   p.prefill.pf_ids = lanes * kPrefillChunk * 4;
@@ -314,7 +330,7 @@ inline Sizes sizes(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, u
   s.decode = gs::bytes(p.persistent, gs::Group::State) + gs::bytes(p.decode);
   s.prefill = gs::bytes(p.prefill);
   // Several requests decode in row steps, with a drafter or without.
-  if (seqs > 1) s.decode += verify_scratch_bytes(d, tp_world);
+  if (seqs > 1) s.decode += verify_scratch_bytes(d, tp_world, kRowsMost);
   return s;
 }
 

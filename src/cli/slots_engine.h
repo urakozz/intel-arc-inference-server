@@ -982,7 +982,7 @@ class SlotsEngineT : public server::BatchEngineIface {
       Pending& pd = pending_[r.slot];
       pd.on = true;
       e_.select(r.slot);
-      pd.pos = e_.pos();
+      pd.pos = ns[i];   // not the engine's own: a request verified by its own list has moved past every row of that list
       pd.j = acc.accepted;
       pd.row = r0;
       pd.next = unbanned(r.slot, acc.next_token, r0 + acc.accepted, pd.pos + acc.accepted);
@@ -1130,7 +1130,7 @@ class SlotsEngineT : public server::BatchEngineIface {
       Pending& pd = pending_[r.slot];
       pd.on = true;
       e_.select(r.slot);
-      pd.pos = e_.pos();
+      pd.pos = ns[i];   // not the engine's own: a request verified by its own list has moved past every row of that list
       pd.j = acc.accepted;
       pd.row = r0;
       pd.next = unbanned(r.slot, acc.next_token, r0 + acc.accepted, pd.pos + acc.accepted);

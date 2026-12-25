@@ -36,6 +36,7 @@
 #define SUB 64
 
 #include "bf16.h"
+#include "i8_i4.h"
 #define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
 
 __attribute__((reqd_work_group_size(512, 1, 1)))
@@ -139,9 +140,9 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
         for (int a = 0; a < NA; ++a) af[a] = as_short8(vload8(0, afrag + (uint)(ks * 32 + 8 * a)));
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
-          const int4 bv = as_int4(vload4(0, wv[b] + (uint)(4 * ks)));
+          const W4K32 bv = w4k32(as_int4(vload4(0, wv[b] + (uint)(4 * ks))));
 #pragma unroll
-          for (int a = 0; a < NA; ++a) acci[a][b] = intel_sub_group_i8_i4_matrix_mad_k32(af[a], bv, acci[a][b]);
+          for (int a = 0; a < NA; ++a) acci[a][b] = i8_i4_mad(af[a], bv, acci[a][b]);
         }
       }
     }

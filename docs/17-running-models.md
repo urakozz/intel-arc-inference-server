@@ -149,8 +149,11 @@ runs on the first pair. `--parallel tp` over four cards is refused.
   experts, which are then read from host memory until the pages go back. When the pool is at its most, the newest request
   pauses, its state goes to the prefix cache, and it resumes when pages free (the log says `kv pool full with no idle
   session - ... paused`). Without the prefix cache a request that needs one more page finishes with `length`.
-- **Prompts beside decoding.** A long prompt is read in calls of about 200 ms between the decode steps of the running
-  requests, so it slows them and does not stop them. Prompts that arrive together share one prompt pass.
+- **Prompts beside decoding.** A long prompt is read in short calls between the decode steps of the running requests, so
+  it slows them and does not stop them: a running answer waits about 200 ms for a call on Qwen4-35B-A3B and
+  Qwen3.8-27B, 200 to 270 ms on Muse Glimmer 1.5, and up to 700 ms on Inkling 2 Mini and Qwen3.8-Flash-Next, whose
+  calls cost more before their first row. Prompts that arrive together share one prompt pass, on Muse Glimmer 1.5 they
+  take turns.
 - **Output.** A request's ids are the ids it gets alone ([Reproducible output](#reproducible-output)).
 - An explicit `--max-len` that does not fit is refused at startup, with the numbers.
 

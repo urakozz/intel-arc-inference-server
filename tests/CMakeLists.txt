@@ -6596,18 +6596,32 @@ add_test(NAME muse_cache_hits_tp_seqs_test COMMAND muse_byte_test "${B70_MUSE15_
 set_tests_properties(muse_cache_hits_tp_test muse_cache_hits_tp_int8_test muse_cache_hits_tp_seqs_test
                      PROPERTIES LABELS "muse_gpu;two_cards;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
 
+# A prompt read in cut calls beside running requests against the same prompt alone.
+add_test(NAME muse_cut_calls_test COMMAND muse_byte_test "${B70_MUSE15_SNAPSHOT}" cuts --seqs 2)
+add_test(NAME muse_cut_calls_int8_test COMMAND muse_byte_test "${B70_MUSE15_SNAPSHOT}" cuts --seqs 2 --w4a8)
+set_tests_properties(muse_cut_calls_test muse_cut_calls_int8_test
+                     PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+add_test(NAME muse_cut_calls_tp_test COMMAND muse_byte_test "${B70_MUSE15_SNAPSHOT}" cuts --seqs 2 --tp)
+add_test(NAME muse_cut_calls_tp_int8_test COMMAND muse_byte_test "${B70_MUSE15_SNAPSHOT}" cuts --seqs 2 --tp --w4a8)
+set_tests_properties(muse_cut_calls_tp_test muse_cut_calls_tp_int8_test
+                     PROPERTIES LABELS "muse_gpu;two_cards;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+b70_hf_snapshot(B70_MUSE15_DFLASH_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4-assistant
+  1966a87abdb368b106ae19d1382667ecf6d0b928 "" PATH
+  "Muse Glimmer 1.5 INT4 DFlash 2 drafter snapshot for the Muse tests that draft")
 add_executable(muse_verify_rows_bitwise_test runtime/muse_verify_rows_bitwise_test.cc)
 target_include_directories(muse_verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_verify_rows_bitwise_test PRIVATE b70_muse_runtime)
 b70_target_kernel_dir(muse_verify_rows_bitwise_test)
 add_dependencies(muse_verify_rows_bitwise_test ${B70_MUSE_ENGINE_KERNELS} ${B70_MUSE_VERIFY_KERNELS}
-                 ${B70_MUSE_TP_KERNELS})
-# One request's lists, then two requests' rows in one list; one card, then both (`tp`).
+                 ${B70_MUSE_DFLASH_KERNELS} ${B70_MUSE_TP_KERNELS})
+# One request's lists, then two requests' rows in one list with the drafter's cache behind them and one draft pass over
+# up to eight; one card, then both (`tp`).
 add_test(NAME muse_verify_rows_bitwise_test
          COMMAND muse_verify_rows_bitwise_test "${B70_MUSE15_SNAPSHOT}" "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
 add_test(NAME muse_verify_rows_bitwise_seqs_test
          COMMAND muse_verify_rows_bitwise_test "${B70_MUSE15_SNAPSHOT}" "${CMAKE_SOURCE_DIR}/tests/golden/prompts"
-                 --seqs 2)
+                 --seqs 8 --draft "${B70_MUSE15_DFLASH_SNAPSHOT}")
 set_tests_properties(muse_verify_rows_bitwise_test muse_verify_rows_bitwise_seqs_test
                      PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 add_test(NAME muse_verify_rows_bitwise_tp_test
@@ -6615,13 +6629,10 @@ add_test(NAME muse_verify_rows_bitwise_tp_test
                  --tp)
 add_test(NAME muse_verify_rows_bitwise_tp_seqs_test
          COMMAND muse_verify_rows_bitwise_test "${B70_MUSE15_SNAPSHOT}" "${CMAKE_SOURCE_DIR}/tests/golden/prompts"
-                 --tp --seqs 2)
+                 --tp --seqs 8 --draft "${B70_MUSE15_DFLASH_SNAPSHOT}")
 set_tests_properties(muse_verify_rows_bitwise_tp_test muse_verify_rows_bitwise_tp_seqs_test
                      PROPERTIES LABELS "muse_gpu;two_cards;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
-b70_hf_snapshot(B70_MUSE15_DFLASH_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4-assistant
-  1966a87abdb368b106ae19d1382667ecf6d0b928 "" PATH
-  "Muse Glimmer 1.5 INT4 DFlash 2 drafter snapshot for muse_dflash_test")
 add_executable(muse_dflash_test runtime/muse_dflash_test.cc)
 target_include_directories(muse_dflash_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_dflash_test PRIVATE b70_muse_runtime)

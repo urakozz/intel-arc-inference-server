@@ -22,6 +22,13 @@
 //                `l0`, or with --w4a8 `l0-int8` under --deterministic (what the pass promises hits for); --tp both
 //                cards (exit 77 without two). --seqs 2 (`--max-num-seqs`): the hit is restored into the second
 //                request's place while the first holds the cold run. The model has one KV form.
+//   cuts         a prompt read in calls cut inside its chunks, as a server reads it beside running requests, against the
+//                same prompt read alone: the same comparison, `l0` and `l0-int8` alike without --deterministic (there no
+//                call is short enough for the split attention). --tp and --seqs as above.
+//   print        what a build computes, as hashes, to compare two builds or two settings of one: for prompts of 40 to
+//                9,000 ids the state, the global KV and the logits after the prompt, then the logits of the plain step
+//                and of verify lists of 2 to 16 rows, with --draft <snapshot> each draft pass's candidates and scores,
+//                with --seqs 8 the lists of several requests, and the state at the end. --w4a8 and --tp as above.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -365,11 +372,131 @@ void test_cache_hits(Engine& eng, uint32_t hit_slot) {
   CHECK_EQ(bad, size_t(0));
 }
 
-int run_cache_hits(const std::string& snap, bool w4a8, bool tp, uint32_t seqs) {
+// A prompt read beside running requests - calls that end on the 64-position grid inside a chunk, at least `floor` rows
+// each and left (BatchEngineIface::cut_rows, min_pass_rows) - against the same prompt read alone: a call a chunk, each
+// ending at a block or at the prompt's grid point.
+template <class Engine>
+void test_cut_calls(Engine& eng, uint32_t slot, uint32_t floor) {
+  constexpr uint32_t kEnd = 8600, kWidths[] = {320, 704, 192, 448, 1088, 256};
+  const auto prompt = make_prompt(eng.desc().bos, eng.desc().vocab, kEnd);
+  eng.select_slot(slot);
+  uint32_t calls = 0;
+  const auto read = [&](bool cut) {
+    eng.reset();
+    uint32_t id = 0;
+    calls = 0;
+    for (uint32_t at = 0; at < kEnd; ++calls) {
+      const uint32_t whole = runtime::prefill_chunk_rows(at, kEnd - at, Engine::kPfC, true, Engine::kBlock, false, 0,
+                                                         eng.restore_grid_on());
+      uint32_t n = cut ? std::max(kWidths[calls % std::size(kWidths)], floor) : whole;
+      if (n >= whole || whole - n < floor) n = whole;
+      id = eng.prefill(std::vector<uint32_t>(prompt.begin() + at, prompt.begin() + at + n));
+      at += n;
+    }
+    return id;
+  };
+  const uint32_t id = read(false);
+  const std::vector<float> lg = eng.logits();
+  const std::vector<uint8_t> st = request_state(eng);
+  const std::vector<uint32_t> gen = more_ids(eng, id, 8);
+
+  eng.poison_scratch();
+  const uint32_t cut_id = read(true);
+  const uint32_t cut_calls = calls;
+  const bool same_lg = std::memcmp(lg.data(), eng.logits().data(), lg.size() * 4) == 0;
+  const bool same_st = st == request_state(eng), same_gen = gen == more_ids(eng, cut_id, 8);
+  const bool ok = id == cut_id && same_lg && same_st && same_gen;
+  std::printf("  [%s] %u ids in %u calls of at least %u rows: first id %s, logits %s, state %s, 8 more ids %s\n",
+              ok ? "PASS" : "FAIL", kEnd, cut_calls, std::max(192u, floor), id == cut_id ? "equal" : "differs",
+              same_lg ? "equal" : "differ", same_st ? "equal" : "differs", same_gen ? "equal" : "differ");
+  CHECK(ok);
+}
+
+uint64_t fnv(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+  for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 0x100000001b3ull;
+  return h;
+}
+
+template <class Engine>
+void print_state(Engine& eng, const char* when) {
+  std::vector<uint8_t> state(eng.state_bytes()), kv(eng.kv_bytes(eng.position()));
+  eng.save_state(state.data());
+  eng.save_kv(0, eng.position(), kv.data());
+  std::printf("  %s: state %016lx, global KV %016lx\n", when, fnv(state.data(), state.size()), fnv(kv.data(), kv.size()));
+}
+
+template <class Engine>
+void print_words(Engine& eng, uint32_t bos) {
+  const uint32_t vocab = eng.desc().vocab;
+  std::vector<float> logits(vocab);
+  for (uint32_t n : {40u, 64u, 100u, 128u, 180u, 192u, 250u, 256u, 320u, 330u, 512u, 1500u, 3000u, 9000u}) {
+    eng.select_slot(0);
+    eng.reset();
+    uint32_t head = eng.prefill(make_prompt(bos, vocab, n));
+    eng.read_logits(logits);
+    std::printf("%u ids: next %u, logits %016lx\n", n, head, fnv(logits.data(), logits.size() * 4));
+    print_state(eng, "after the prompt");
+    head = eng.step(head, eng.position());
+    eng.read_logits(logits);
+    std::printf("  plain step: next %u, logits %016lx\n", head, fnv(logits.data(), logits.size() * 4));
+    std::vector<float> got;
+    for (uint32_t rows : {2u, 3u, 4u, 7u, 8u, 9u, 12u, 16u}) {
+      std::vector<uint32_t> ids(rows, head);
+      if (eng.has_drafter()) {
+        const auto& o = eng.propose(head, rows - 1, rows % 2 ? 0.7f : 0.0f, n + rows);
+        uint64_t h = fnv(nullptr, 0);
+        for (uint32_t j = 0; j + 1 < rows; ++j) {
+          h = fnv(o.cand_row(j), 64, h);
+          h = fnv(o.unary_row(j), 64, h);
+          h = fnv(o.scores_row(j), 64, h);
+          ids[j + 1] = o.id(j);
+        }
+        std::printf("  %u drafts %016lx\n", rows - 1, h);
+      }
+      eng.verify_spec(ids, got);
+      eng.commit_spec(rows);
+      std::printf("  %u rows: logits %016lx\n", rows, fnv(got.data(), got.size() * 4));
+    }
+    print_state(eng, "at the end");
+  }
+  if (eng.slots() < 8) return;
+  using RowRun = typename Engine::RowRun;
+  for (uint32_t s = 0; s < 8; ++s) {
+    eng.select_slot(s);
+    eng.reset();
+    (void)eng.prefill(make_prompt(bos + s, vocab, 90 + 290 * s));
+  }
+  for (uint32_t each = 1; each * 8 <= eng.max_rows(); each *= 2) {
+    std::vector<RowRun> runs;
+    std::vector<typename Engine::CommitRun> keep;
+    for (uint32_t s = 0; s < 8; ++s) {
+      runs.push_back({s, std::vector<uint32_t>(each, 1000 + 7 * s)});
+      keep.push_back({s, each, s * each});
+    }
+    std::vector<float> got;
+    (void)eng.verify_rows(runs, &got);
+    eng.commit_rows(keep);
+    std::printf("8 requests, %u rows each: logits %016lx\n", each, fnv(got.data(), got.size() * 4));
+  }
+  for (uint32_t s = 0; s < 8; ++s) {
+    eng.select_slot(s);
+    print_state(eng, "a request");
+  }
+}
+
+int run_requests(const std::string& snap, const std::string& mode, bool w4a8, bool tp, uint32_t seqs,
+                 const std::string& draft) {
   constexpr uint32_t kMaxLen = 12288;
-  // l0 promises a cold run's bits on every hit; l0-int8 promises them under --deterministic
-  const bool deterministic = w4a8;
-  std::printf("muse_byte_test (%s, mode=hits, %s%s, %s, %u request%s):\n", snap.c_str(), w4a8 ? "l0-int8" : "l0",
+  // l0 promises a cold run's bits on every hit; l0-int8 promises them under --deterministic. A cut prompt's bits hold
+  // on both without it.
+  const bool cuts = mode == "cuts", print = mode == "print", deterministic = w4a8 && mode == "hits";
+  const auto run = [&](auto& eng) {
+    if (!draft.empty()) eng.attach_drafter(draft);
+    if (print) print_words(eng, 200000);
+    else if (cuts) test_cut_calls(eng, seqs - 1, w4a8 ? runtime::muse::split_rows(tp ? 2 : 1) + 64 : 0);
+    else test_cache_hits(eng, seqs - 1);
+  };
+  std::printf("muse_byte_test (%s, mode=%s, %s%s, %s, %u request%s):\n", snap.c_str(), mode.c_str(), w4a8 ? "l0-int8" : "l0",
               deterministic ? " --deterministic" : "", tp ? "two cards" : "one card", seqs, seqs == 1 ? "" : "s");
   l0::Context d0(0);
   if (tp) {
@@ -383,10 +510,10 @@ int run_cache_hits(const std::string& snap, bool w4a8, bool tp, uint32_t seqs) {
       return 77;
     }
     runtime::muse::MuseTpEngine eng(d0, d1, snap, kMaxLen, /*taps=*/false, w4a8, deterministic, seqs);
-    test_cache_hits(eng, seqs - 1);
+    run(eng);
   } else {
     runtime::muse::MuseEngine eng(d0, snap, kMaxLen, /*taps=*/false, w4a8, deterministic, seqs);
-    test_cache_hits(eng, seqs - 1);
+    run(eng);
   }
   std::printf("muse_byte_test OK\n");
   return 0;
@@ -396,8 +523,8 @@ int run_cache_hits(const std::string& snap, bool w4a8, bool tp, uint32_t seqs) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: muse_byte_test <snapshot> [load|replay|prefill|consistency|snapshot|hits|all] [--w4a8]"
-                         " [--tp] [--seqs N]\n");
+    std::fprintf(stderr, "usage: muse_byte_test <snapshot> [load|replay|prefill|consistency|snapshot|hits|cuts|print|all] [--w4a8]"
+                         " [--tp] [--seqs N] [--draft <snapshot>]\n");
     return 2;
   }
   const std::string snap = argv[1];
@@ -408,14 +535,16 @@ int main(int argc, char** argv) {
   std::string mode = "all";
   bool w4a8 = false, tp = false;
   uint32_t seqs = 1;
+  std::string draft;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--w4a8") w4a8 = true;
     else if (arg == "--tp") tp = true;
     else if (arg == "--seqs" && i + 1 < argc) seqs = std::max(1u, uint32_t(std::stoul(argv[++i])));
+    else if (arg == "--draft" && i + 1 < argc) draft = argv[++i];
     else mode = arg;
   }
-  if (mode == "hits") return run_cache_hits(snap, w4a8, tp, seqs);
+  if (mode == "hits" || mode == "cuts" || mode == "print") return run_requests(snap, mode, w4a8, tp, seqs, draft);
   l0::Context ctx(0);
   const bool deterministic = w4a8;
   runtime::muse::MuseEngine eng(ctx, snap, /*max_len=*/4096, /*taps=*/true, /*pf_w4a8=*/w4a8, deterministic);

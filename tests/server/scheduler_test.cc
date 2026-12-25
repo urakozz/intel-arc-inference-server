@@ -346,7 +346,26 @@ void test_ready_beside() {
         CHECK(calls[i] > 1 && calls[i] <= out[i].ids.size());
       }
     }
-  std::printf("a step's ids are handed to the readers while the next step runs\n");
+  {   // a prompt call beside a decoding request: the step's ids are out before it starts, whatever the engine waits on
+    MockBatchEngine eng(2);
+    configure(eng);
+    Scheduler s(eng, opts());
+    Out a, b;
+    size_t held = 0, calls = 0;
+    SchedRequest r = make({P(64, 9), 30, {}}, a, eng);
+    r.on_token = [&, on_token = r.on_token](uint32_t id) { return ++held, on_token(id); };
+    r.on_ready = [&] { held = 0; };
+    CHECK(s.submit(std::move(r)) != nullptr);
+    while (a.ids.size() < 3) s.tick();
+    eng.at_prefill = [&] {
+      ++calls;
+      CHECK_EQ(held, size_t(0));
+    };
+    CHECK(s.submit(make({P(65, 40), 3, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK(calls > 0);
+  }
+  std::printf("a step's ids are handed to the readers while the next step runs, and before a prompt call\n");
 }
 
 // a disconnect frees the slot at the next tick; the others keep going.
@@ -2623,6 +2642,35 @@ void test_stall_budget() {
     CHECK_EQ(calls.size(), before + 1);
     CHECK(calls[before] == (std::vector<std::pair<uint32_t, uint32_t>>{{1, 100}, {2, 100}, {3, 100}}));
     for (uint32_t i = 0; i < 3; ++i) same_as_alone("stall budget, short prompts together", {P(308 + i, 100), 4, {}}, b[i], 8192);
+  }
+  for (const uint32_t floor : {0u, 256u}) {   // an engine without passes whose calls end on the grid (cut_rows): B's calls
+      // beside A take 512 rows, one request a call, and leave none under the engine's floor; with nothing decoding, the
+      // engine's whole cut
+    MockBatchEngine eng(3, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.beside_rows = 512;
+    eng.min_pass = floor;
+    Out a, b[2];
+    size_t before = 0;
+    {
+      Scheduler s(eng, opts());
+      CHECK(s.submit(make({P(311, 2100), 60, {}}, a, eng)) != nullptr);
+      while (a.ids.empty()) s.tick();
+      before = pass_calls(eng).size();
+      CHECK_EQ(before, size_t(2));   // 2048 + 52
+      for (uint32_t i = 0; i < 2; ++i) CHECK(s.submit(make({P(312 + i, 2700), 60, {}}, b[i], eng)) != nullptr);
+      drain(s);
+    }
+    const auto calls = pass_calls(eng);
+    const std::vector<uint32_t> each = floor != 0 ? std::vector<uint32_t>{512, 512, 512, 512, 652}
+                                                  : std::vector<uint32_t>{512, 512, 512, 512, 512, 140};
+    CHECK_EQ(calls.size(), before + 2 * each.size());
+    for (size_t k = before; k < calls.size(); ++k) {
+      CHECK_EQ(calls[k].size(), size_t(1));
+      CHECK_EQ(calls[k][0].second, each[(k - before) % each.size()]);
+    }
+    for (uint32_t i = 0; i < 2; ++i) same_as_alone("one request a call, cut", {P(312 + i, 2700), 60, {}}, b[i], 8192);
   }
   {   // no budget: B's calls take the whole pass, A waits 225 ms and 215 ms for them
     MockBatchEngine eng(2, 8192);

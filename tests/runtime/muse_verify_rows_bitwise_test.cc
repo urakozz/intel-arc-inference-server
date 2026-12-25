@@ -1,5 +1,5 @@
 // Bitwise verify-rows test for Muse Glimmer 1.5 (runtime::muse::MuseEngine and MuseTpEngine):
-//   muse_verify_rows_bitwise_test <snapshot> <prompts-dir> [--tp] [--seqs N]
+//   muse_verify_rows_bitwise_test <snapshot> <prompts-dir> [--tp] [--seqs N] [--draft <snapshot>]
 //   muse_verify_rows_bitwise_test <snapshot> <prompts-dir> --time <depth>[,<depth>...] [--draft <snapshot>] [--tp]
 //
 // A verify row's bits do not depend on the list that computes it. After a prompt pass over a prefix, the next
@@ -12,12 +12,15 @@
 // Prefixes: the three short golden prompts from position 0, then about 600, 1,100, 2,100, 4,200 and 9,000 positions,
 // 2,032 (rows across the 2,048-position sliding window) and 8,180 (rows on both sides of 8,192 keys, where a global
 // layer's key blocks grow past 32 keys on one card) and 16,372 (the same place on two cards).
+// --draft: the drafter attached; the persistent state then holds its cache, which the lists' commits fill. With several
+// requests also one draft pass over their blocks against each request's own.
 // --tp: both cards (`--parallel tp`). Exits 77 (SKIP) when the snapshot is absent or --tp finds no two cards.
 //
 // --time compares nothing: after a prompt pass to each depth it times a verify list and its commit at 1, 2, 4, 8 and
 // 16 rows (and with --draft a 15-row draft), 9 rounds interleaved, and prints the medians in units of the one-row
 // list as server::MtpCost's muse_stepped_cost(r2, r4, r8, r16, rd) rows (src/server/adaptive_k.cc).
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +34,7 @@
 
 #include "check.h"
 #include "l0/context.h"
+#include "runtime/dflash/dflash_control.h"
 #include "runtime/muse/muse_engine.h"
 #include "runtime/muse/muse_tp_engine.h"
 
@@ -144,10 +148,12 @@ template <class Engine>
 size_t check_two_requests(Engine& eng, const std::string& name, const std::vector<uint32_t>& seq0, uint32_t prefix0,
                           const std::vector<uint32_t>& seq1, uint32_t prefix1) {
   const uint32_t vocab = eng.desc().vocab;
-  // rows of slot 0 and of slot 1 in each list: 2, 4, 4, 8, 8, 16, 16, 16 rows a list
-  static constexpr uint32_t kMix[][2] = {{1, 1}, {1, 3}, {3, 1}, {5, 3}, {2, 6}, {8, 8}, {15, 1}, {1, 15}};
+  // rows of slot 0 and of slot 1 in each list: 2, 4, 4, 8, 8, 16, 16, 16 rows a list, then the 32-row list where the
+  // engine takes one (17, 24, 31 and 32 of its rows; a request's rows in both halves)
+  std::vector<std::array<uint32_t, 2>> mix = {{1, 1}, {1, 3}, {3, 1}, {5, 3}, {2, 6}, {8, 8}, {15, 1}, {1, 15}};
+  if (eng.max_rows() > 16) mix.insert(mix.end(), {{12, 5}, {8, 16}, {15, 16}, {16, 16}});
   uint32_t need[2] = {0, 0};
-  for (const auto& m : kMix) {
+  for (const auto& m : mix) {
     need[0] += m[0];
     need[1] += m[1];
   }
@@ -163,7 +169,7 @@ size_t check_two_requests(Engine& eng, const std::string& name, const std::vecto
   size_t bad = 0;
   uint32_t off0 = 0, off1 = 0;
   std::vector<float> got;
-  for (const auto& m : kMix) {
+  for (const auto& m : mix) {
     const std::vector<uint32_t> ids0(s0.begin() + prefix0 + off0, s0.begin() + prefix0 + off0 + m[0]);
     const std::vector<uint32_t> ids1(s1.begin() + prefix1 + off1, s1.begin() + prefix1 + off1 + m[1]);
     (void)eng.verify_rows({RowRun{0, ids0}, RowRun{1, ids1}}, &got);
@@ -176,8 +182,7 @@ size_t check_two_requests(Engine& eng, const std::string& name, const std::vecto
       if (!same_row(what + " slot 1", prefix1 + off1 + r, ref1.data() + size_t(off1 + r) * vocab,
                     got.data() + size_t(m[0] + r) * vocab, vocab))
         ++bad;
-    eng.commit_slot(0, m[0], 0);
-    eng.commit_slot(1, m[1], m[0]);
+    eng.commit_rows({{0, m[0], 0}, {1, m[1], m[0]}});
     off0 += m[0];
     off1 += m[1];
   }
@@ -189,8 +194,62 @@ size_t check_two_requests(Engine& eng, const std::string& name, const std::vecto
     }
   }
   eng.select_slot(0);
-  std::printf("  [%s] %-12s two requests in one list, from pos %u and %u: 8 lists of 2 to 16 rows\n",
-              bad ? "FAIL" : "PASS", name.c_str(), prefix0, prefix1);
+  std::printf("  [%s] %-12s two requests in one list, from pos %u and %u: %zu lists of 2 to %u rows\n",
+              bad ? "FAIL" : "PASS", name.c_str(), prefix0, prefix1, mix.size(), eng.max_rows());
+  return bad;
+}
+
+// One draft pass over several requests against each request's own pass: the ids, the candidates and their scores, greedy
+// and sampled, from two requests to all of them, in the 16-row and the 32-row list.
+template <class Engine>
+size_t check_draft_rows(Engine& eng, const std::vector<uint32_t>& ids, uint32_t seqs) {
+  using DraftRun = typename Engine::DraftRun;
+  using Out = runtime::dflash::DFlashDraftOut;
+  const uint32_t depths[] = {610, 40, 2300, 1030, 3000, 77, 2047, 900};
+  std::vector<uint32_t> head;
+  for (uint32_t s = 0; s < seqs; ++s) {
+    eng.select_slot(s);
+    eng.reset();
+    head.push_back(eng.prefill(take(ids, depths[s])));
+  }
+  // each mix: the requests' drafts, request 0 first (0: it does not draft)
+  const std::vector<std::vector<uint32_t>> mixes = {{7, 7}, {3, 3, 3, 3}, {0, 5, 1, 0, 2, 3}, {0, 0, 7, 0, 0, 0, 0, 7},
+                                                    {3, 3, 3, 3, 3, 3, 3, 3}, {7, 7, 7}, {1, 1, 1, 1, 1, 1, 1, 1},
+                                                    {5, 2, 6, 1, 4, 0, 2}};
+  size_t bad = 0, passes = 0;
+  for (const auto& mix : mixes)
+    for (const float t : {0.0f, 0.7f}) {
+      if (mix.size() > seqs) continue;
+      std::vector<DraftRun> runs;
+      std::vector<Out> alone;
+      std::vector<uint32_t> ks;
+      for (uint32_t s = 0; s < mix.size(); ++s) {
+        if (mix[s] == 0) continue;
+        runs.push_back({s, head[s], mix[s], t, 0x1234567890ull + s});
+        ks.push_back(mix[s]);
+        eng.select_slot(s);
+        alone.push_back(eng.propose(head[s], mix[s], t, 0x1234567890ull + s));
+      }
+      if (eng.draft_pass_rows(ks) == 0) continue;   // the build holds no list for it: a pass a request
+      eng.draft_rows(runs);
+      ++passes;
+      for (size_t i = 0; i < runs.size(); ++i) {
+        const Out &a = alone[i], &b = eng.slot_draft(runs[i].slot);
+        bool ok = a.k == b.k && a.anchor == b.anchor && a.pos == b.pos;
+        for (uint32_t j = 0; j < runs[i].k; ++j)
+          ok = ok && a.id(j) == b.id(j) && std::memcmp(a.cand_row(j), b.cand_row(j), 64) == 0 &&
+               std::memcmp(a.unary_row(j), b.unary_row(j), 64) == 0 &&
+               std::memcmp(a.scores_row(j), b.scores_row(j), 64) == 0;
+        if (!ok) {
+          std::fprintf(stderr, "FAIL draft pass %zu, temperature %.1f: request %u's %u drafts are not its own pass's\n",
+                       passes, double(t), runs[i].slot, runs[i].k);
+          ++bad;
+        }
+      }
+    }
+  eng.select_slot(0);
+  std::printf("  [%s] %zu draft passes over 2 to %u requests: each request's drafts its own pass's\n",
+              bad ? "FAIL" : "PASS", passes, seqs);
   return bad;
 }
 
@@ -202,13 +261,14 @@ size_t run_all(Engine& eng, const std::string& pdir, uint32_t seqs) {
     bad += check_one_request(eng, name, take(read_ids(pdir + "/muse_" + name + ".ids"), 256), 0);
   const std::vector<uint32_t> agentic = read_ids(pdir + "/muse_agentic.ids");
   const std::vector<uint32_t> other = read_ids(pdir + "/muse_long.ids");
+  if (seqs > 1 && eng.has_drafter()) bad += check_draft_rows(eng, agentic, std::min(seqs, 8u));
   const std::vector<uint32_t> prefixes = {600, 1100, 2032, 2100, 4200, 8180, 9000, 16372};
   for (uint32_t prefix : prefixes) {
     const std::string name = "prefix_" + std::to_string(prefix);
     const std::vector<uint32_t> seq = take(agentic, prefix + kRows);
     bad += check_one_request(eng, name, seq, prefix);
     // the other request sits at another depth: near 600 positions, or deep when this one is shallow
-    if (seqs > 1) bad += check_two_requests(eng, name, seq, prefix, other, prefix < 2000 ? 3000 : 610);
+    if (seqs > 1) bad += check_two_requests(eng, name, take(agentic, prefix + 2 * kRows), prefix, other, prefix < 2000 ? 3000 : 610);
   }
   return bad;
 }
@@ -247,13 +307,62 @@ void time_lists(Engine& eng, const std::vector<uint32_t>& ids, const std::vector
   }
 }
 
+// --time with --seqs: a step of 8 requests at each depth, ms: the verify of 8, 16 and 32 rows (1, 2 and 4 a request)
+// with its commit, and the shared draft pass of 1 and 3 drafts a request.
+template <class Engine>
+void time_rows(Engine& eng, const std::vector<uint32_t>& ids, const std::vector<uint32_t>& depths, uint32_t seqs) {
+  for (uint32_t depth : depths) {
+    std::vector<uint32_t> head;
+    for (uint32_t s = 0; s < seqs; ++s) {
+      eng.select_slot(s);
+      eng.reset();
+      head.push_back(eng.prefill(take(ids, depth)));
+    }
+    std::vector<double> verify[3], draft[2];
+    for (uint32_t round = 0; round < 12; ++round)
+      for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t n = 1u << i;
+        if (n * seqs > eng.max_rows()) continue;
+        if (n > 1 && eng.has_drafter()) {
+          std::vector<typename Engine::DraftRun> d;
+          for (uint32_t s = 0; s < seqs; ++s) d.push_back({s, head[s], n - 1});
+          if (eng.draft_pass_rows(std::vector<uint32_t>(seqs, n - 1)) != 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            eng.draft_rows(d);
+            if (round > 1)
+              draft[i - 1].push_back(
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+          }
+        }
+        std::vector<RowRun> runs;
+        std::vector<typename Engine::CommitRun> keep;
+        for (uint32_t s = 0; s < seqs; ++s) {
+          runs.push_back({s, std::vector<uint32_t>(n, head[s])});
+          keep.push_back({s, n, s * n});
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)eng.verify_rows(runs);
+        eng.commit_rows(keep);
+        if (round > 1)
+          verify[i].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      }
+    const auto med = [](std::vector<double>& v) {
+      std::ranges::sort(v);
+      return v.empty() ? 0.0 : v[v.size() / 2];
+    };
+    std::printf("depth %6u, %u requests: verify %u / %u / %u rows %.2f / %.2f / %.2f ms, draft pass 1 / 3 each %.2f / "
+                "%.2f ms\n", depth, seqs, seqs, 2 * seqs, 4 * seqs, med(verify[0]), med(verify[1]), med(verify[2]),
+                med(draft[0]), med(draft[1]));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: muse_verify_rows_bitwise_test <snapshot> <prompts-dir> [--tp] [--seqs N]\n"
+    std::fprintf(stderr, "usage: muse_verify_rows_bitwise_test <snapshot> <prompts-dir> [--tp] [--seqs N] [--draft <snapshot>]\n"
                          "       muse_verify_rows_bitwise_test <snapshot> <prompts-dir> --time <depth>[,<depth>...] "
-                         "[--draft <snapshot>] [--tp]\n");
+                         "[--draft <snapshot>] [--tp] [--seqs N]\n");
     return 2;
   }
   const std::string snap = argv[1];
@@ -307,18 +416,26 @@ int main(int argc, char** argv) {
     // --time reads its prompts with the faster int8 pass: only the lists are timed
     runtime::muse::MuseTpEngine eng(d0, d1, snap, kMaxLen, /*taps=*/false, /*pf_w4a8=*/timing,
                                     /*deterministic=*/false, seqs);
+    if (!draft.empty()) eng.attach_drafter(draft);
     if (timing) {
-      if (!draft.empty()) eng.attach_drafter(draft);
-      time_lists(eng, read_ids(pdir + "/muse_agentic.ids"), depths);
+      const std::vector<uint32_t> ids = read_ids(pdir + "/muse_agentic.ids");
+      if (seqs > 1)
+        time_rows(eng, ids, depths, seqs);
+      else
+        time_lists(eng, ids, depths);
       return 0;
     }
     bad = run_all(eng, pdir, seqs);
   } else {
     runtime::muse::MuseEngine eng(d0, snap, kMaxLen, /*taps=*/false, /*pf_w4a8=*/timing, /*deterministic=*/false,
                                   seqs);
+    if (!draft.empty()) eng.attach_drafter(draft);
     if (timing) {
-      if (!draft.empty()) eng.attach_drafter(draft);
-      time_lists(eng, read_ids(pdir + "/muse_agentic.ids"), depths);
+      const std::vector<uint32_t> ids = read_ids(pdir + "/muse_agentic.ids");
+      if (seqs > 1)
+        time_rows(eng, ids, depths, seqs);
+      else
+        time_lists(eng, ids, depths);
       return 0;
     }
     bad = run_all(eng, pdir, seqs);
