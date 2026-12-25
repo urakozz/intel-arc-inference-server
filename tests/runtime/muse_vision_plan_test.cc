@@ -25,11 +25,14 @@
 namespace {
 namespace rv = runtime::vision;
 
+// the release's layout: every fourth block and the last attend over the whole picture
+bool full_attention(uint32_t i) { return i % 4 == 3 || i == 49; }
+
 std::string layer_types_json() {
   std::string out = "[";
   for (uint32_t i = 0; i < 50; ++i) {
     if (i) out += ", ";
-    out += ((i + 1) % 10 == 0) ? "\"full_attention\"" : "\"window_attention\"";
+    out += full_attention(i) ? "\"full_attention\"" : "\"window_attention\"";
   }
   out += "]";
   return out;
@@ -64,12 +67,13 @@ int main() {
       "{\"model_type\": \"muse_glimmer_vision\", \"num_hidden_layers\": 50, \"hidden_size\": 1536,"
       " \"num_attention_heads\": 16, \"intermediate_size\": 8960, \"patch_size\": 14, \"patch_temporal\": 2,"
       " \"merge_size\": 2, \"pos_emb_height\": 32, \"pos_emb_width\": 32, \"layer_norm_eps\": 1e-05,"
-      " \"rope_parameters\": {\"rope_theta\": 10000.0}, \"layer_types\": " +
+      " \"hidden_act\": \"gelu\", \"rope_parameters\": {\"rope_theta\": 10000.0, \"rope_type\": \"default\"},"
+      " \"layer_types\": " +
       layer_types_json() + "}";
 
   rv::MuseDesc built;
   built.full_attn.assign(50, false);
-  for (uint32_t i = 0; i < 50; ++i) built.full_attn[i] = ((i + 1) % 10 == 0);
+  for (uint32_t i = 0; i < 50; ++i) built.full_attn[i] = full_attention(i);
   CHECK(rv::muse_vision_desc(write_config(shipped)) == built);
   CHECK(built.patch_dim() == 1176 && built.tile() == 28);
 
@@ -84,11 +88,13 @@ int main() {
                                    {"hidden_size", "1024"}, {"num_attention_heads", "8"},
                                    {"intermediate_size", "4096"}, {"patch_size", "16"}, {"patch_temporal", "1"},
                                    {"merge_size", "3"}, {"pos_emb_height", "16"}, {"pos_emb_width", "16"},
-                                   {"model_type", "\"qwen\""}}) {
+                                   {"model_type", "\"qwen\""}, {"layer_norm_eps", "1e-06"},
+                                   {"hidden_act", "\"gelu_pytorch_tanh\""}, {"rope_type", "\"yarn\""}}) {
     const std::string what = refusal(with(key, value));
     std::printf("  %-20s -> %s\n", key, what.c_str());
     CHECK(what.find(key) != std::string::npos);
   }
+  CHECK(refusal(shipped, " \"projector_hidden_act\": \"silu\",").find("projector_hidden_act") != std::string::npos);
   CHECK(refusal("{\"model_type\": \"muse_glimmer_vision\", \"layer_types\": [\"full_attention\"]}")
             .find("layer_types") != std::string::npos);
   {

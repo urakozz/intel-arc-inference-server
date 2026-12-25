@@ -1,6 +1,8 @@
 #include "server/chat_format.h"
 
 #include <algorithm>
+#include <map>
+#include <optional>
 #include <format>
 #include <stdexcept>
 
@@ -41,8 +43,11 @@ bool inkling_effort(const json& e) {
 const std::string kInklingAnswer = "<|message_model|><|content_text|>";
 const char* const kInklingEfforts = "must be one of none, minimal, low, medium, high, xhigh, max, or a number from 0 to 0.99";
 
-// Muse 1.5's prompt end with thinking off: the reply starts inside a user message.
+// Muse 1.5's prompt end with thinking off and no tool to call: the reply starts inside a user message. kMuseStart:
+// the template's generation prompt, an open header.
 const std::string kMuseAnswer = " to=user<|message|>";
+const std::string kMuseStart = "<|start|>assistant";
+const std::string kMuseClose = "<|eom|>";
 
 }  // namespace
 
@@ -129,7 +134,7 @@ std::string inkling_prompt_end(const ChatFormat& format, const json& kwargs, boo
   return off ? kInklingAnswer : "";
 }
 
-ToolOpener::ToolOpener(const ChatFormat& format, const std::string& prompt, const std::string& name) {
+ToolOpener::ToolOpener(const ChatFormat& format, const std::string& prompt, const std::string& name, bool thinking) {
   const std::string quoted = json(name).dump();
   switch (format.kind) {
     case ChatFormat::Kind::Inkling:
@@ -146,16 +151,19 @@ ToolOpener::ToolOpener(const ChatFormat& format, const std::string& prompt, cons
       if (state_ == State::Due) prefix_ = think_close_;
       return;
     case ChatFormat::Kind::Muse:
-      // the prompt left the header open after "<|start|>assistant"; a header the model began for another message is
-      // closed as an empty one
+      // the prompt left the header open after "<|start|>assistant": with thinking off the call's header goes on from
+      // there; otherwise a header the model began for another message is closed as an empty one. The markers read
+      // are the codes of their ids (server/toolcall_muse.h); the text written is the template's
       muse_ = true;
-      think_open_ = "to=self<|message|>";
-      think_close_ = "<|eom|>";
-      call_ = "<|start|>assistant to=";
-      if (!name.empty()) call_ += name + "<|message|><atem:function_calls>\n<atem:invoke name=" + quoted + ">\n";
-      // thinking off: the prompt opened the answer's message, closed empty before the call
-      state_ = ends_with(prompt, kMuseAnswer) ? State::Due : State::Open;
-      if (state_ == State::Due) prefix_ = think_close_;
+      think_open_ = "to=self" + std::string(muse_mark::kMessage);
+      think_close_ = std::string(muse_mark::kEom);
+      call_ = " to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=" + quoted + ">\n";
+      if (ends_with(prompt, kMuseAnswer)) {   // an open answer message: closed empty before the call
+        state_ = State::Due;
+        prefix_ = kMuseClose + kMuseStart;
+      } else {
+        state_ = thinking ? State::Open : State::Due;
+      }
       return;
     case ChatFormat::Kind::Kolibri:
       think_open_ = "<think>";
@@ -188,7 +196,10 @@ void ToolOpener::push(std::string_view piece) {
       // the model answers without reasoning: a block it opened (Inkling) is closed first
       state_ = State::Due;
       if (inkling_ && text.starts_with("<|message_model|>")) prefix_ = think_close_;
-      if (muse_) prefix_ = "<|message|>" + think_close_;
+      // Muse: the header the model began is closed as an empty message (one it closed itself needs no <|message|>)
+      if (muse_)
+        prefix_ = (text.find(muse_mark::kMessage) == std::string_view::npos ? "<|message|>" : "") + kMuseClose +
+                  kMuseStart;
       return;
     }
     buf_.erase(0, lead + think_open_.size());
@@ -205,6 +216,12 @@ void ToolOpener::push(std::string_view piece) {
   // what the template writes after the close and the model has not written yet
   const std::string_view after = std::string_view(buf_).substr(at + think_close_.size());
   if (after_close_.starts_with(after)) prefix_ = after_close_.substr(after.size());
+  // Muse: the call's header follows "<|start|>assistant", which a close the server wrote may hold already - or an
+  // answer message it opened, closed empty first
+  if (muse_)
+    prefix_ = after.ends_with(muse_marked(kMuseStart)) ? "" : after.ends_with(muse_marked(kMuseStart + kMuseAnswer))
+                                                                 ? kMuseClose + kMuseStart
+                                                                 : kMuseStart;
   state_ = State::Due;
 }
 
@@ -212,6 +229,99 @@ std::string ToolOpener::take() {
   state_ = State::Done;
   buf_.clear();
   return prefix_ + call_;
+}
+
+namespace {
+uint32_t one_id(TokIface& tok, const char* marker) {
+  const std::vector<uint32_t> ids = tok.encode(marker);
+  return ids.empty() ? 0u : ids[0];
+}
+}  // namespace
+
+SeenIds::CallMessages muse_call_messages(TokIface& tok) {
+  SeenIds::CallMessages m;
+  m.start = one_id(tok, "<|start|>");
+  m.message = one_id(tok, "<|message|>");
+  m.ends = {one_id(tok, "<|eom|>"), one_id(tok, "<|eot|>"), one_id(tok, "<|end_of_text|>")};
+  // a header as the template writes it, and what the model writes of it after a prompt that ends in the role
+  m.plain = {{}, tok.encode("assistant")};
+  for (const char* recipient : {" to=self", " to=user", " to=commentary"}) {
+    m.plain.push_back(tok.encode(recipient));
+    m.plain.push_back(tok.encode(std::string("assistant") + recipient));
+  }
+  return m;
+}
+
+HeaderRules muse_header_rules(TokIface& tok, const std::vector<uint32_t>& ends) {
+  HeaderRules rules;
+  rules.role = tok.encode("assistant");
+  rules.message = one_id(tok, "<|message|>");
+  rules.ends = ends;
+  rules.tokens = std::make_shared<std::map<std::string, std::optional<uint32_t>>>();
+  return rules;
+}
+
+void muse_request_rules(TokIface& tok, HeaderRules& rules, const nlohmann::ordered_json& tools, bool no_self,
+                        bool call_first) {
+  rules.no_self = no_self;
+  rules.call_first = call_first;
+  std::vector<std::pair<std::string, uint8_t>> headers = {{" to=self", HeaderRules::kSelf},
+                                                          {" to=user", HeaderRules::kUser},
+                                                          {" to=commentary", HeaderRules::kCommentary}};
+  const auto name_of = [](const nlohmann::ordered_json& tool) -> const std::string* {
+    const nlohmann::ordered_json& fn = tool.is_object() && tool.contains("function") ? tool.at("function") : tool;
+    if (!fn.is_object() || !fn.contains("name") || !fn.at("name").is_string()) return nullptr;
+    return &fn.at("name").get_ref<const std::string&>();
+  };
+  if (tools.is_array())
+    for (const nlohmann::ordered_json& tool : tools) {
+      const std::string* name = name_of(tool);
+      if (!name) continue;
+      const bool space = tool.contains("type") && tool.at("type") == "namespace";
+      if (!space) headers.emplace_back(" to=" + *name, HeaderRules::kTool);
+      if (space && tool.contains("tools") && tool.at("tools").is_array())
+        for (const nlohmann::ordered_json& member : tool.at("tools"))
+          if (const std::string* inner = name_of(member))
+            headers.emplace_back(" to=" + *name + "." + *inner, HeaderRules::kTool);
+    }
+  // the tree: a node a text the headers begin with, an edge every whole token that writes the next part of one
+  constexpr size_t kPiece = 24;   // the longest part tried as one token
+  rules.nodes.assign(1, {});
+  std::map<std::string, uint32_t> node_of = {{"", 0}};
+  if (!rules.tokens) rules.tokens = std::make_shared<std::map<std::string, std::optional<uint32_t>>>();
+  auto& token = *rules.tokens;
+  for (const auto& [header, kind] : headers) {
+    std::vector<uint8_t> reaches(header.size() + 1, 0);   // from this offset on the header is written to its end
+    reaches[header.size()] = 1;
+    std::vector<std::vector<std::pair<size_t, uint32_t>>> steps(header.size());   // per offset: the end and the id
+    for (size_t at = header.size(); at-- > 0;)
+      for (size_t end = at + 1; end <= std::min(header.size(), at + kPiece); ++end) {
+        if (!reaches[end]) continue;
+        const std::string part = header.substr(at, end - at);
+        auto it = token.find(part);
+        if (it == token.end()) {
+          const std::vector<uint32_t> ids = tok.encode(part);
+          it = token.emplace(part, ids.size() == 1 && tok.decode(ids) == part ? std::optional(ids[0]) : std::nullopt).first;
+        }
+        if (!it->second) continue;
+        steps[at].emplace_back(end, *it->second);
+        reaches[at] = 1;
+      }
+    if (!reaches[0]) continue;
+    for (size_t at = 0; at <= header.size(); ++at) {
+      const auto here = node_of.find(header.substr(0, at));
+      if (here == node_of.end() || !reaches[at]) continue;
+      rules.nodes[here->second].leads |= kind;
+      if (at == header.size()) rules.nodes[here->second].closes |= kind;
+      if (at == header.size()) break;
+      for (const auto& [end, id] : steps[at]) {
+        const auto [to, added] = node_of.emplace(header.substr(0, end), uint32_t(rules.nodes.size()));
+        if (added) rules.nodes.emplace_back();
+        auto& next = rules.nodes[here->second].next;
+        if (std::ranges::find(next, std::pair(id, to->second)) == next.end()) next.emplace_back(id, to->second);
+      }
+    }
+  }
 }
 
 std::vector<std::string> tool_call_markers(const ChatFormat& format) {

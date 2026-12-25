@@ -709,6 +709,7 @@ class Qwen4ExpEngine {
   // --n-gram-location ssd: the prompt chunks' staged PLE rows, a slot each (host [C][16][160]; lazy)
   [[=gs::Outside("--n-gram-location ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
   std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
+  std::unique_ptr<l0::SyncEventPool> ple_landed_;   // an event a slot (a pass: a part) for its gather (Q4PleChunks)
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
   BlockHook block_hook_;           // empty = no hook (uniform chunks)
   bool prefill_part_ = false;      // set_prefill_part

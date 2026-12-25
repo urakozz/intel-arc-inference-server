@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 
+#include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "runtime/prefill/gemm.h"
 #include "runtime/prefill/profile.h"
@@ -74,6 +75,17 @@ float* kv8_q_scales(PrefillScratch& s) {
 }
 
 }  // namespace
+
+uint32_t attn_wave_from(const model::ModelDesc& d, KvCache kv, uint32_t C) {
+  if (d.fa_q_heads != 24 || d.fa_kv_heads != 4) return attn_wave_from(false, C);   // Qwen3.8's walk on one card
+  const auto built = [&](const std::string& walk) {
+    const std::string v = kernels::span_fold(kernels::kv_paged(walk));
+    return kernels::variant_for("wave", v) != v;
+  };
+  static const bool bf16 = built(kernels::pf_flash_attn_variant(d.fa_q_heads, d.fa_kv_heads)),
+                    int8 = built(kernels::pf_flash_attn_kv8_raw_variant(d.fa_q_heads, d.fa_kv_heads));
+  return attn_wave_from(kv == KvCache::Int8 ? int8 : bf16, C);
+}
 
 bool kv8_int8_scores(const model::ModelDesc& d, PrefillBackend b, uint32_t, uint32_t) {
   return b == PrefillBackend::L0Int8 && flash_fold_heads(d);
@@ -198,11 +210,12 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     const bool pair = !pages && q_heads == 24 && kv_heads == 4;
     if (pages) {   // a slot's paged KV
       require(fold, "a paged KV (sequence slots) is Qwen3.8's or a tp card's of it: no other paged flash is built");
-      for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // launched as the pair form is (attn_chunk_launches)
-        const uint32_t c = std::min(kPairLaunchRows, C - r);
-        cx.launch(kc(kernels::span_fold(kernels::kv_paged(kernels::pf_flash_attn_variant(q_heads, kv_heads))),
-                     "pf_flash_attn"),
-                  (c + 7u) / 8u, kv_heads, 1,
+      const std::string v = kernels::span_fold(kernels::kv_paged(kernels::pf_flash_attn_variant(q_heads, kv_heads)));
+      const std::string wave = kernels::variant_for("wave", v);
+      const uint32_t wave_from = attn_wave_from(s.desc(), KvCache::Bf16, C);
+      for (uint32_t r = 0, c; r < C; r += c) {
+        c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Bf16, false, true, wave_from);
+        cx.launch(kc(pos + r >= wave_from ? wave : v, "pf_flash_attn"), (c + 7u) / 8u, kv_heads, 1,
                   {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim),
                    arg_val(pos + r), arg_val(c), arg_val(rows), arg_val(kFoldSpan), PtrArg(pages)});
       }
@@ -223,8 +236,8 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
       return;
     }
     const uint32_t gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {
-      const uint32_t c = std::min(kPairLaunchRows, C - r);
+    for (uint32_t r = 0, c; r < C; r += c) {
+      c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Bf16, false, false);
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows;
       float* const o = s.pf_o.as<float>() + size_t(r) * kHeadDim;
       cx.launch(kc(kernels::span_fold(kernels::pf_flash_attn_pair_variant(q_heads, kv_heads)), "pf_flash_attn"), gx,
@@ -455,8 +468,9 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
     // a whole chunk: kv8_widen keeping K int8, then the int8-score pair
     const auto i8s = kernels::span_fold(pg(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q_heads, kv_heads)));
     widen(kc(i8s, "kv8_widen"));
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {
-      const uint32_t c = std::min(kPairLaunchRows, C - r), pr = pos + r;
+    for (uint32_t r = 0, c; r < C; r += c) {
+      const uint32_t pr = pos + r;
+      c = attn_launch_rows(s.desc(), pr, C - r, KvCache::Int8, true, pages != nullptr);
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows,
                      gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
       if (pages)
@@ -512,9 +526,11 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   if (pages) {
     require(fold, "a paged int8 KV (sequence slots) is Qwen3.8's or a tp card's of it: no other paged flash is built");
     widen(kc(fvariant, "kv8_widen"));
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // launched as the pair form is (attn_chunk_launches)
-      const uint32_t c = std::min(kPairLaunchRows, C - r);
-      cx.launch(kc(fvariant, "pf_flash_attn_kv8"), (c + 7u) / 8u, kv_heads, 1,
+    const std::string wave = kernels::variant_for("wave", fvariant);
+    const uint32_t wave_from = attn_wave_from(s.desc(), KvCache::Int8, C);
+    for (uint32_t r = 0, c; r < C; r += c) {
+      c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Int8, false, true, wave_from);
+      cx.launch(kc(pos + r >= wave_from ? wave : fvariant, "pf_flash_attn_kv8"), (c + 7u) / 8u, kv_heads, 1,
                 {PtrArg(q + size_t(r) * q_heads * kHeadDim), PtrArg(k), PtrArg(kv.ks), PtrArg(v), PtrArg(kv.vs),
                  PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim), arg_val(pos + r), arg_val(c), arg_val(rows),
                  arg_val(kFoldSpan), PtrArg(pages)});
@@ -522,8 +538,8 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   } else if (q_heads == 24 && kv_heads == 4) {   // the pair form (bitwise the raw binary), as attn_chunk's
     const auto pv = kernels::span_fold(kernels::pf_flash_attn_kv8_raw_pair_variant(q_heads, kv_heads));
     widen(kc(pv, "kv8_widen"));
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // whole chunks and launched as it: kPairLaunchRows at a time
-      const uint32_t c = std::min(kPairLaunchRows, C - r);
+    for (uint32_t r = 0, c; r < C; r += c) {   // whole chunks, launched as it
+      c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Int8, false, false);
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows,
                      gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
       cx.launch(kc(pv, "pf_flash_attn_kv8"), gx, kv_heads, gz,

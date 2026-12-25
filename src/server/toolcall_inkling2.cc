@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "server/json_exact.h"
+
 namespace server {
 namespace {
 
@@ -42,10 +44,11 @@ size_t held_back(const std::string& s, std::initializer_list<const std::string*>
 
 // One call block's JSON -> the call, by parse_json_call's rules over {"name": ..., "arguments": ...}.
 bool parse_call(const std::string& block_name, const std::string& body, const json& tools, ToolCall& call) {
-  ojson obj = ojson::parse(body, nullptr, false);
+  if (json_nests_past(body)) return false;   // too deep to hold as a call: content
+  ojson obj = parse_exact(body);   // an integer of any length keeps its digits (server/json_exact.h)
   if (obj.is_discarded()) {
     std::string repaired;
-    if (escape_raw_controls(body, repaired)) obj = ojson::parse(repaired, nullptr, false);
+    if (escape_raw_controls(body, repaired)) obj = parse_exact(repaired);
   }
   if (obj.is_discarded() || !obj.is_object()) return false;
   const ojson* args = obj.contains("args") ? &obj.at("args") : obj.contains("arguments") ? &obj.at("arguments") : nullptr;
@@ -56,7 +59,7 @@ bool parse_call(const std::string& block_name, const std::string& body, const js
   ojson call_body = ojson::object();
   call_body["name"] = name;
   call_body["arguments"] = *args;
-  return parse_json_call(call_body.dump(), tools, call);
+  return parse_json_call(dump_exact(call_body), tools, call);
 }
 
 }  // namespace

@@ -54,7 +54,14 @@ model does not take is refused with a 400.
 - **Qwen4-35B-A3B** follows the encoder its release ships. The prompt is built in pieces: the format's own markers are
   encoded as special tokens, and message data (content, reasoning, tool schemas) as plain text, so a `<think>` or
   `<|im_end|>` written by a user stays text. Rendering the release's Jinja file as one string can give different ids.
-- **Roles.** The OpenAI role `developer` is passed to every template as `system`.
+- **Roles.** The OpenAI role `developer` is passed as `system` to the templates that know `system` only. Muse Glimmer
+  1.5's template has a `developer` role of its own and gets the message as sent: the first one is the system turn's
+  instructions, a later one a developer message. A role a template does not know is refused with a 400.
+- **Numbers.** A tool call's arguments keep their integers digit by digit, whatever their length, from the request into
+  the prompt and from the model's call into the reply, for every model. A number too large for a double (an integer
+  of more than 308 digits) is not JSON to the server: a request holding one is refused with a 400, and a call the
+  model writes with one comes back with that value as text, or as content where the whole call is JSON. A float is
+  written as Python writes it (`1.1`, `1000000000000000.0`, `1e+16`), which is what the templates' `tojson` prints.
 - **Content.** An assistant message may leave `content` out, as clients do beside `tool_calls`; it reads as `null`. Every
   other role needs it.
 - **Key order.** `messages`, `tools` and tool-call arguments reach the template in the order the client wrote them, and a
@@ -70,8 +77,12 @@ them in OpenAI's or Anthropic's form:
 |---|---|
 | Qwen models | XML: `<tool_call>`, `<function=NAME>`, `<parameter=NAME>` |
 | Inkling 2 Mini | a block with the tool's name and a JSON object |
+| Muse Glimmer 1.5 | a message to the tool: `<atem:function_calls>`, `<atem:invoke name="NAME">`, `<atem:parameter name="NAME">` |
 
-`tool_choice` `required` or a named tool makes the server open the call itself, after the reasoning.
+`tool_choice` `required` or a named tool makes the server open the call itself, after the reasoning. Muse Glimmer 1.5
+is the exception under `required` with several tools: its call is a message to the tool, which the model has to name,
+so the server keeps the turn from ending or going to the user before such a message
+([17-running-models.md](17-running-models.md#muse-glimmer-15)).
 
 When the model ends its output while its reasoning is still open, and the reasoning ends in one or more complete calls to
 tools of the request, those are returned as tool calls and the text before them as the reasoning. Every other call text in

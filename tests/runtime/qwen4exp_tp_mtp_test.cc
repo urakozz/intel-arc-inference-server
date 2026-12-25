@@ -56,6 +56,7 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
 #include "runtime/qwen4exp_rig.h"
+#include "runtime/lost_word.h"
 #include "runtime/refuse_submit.h"
 
 namespace {
@@ -302,6 +303,25 @@ static int run_refused(rq::Qwen4ExpTpEngine& e, const Ids& p) {
   return bad;
 }
 
+// A crossing of the prompt pass that never arrives: the pass throws within its bound with every list let go, and after a
+// reset the same prompt gives its clean first id.
+static int run_lost_crossing(rq::Qwen4ExpTpEngine& e, const Ids& p) {
+  const auto pass = [&] {
+    e.reset();
+    e.prefill(p);
+  };
+  pass();
+  const uint32_t clean = e.pending();
+  int bad = 0;
+  for (int n : {13, 14, 15, 16}) {
+    bad += !word_lost(n, pass);
+    pass();
+    bad += e.pending() != clean;
+  }
+  std::printf("lost crossings: %s\n", bad ? "WRONG" : "each an error in its bound, then the clean first id");
+  return bad;
+}
+
 // A crossing of the prompt pass that timed out on one card: the prompt's own call throws - a request of one token never
 // gets an id - and after a reset the same prompt gives its clean first id.
 static int run_failed_crossing(rq::Qwen4ExpTpEngine& e, const Ids& p) {
@@ -365,6 +385,7 @@ int main(int argc, char** argv) {
   rq::Q4TpOptions tp_opt;
   tp_opt.per_row_moe = mode == "cost-rows";
   tp_opt.eight_rows = mode == "eight";
+  if (mode == "refused") tp_opt.timeout_ms = 4000;   // under the 5 s after which the driver takes a waiting list for a hung one
   auto eng = std::make_unique<rq::Qwen4ExpTpEngine>(*rig.c0, *rig.c1,
                          loader::load_qwen4exp(rig.ctx, snap, max_len, model::Q4Placement::tp2(d, model::Q4TpEnds::Split),
                                                loader::LmHeadForm::Int8, layers, head, nullptr, nullptr,
@@ -405,7 +426,7 @@ int main(int argc, char** argv) {
     return bad == 0 ? 0 : 1;
   }
   if (mode == "refused") {
-    int bad = run_failed_crossing(e, prompt(2100)) + run_refused(e, prompt(2100));
+    int bad = run_failed_crossing(e, prompt(2100)) + run_refused(e, prompt(2100)) + run_lost_crossing(e, prompt(2100));
     const auto t0 = std::chrono::steady_clock::now();
     eng.reset();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

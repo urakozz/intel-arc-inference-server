@@ -7,6 +7,7 @@
 
 #include "model/muse15.h"
 #include "runtime/gpu_state.h"
+#include "runtime/prefill_chunks.h"
 
 // Pure-host VRAM planner and C++26 gpu_state reflection contract for Muse Glimmer 1.5 (runtime::muse::MuseEngine).
 // Covers both prefill backends (--prefill-backend l0 bf16 and --prefill-backend l0-int8 native W4A8) and optional
@@ -23,6 +24,10 @@ inline constexpr uint32_t kFullTgt = 256;
 inline constexpr uint32_t kPrefillChunk = 4096;
 inline constexpr uint32_t kMaxLenQuantum = 256;
 inline constexpr uint32_t kMaxSeqs = 8;
+// --max-len auto on the l0 pass (auto_max_len): its shortest and longest pick, and the weight copies it gives up for a
+// longer context, on one card and on each of two.
+inline constexpr uint32_t kAutoMinLen = 65536, kAutoMaxLen = 262144;
+inline constexpr size_t kAutoCopiesOne = 3000000000, kAutoCopiesTp = 1000000000;
 
 enum class SnapTensor : uint32_t { RingK, RingV, GlobalK, GlobalV, GlobalKvSo };
 using Snap = gs::Snapshot<SnapTensor>;
@@ -61,7 +66,7 @@ struct DecodeScratchSizes {
   [[=gs::scratch]] size_t post_ssh = 0;
   [[=gs::scratch]] size_t post_mh = 0;
   [[=gs::scratch]] size_t post_mn = 0;
-  [[=gs::scratch]] size_t tp_mail = 0;       // TP=2 mailbox landing + chunk counters + shared state (0 on 1-card)
+  [[=gs::scratch]] size_t tp_mail = 0;       // mailbox landing + chunk counters + shared state (two cards use them)
 };
 
 struct PrefillScratchSizes {
@@ -115,6 +120,19 @@ inline constexpr uint32_t kDflashRing = 2048;
 inline constexpr uint32_t kDflashLayers = 5;
 inline constexpr uint32_t kDflashTaps = 5;
 
+// The target's scratch for a list of up to 16 rows on a card (MuseEngine's VerifyBufs, local widths; a global layer's
+// kFullTgt x tp_world key blocks a row, as the plain step's): the drafter's verify with one request, every row step
+// with several. sizes() counts it with several requests, muse_dflash_bytes with one.
+inline size_t verify_scratch_bytes(const model::Muse15Desc& d, uint32_t tp_world = 1) {
+  const size_t m = kDflashM, H = d.hidden, I = d.inter / tp_world, V = d.vocab / tp_world;
+  const size_t q_heads = d.q_heads / tp_world, q_n = q_heads * d.head_dim, kv_n = d.kv_heads / tp_world * d.head_dim;
+  const size_t part = std::max({2 * (2 * q_n + 2 * kv_n), 4 * H, 2 * I, 4 * V});
+  const size_t tgt = std::max<size_t>(kSlidingTgt, size_t(kFullTgt) * tp_world);
+  return m * (H * 2 + I * 2 + part * 4 + 3 * q_n * 2 + V * 4 + (V + 1023) / 1024 * 8 + I * 2 + I / 256 * 4 + H * 2 +
+              4 * (H / 256) * 4) +
+         q_heads * tgt * m * (d.head_dim * 4 + 8);
+}
+
 // Device VRAM of Muse Glimmer 1.5's DFlash 2 drafter per card (fractional_q4 g256 linears + bf16 conv/selector +
 // seqs x 5 x 2048-slot bf16 KV rings + M=16 draft/verify/project scratch + 5-tap staging up to kDflashRing rows).
 // Under TP=2 the 5-layer drafter body (qkv/o/gate_up/down + KV rings + attention scratch) and target M=16 verify
@@ -126,7 +144,6 @@ inline size_t muse_dflash_bytes(const model::Muse15Desc& d, uint32_t seqs = 1, u
   const size_t q_n_loc = q_heads_loc * 128u, kv_n_loc = kv_heads_loc * 128u, qkv_n_loc = q_n_loc + 2 * kv_n_loc;
   const size_t kproj_n = 2u * 2u * (H / 16u), rank = 256u;
   const size_t vocab_loc = d.vocab / tp_world;
-  const size_t t_q_heads = d.q_heads / tp_world, t_q_n = t_q_heads * d.head_dim, t_inter = d.inter / tp_world;
   // Weights: fc + 5 layers (sharded FQ4 linears + replicated conv/norms) + selector (Card 0 upper bound) + mask.
   size_t w = fq4(kDflashTaps * H, H) + H * 4 * 2;  // fc + hidden_norm + final_norm
   w += kDflashLayers * (fq4(H, qkv_n_loc) + fq4(q_n_loc, H) + fq4(H, 2 * I_loc) + fq4(I_loc, H) +
@@ -147,14 +164,55 @@ inline size_t muse_dflash_bytes(const model::Muse15Desc& d, uint32_t seqs = 1, u
   sc += (m - 1) * vocab_loc * 4;                                             // draft logits (15 x vocab_loc f32)
   sc += (m - 1) * ((vocab_loc + 4095) / 4096) * 16 * 8 + (m - 1) * 16 * 8;   // topk part + cand/unary
   sc += m * rank * 4;                                                        // selector hid
+  sc += 64 * (std::max(H, qkv_n_loc) * 2 + std::max(H, 2 * kv_n_loc) * 4 + H * 2);   // prompt rows' projection
   if (tp_world > 1u) {
     // 2-slot bf16-packed P2P mailbox + (H/256 x 16) WG counters + 2-slot top-16 merge box + counters.
     sc += size_t(2) * m * (H / 2) * 4 + (H / 256) * m * 4 + size_t(2) * (m - 1) * 32 * 4 + (m - 1) * 4;
   }
-  // Target verify M=16 scratch (VerifyBufs, per-card local widths; max(8*512, 16*256) == 16*256).
-  sc += size_t(m) * (H * 2 + t_inter * 2 + 4 * vocab_loc * 4 + 3 * t_q_n * 2 + vocab_loc * 4 + t_inter * 2 + H * 2);
-  sc += t_q_heads * kFullTgt * m * (d.head_dim * 4 + 8);
+  if (seqs == 1) sc += verify_scratch_bytes(d, tp_world);   // several requests: sizes() has it, drafter or not
   return w + rings + sc;
+}
+
+// The rows of a prompt-pass chunk whose taps reach the drafter: the chunk [c0, c0 + rows) of a prefill call that ends
+// at `end`. With a block hook the drafter's ring is current at every chunk end (a snapshot may follow any of them), so
+// each chunk stages its last kDflashRing rows; without one only the rows inside the last kDflashRing positions of the
+// call do. Never more than kDflashRing rows, what the staging of a chunk in flight holds (muse_dflash_bytes).
+struct TapRows {
+  uint32_t row0 = 0, rows = 0;   // the chunk's rows [row0, row0 + rows)
+};
+inline TapRows prefill_tap_rows(uint32_t c0, uint32_t rows, uint32_t end, bool hooked) {
+  if (hooked) {
+    const uint32_t n = std::min(rows, kDflashRing);
+    return {rows - n, n};
+  }
+  const uint32_t a = std::max(c0, end > kDflashRing ? end - kDflashRing : 0u), b = c0 + rows;
+  return a < b ? TapRows{a - c0, b - a} : TapRows{};
+}
+
+// The widest chunk of a prefill call of `n` ids: MuseEngine::prefill's and MuseTpEngine::prefill's one rule. Two cards
+// split a call of 1,024 to 4,096 ids in two when nothing fixes the cut (no explicit `chunk_rows`, no --deterministic,
+// no hook), so two chunks are in flight.
+inline uint32_t prefill_chunk_limit(uint32_t n, uint32_t chunk_rows, bool hooked, bool deterministic,
+                                    uint32_t tp_world) {
+  if (tp_world > 1u && chunk_rows == 0 && !deterministic && !hooked && n >= 1024u && n <= kPrefillChunk)
+    return (n / 2u + 255u) & ~255u;
+  return std::clamp(chunk_rows ? chunk_rows : kPrefillChunk, 1u, kPrefillChunk);
+}
+// The rows of the chunk at position `c0` with `remaining` ids left: with a hook it ends at the next snapshot point.
+inline uint32_t prefill_rows(uint32_t c0, uint32_t remaining, uint32_t limit, bool hooked, bool grid) {
+  return hooked ? runtime::prefill_chunk_rows(c0, remaining, limit, true, kBlock, false, 0, grid)
+                : std::min(limit, remaining);
+}
+// The chunks a prefill call of `n` ids from `start` runs, in order: f(offset in the call, position, rows).
+template <class F>
+inline void for_prefill_chunks(uint32_t start, uint32_t n, uint32_t chunk_rows, bool hooked, bool grid,
+                               bool deterministic, uint32_t tp_world, F&& f) {
+  const uint32_t limit = prefill_chunk_limit(n, chunk_rows, hooked, deterministic, tp_world);
+  for (uint32_t off = 0; off < n;) {
+    const uint32_t rows = prefill_rows(start + off, n - off, limit, hooked, grid);
+    f(off, start + off, rows);
+    off += rows;
+  }
 }
 
 inline size_t max_linear_kn(const model::Muse15Desc& d, uint32_t tp_world = 1) {
@@ -220,10 +278,9 @@ inline Plan plan(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, uin
   p.decode.post_ssh = size_t(d.hidden / 256) * 4;
   p.decode.post_mh = size_t(d.hidden / 256) * 4;
   p.decode.post_mn = size_t(d.hidden / 256) * 4;
-  if (tp_world > 1u) {
-    // 2 mailbox slots x 16 rows x hidden fp32 + (hidden/256 x 16) u32 counters + 8 u32 shared state words.
-    p.decode.tp_mail = size_t(2) * kDflashM * d.hidden * 4 + size_t(d.hidden / 256) * kDflashM * 4 + 32u;
-  }
+  // 2 mailbox slots x 16 rows x hidden fp32 + (hidden/256 x 16) u32 counters + 8 u32 shared state words: one card
+  // allocates them too.
+  p.decode.tp_mail = size_t(2) * kDflashM * d.hidden * 4 + size_t(d.hidden / 256) * kDflashM * 4 + 32u;
 
   const size_t lanes = tp_world > 1u ? 2u : 1u;
   p.prefill.pf_ids = lanes * kPrefillChunk * 4;
@@ -256,14 +313,33 @@ inline Sizes sizes(const model::Muse15Desc& d, uint32_t max_len, bool pf_w4a8, u
   s.kv = gs::bytes(p.persistent, gs::Group::Kv);
   s.decode = gs::bytes(p.persistent, gs::Group::State) + gs::bytes(p.decode);
   s.prefill = gs::bytes(p.prefill);
-  // Multi-slot batched decode uses M = 16 verify scratch even without a drafter (max(8*512, 16*256) == 16*256).
-  if (seqs > 1) {
-    const size_t m = kDflashM, q_heads_loc = d.q_heads / tp_world, q_n_loc = q_heads_loc * d.head_dim;
-    const size_t H = d.hidden, I = d.inter / tp_world, V = d.vocab / tp_world;
-    s.decode += m * (H * 2 + I * 2 + 4 * V * 4 + 3 * q_n_loc * 2 + V * 4 + I * 2 + H * 2) +
-                q_heads_loc * kFullTgt * m * (d.head_dim * 4 + 8);
-  }
+  // Several requests decode in row steps, with a drafter or without.
+  if (seqs > 1) s.decode += verify_scratch_bytes(d, tp_world);
   return s;
+}
+
+// --prefill-backend l0 keeps bf16 copies of whole linears where a card has room after the plan (a linear without one
+// is unpacked again on every chunk): in layer order, each that still fits `budget`. The bytes they take.
+inline size_t weight_cache_bytes(const model::Muse15Desc& d, size_t budget, uint32_t tp_world = 1) {
+  size_t used = 0;
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    for (model::MuseLinearId id : d.layer_linears()) {
+      const model::MuseLinear w = d.linear(id);
+      const size_t bytes = size_t(w.K) * w.N / tp_world * 2;
+      if (bytes <= budget - used) used += bytes;
+    }
+  }
+  return used;
+}
+
+// What a card of `capacity` bytes has left for those copies once the reserve, the vision tower, the drafter and the
+// plan at `max_len` are set aside; nothing under l0-int8, whose GEMM reads the packed weights.
+inline size_t weight_cache_budget(const model::Muse15Desc& d, size_t capacity, size_t reserve, uint32_t max_len,
+                                  bool pf_w4a8, size_t vision_bytes = 0, size_t drafter_bytes = 0, uint32_t seqs = 1,
+                                  uint32_t tp_world = 1) {
+  if (pf_w4a8) return 0;
+  const size_t hold = reserve + vision_bytes + drafter_bytes + sizes(d, max_len, false, seqs, tp_world).total();
+  return capacity > hold ? capacity - hold : 0;
 }
 
 inline size_t bytes_per_pos(const model::Muse15Desc& d, uint32_t seqs = 1, uint32_t tp_world = 1) {
@@ -288,11 +364,36 @@ inline uint32_t max_len_that_fits(const model::Muse15Desc& d, size_t capacity, s
   return capped / kMaxLenQuantum * kMaxLenQuantum;
 }
 
+// --max-len auto: the longest of 65,536, 131,072 and 262,144 that fits and keeps the l0 pass within 1 % of its speed at
+// 65,536. Each position takes room from that pass's bf16 weight copies, and prompts of 4k and 33k read slower by about
+// 0.3 % a GB of copies on one card and 1 % a GB on each of two (measured at 1 and 8 requests), so auto gives up 3 GB
+// of them on one card and 1 GB on two. l0-int8 keeps no copies: the longest that fits.
+inline uint32_t auto_max_len(const model::Muse15Desc& d, size_t capacity, size_t reserve, bool pf_w4a8,
+                             size_t vision_bytes = 0, size_t drafter_bytes = 0, uint32_t seqs = 1,
+                             uint32_t tp_world = 1) {
+  const uint32_t fit = max_len_that_fits(d, capacity, reserve, pf_w4a8, vision_bytes, drafter_bytes, seqs, tp_world);
+  if (pf_w4a8 || fit <= kAutoMinLen) return fit;
+  const auto cached = [&](uint32_t len) {
+    return weight_cache_bytes(
+        d, weight_cache_budget(d, capacity, reserve, len, pf_w4a8, vision_bytes, drafter_bytes, seqs, tp_world),
+        tp_world);
+  };
+  const size_t at_min = cached(kAutoMinLen), give = tp_world > 1 ? kAutoCopiesTp : kAutoCopiesOne;
+  uint32_t best = kAutoMinLen;
+  while (best < std::min(fit, kAutoMaxLen)) {
+    const uint32_t len = std::min({2 * best, fit, kAutoMaxLen});
+    if (cached(len) + give < at_min) break;
+    best = len;
+  }
+  return best;
+}
+
 inline uint32_t served_max_len(const model::Muse15Desc& d, size_t capacity, size_t reserve, bool is_auto,
                                uint32_t explicit_len, bool pf_w4a8, size_t vision_bytes = 0,
                                size_t drafter_bytes = 0, uint32_t seqs = 1, uint32_t tp_world = 1) {
   const uint32_t fit = max_len_that_fits(d, capacity, reserve, pf_w4a8, vision_bytes, drafter_bytes, seqs, tp_world);
-  const uint32_t len = is_auto ? fit : explicit_len;
+  const uint32_t len =
+      is_auto ? auto_max_len(d, capacity, reserve, pf_w4a8, vision_bytes, drafter_bytes, seqs, tp_world) : explicit_len;
   const size_t hold = reserve + vision_bytes + drafter_bytes;
   if (len == 0 || capacity <= hold || sizes(d, len, pf_w4a8, seqs, tp_world).total() > capacity - hold) {
     throw std::runtime_error(std::string("Muse Glimmer 1.5 does not fit ") +

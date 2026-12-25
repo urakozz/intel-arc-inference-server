@@ -10,11 +10,13 @@
 // handshake and the request loop on a machine with no card (--fake) or no release named.
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <print>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
+#include "loader/snapshot.h"
 #include "vision/daemon.h"
 #include "vision/tower_encoder.h"
 
@@ -94,6 +96,17 @@ int main(int argc, char** argv) {
       throw std::runtime_error("--fake answers with the stand-in encoder and never reads --model: drop one of the two");
 
     if (!o.fake && !o.model.empty()) {
+      // The tower loaded here is the Qwen family's. Muse Glimmer 1.5's is another one, which b70-serve loads itself:
+      // said before a card opens.
+      std::string dir = o.model;   // a directory, or a repo id of the Hugging Face cache
+      try {
+        dir = loader::resolve_snapshot(o.model);
+      } catch (const std::exception&) {   // the tower's load names what is wrong with it
+      }
+      const std::string config = (std::filesystem::path(dir) / "config.json").string();
+      if (std::filesystem::exists(config) && loader::model_type_of(loader::read_json(config)) == "muse_glimmer")
+        throw std::runtime_error("--model " + o.model + ": the sidecar serves the Qwen family's tower; Muse Glimmer "
+                                 "1.5's vision tower loads in b70-serve itself (--vision on, no --vision-sidecar)");
       const std::string model = o.model;
       const uint32_t max_pixels = o.max_pixels, min_pixels = o.min_pixels;
       o.make_encoder = [model, max_pixels, min_pixels](l0::Context& ctx) {

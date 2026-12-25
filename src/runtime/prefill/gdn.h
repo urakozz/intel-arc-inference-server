@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <span>
 
 #include "loader/loader.h"
 #include "runtime/buffers.h"
@@ -55,6 +56,19 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
                uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16 = false,
                bool one_card = false, const float* had_sgn = nullptr, void* xq = nullptr, float* xs = nullptr);
+// gdn_chunk over consecutive rows of one layer, call after call with one scratch, state and ring (each call its own rows
+// of qkv||z, a||b and y or xq / xs): the same launches and bits. Where a call is six launches (gdn_chunk_launches), those
+// that do not depend on each other run side by side.
+struct GdnCall {
+  uint32_t pos = 0, C = 0;
+  const void* qkvz = nullptr;
+  const float* ab = nullptr;
+  uint16_t* y = nullptr;
+  void* xq = nullptr;
+  float* xs = nullptr;
+};
+void gdn_calls(Context& cx, KernelCache& kc, PrefillScratch& s, std::span<const GdnCall> calls, float* gdn_state,
+               uint16_t* conv_ring, const void* small, bool partials_bf16, bool one_card, const float* had_sgn);
 // the GDN head's sub-group form (Qwen3.8's 16 / 48 heads, its tp card's 8 / 24), which can end in out_proj's int8
 // rotation and quantisation (pf_gated_head_had)
 bool gdn_head_had(const model::ModelDesc& d);

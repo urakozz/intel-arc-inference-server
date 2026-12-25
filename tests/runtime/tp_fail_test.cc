@@ -8,6 +8,8 @@
 //   first clean run (the ids of a short generation).
 //   Then the same with card r's submit refused by the driver: the step throws that error, the engine is failed, and
 //   reset() runs the clean session again.
+//   And a prompt pass with one crossing's word left out: the pass throws within its bound, every list is let go, and
+//   after reset() the same prompt gives the clean ids.
 //
 // argv: [1] the checkpoint. Exits 77 (SKIP) with fewer than two GPUs or without peer access both ways.
 #include <chrono>
@@ -20,6 +22,7 @@
 #include "golden_common.h"
 #include "l0/context.h"
 #include "loader/loader.h"
+#include "runtime/lost_word.h"
 #include "runtime/refuse_submit.h"
 #include "runtime/tp_engine.h"
 
@@ -94,6 +97,21 @@ int main(int argc, char** argv) {
     e.reset();
     e.ingest(prompt);
     CHECK(e.generate(8) == clean);
+  }
+  opt.timeout_ms = 4000;   // under the 5 s after which the driver takes a waiting list for a hung one
+  e.set_options_for_test(opt);
+  const std::vector<uint32_t> longer = golden::read_ids("tests/golden/prompts/q4exp_4k.ids");
+  const std::vector<uint32_t> p(longer.begin(), longer.begin() + 3000);
+  const auto pass = [&] {
+    e.reset();
+    e.prefill(p);
+  };
+  pass();
+  const std::vector<uint32_t> after = e.generate(8);
+  for (int n : {13, 14}) {   // the word of the card that waits for the rows, the sender's own
+    CHECK(word_lost(n, pass));
+    pass();
+    CHECK(e.generate(8) == after);
   }
   std::printf("tp_fail_test: OK\n");
   return 0;

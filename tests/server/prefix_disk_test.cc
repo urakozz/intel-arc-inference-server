@@ -771,6 +771,20 @@ void test_snapshot_hash() {
   std::printf("snapshot hash: the same files the same, a weights file written again another OK\n");
 }
 
+// The flags' part of the namespace: nothing without them (a server's namespace as it is), each flag its own part, and
+// --deterministic another namespace than the same server without it.
+void test_flags_identity() {
+  CHECK_EQ(server::disk_flags_identity("", "", false), std::string());
+  CHECK_EQ(server::disk_flags_identity("l0-int8", "", false), std::string(" prefill-backend l0-int8"));
+  CHECK_EQ(server::disk_flags_identity("", "12", false), std::string(" layers 12"));
+  CHECK_EQ(server::disk_flags_identity("l0-int8", "12", false), std::string(" prefill-backend l0-int8 layers 12"));
+  CHECK_EQ(server::disk_flags_identity("", "", true), std::string(" deterministic"));
+  CHECK_EQ(server::disk_flags_identity("l0-int8", "", true), std::string(" prefill-backend l0-int8 deterministic"));
+  for (const char* pass : {"", "l0", "l0-int8"})
+    CHECK(server::disk_flags_identity(pass, "", true) != server::disk_flags_identity(pass, "", false));
+  std::printf("flags identity: empty without flags, --deterministic its own namespace OK\n");
+}
+
 // auto: half of what the filesystem can give the directory, at most 64 GiB, off under 1 GiB.
 void test_auto_cap() {
   const uint64_t gib = uint64_t(1) << 30;
@@ -798,6 +812,7 @@ int main() {
   test_prune_and_read();
   test_dir_lock();
   test_snapshot_hash();
+  test_flags_identity();
   test_auto_cap();
   std::printf("prefix_disk_test OK\n");
   return 0;

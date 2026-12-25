@@ -992,7 +992,7 @@ TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool
   s.x1 = size_t(kTpPfChunks - 1) * pf_x_rows(one, rows).bytes;
   s.route_rows = size_t(kTpPfChunks) * rows * kRouteWords * 4;   // each chunk's landing route rows (Q4TpPrefill::routes)
   s.ple_ring = size_t(kTpPfChunks) * kPleRing * one.hc_n() * 2;   // each chunk's landing PLE conv ring (Q4TpPrefill::ple_ring)
-  if (one.forms.any_int3())   // each chunk's SwiGLU rotation mailbox (Q4TpPrefill::rot_box): 64 words a routed row
+  if (one.forms.any_int3())   // each chunk's SwiGLU rotation words from the peer (Q4TpPrefill::rot_box): 64 a routed row
     s.rot_box = size_t(kTpPfChunks) * pf_tiles(one, rows) * kPfTm * 64 * 4;
   if (head) {   // the head's pass on its card
     s.mtp_R = mtp_prefill_R_bytes(one, rows);
@@ -1000,6 +1000,19 @@ TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool
     s.mtp_q16 = size_t(rows) * one.q_n() * 2;
   }
   return s;
+}
+
+PfRotKeep pf_rot_keep(const model::Qwen4ExpDesc& card, uint32_t rows) {
+  const size_t T = size_t(pf_tiles(card, rows)) * kPfTm, I = card.moe_inter;
+  PfRotKeep k;
+  k.h = size_t(rows) * card.hc_n() * 4;
+  k.hq = k.h + T * I * (pf_fp32(card, prefill::kQ4Int3) ? 4 : 2);
+  k.send = k.hq + (card.pf_int8 ? T * (I + I / 64 * 4) : 0);
+  k.end = k.send + T * 64 * 4;
+  return k;
+}
+bool pf_rot_two_parts(const model::Qwen4ExpDesc& card, uint32_t rows) {
+  return card.forms.any_int3() && pf_rot_keep(card, rows).end <= prefill_sizes(card, kPfC, rows).xg;
 }
 
 bool tp_i8_sums(const model::Qwen4ExpDesc& d, uint32_t C) {

@@ -21,15 +21,15 @@ per card ([running on two cards](17-running-models.md#two-cards)).
 Measured through `b70-serve` with [BetterBench](https://github.com/GGZ14/BetterBench) 0.6.1 (corpus v1: 29 chat prompts
 in 8 categories, up to 800 tokens each), its **standard** profile: sampled at temperature 0.7, top-p 0.95, top-k 20.
 Thinking is off and the drafter is on (`--spec auto`). A category's figure is the median of its 20 measured requests
-(100 for code on Qwen4-35B-A3B W4A16 and Qwen3.8-Flash-Next), decode only: the tokens after the first, over the time from the first to the last. **Score** is BetterBench's weighted
+(100 for code on Qwen4-35B-A3B W4A16, Qwen3.8-Flash-Next and Muse Glimmer 1.5), decode only: the tokens after the first, over the time from the first to the last. **Score** is BetterBench's weighted
 mix (code 0.3, reasoning 0.2, prose 0.15, JSON 0.15, file edits 0.1, summaries 0.1).
 
 ### Qwen4-35B-A3B
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 337 | 378 | 354 | 555 | 238 | 288 | 188 | 313 | 435 |
-| Two cards, `tp` | 400 | 457 | 431 | 658 | 286 | 330 | 209 | 381 | 530 |
+| One card | 338 | 383 | 359 | 546 | 240 | 298 | 185 | 311 | 440 |
+| Two cards, `tp` | 409 | 459 | 446 | 681 | 284 | 365 | 208 | 364 | 523 |
 | Two cards, `tp`, W8A16 | 311 | 347 | 337 | 478 | 240 | 282 | 168 | 279 | 407 |
 
 W8A16 is the high-precision export `urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ`: every quantised linear is int8,
@@ -45,7 +45,7 @@ original, over 46 agentic contexts in fp32:
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Two cards, `tp` | 275 | 321 | 316 | 393 | 207 | 238 | 149 | 219 | 328 |
+| Two cards, `tp` | 271 | 335 | 335 | 349 | 198 | 228 | 151 | 211 | 332 |
 
 At the model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) with `--kv-cache int8`:
 
@@ -63,6 +63,13 @@ At the model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) wit
 | Two cards, `tp`, DSpark drafter | 187 | 207 | 252 | 253 | 127 | 192 | 115 | 129 | 210 |
 
 The DSpark rows run `--spec mtp`, the drafter inside the model's own release; the others run DFlash 2.
+
+### Muse Glimmer 1.5 30B
+
+| Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| One card | 146 | 169 | 199 | 207 | 75 | 210 | 56 | 91 | 193 |
+| Two cards, `tp` | 190 | 218 | 246 | 270 | 101 | 274 | 82 | 113 | 246 |
 
 ### Qwen3.8-27B
 
@@ -83,19 +90,21 @@ for the 16-request cells.
 
 | Model | Setup | 1 request | 2 | 4 | 8 | 16 |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | One card | 309 | 407 | 503 | 616 | - |
-| Qwen4-35B-A3B | Two cards, `tp` | 358 | 463 | 561 | 692 | 785 |
+| Qwen4-35B-A3B | One card | 309 | 414 | 503 | 617 | - |
+| Qwen4-35B-A3B | Two cards, `tp` | 365 | 463 | 576 | 702 | 785 |
 | Qwen4-35B-A3B | Two cards, `replica` | 277 | 506 | 643 | 802 | - |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | 276 | 353 | 440 | 520 | - |
-| Qwen3.8-Flash-Next | Two cards, `tp` | 217 | 281 | 340 | 421 | 450 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 219 | 281 | 346 | 421 | 460 |
 | Qwen3.8-27B | One card | 121 | - | - | 302 | - |
 | Qwen3.8-27B | Two cards, `tp` | 179 | - | - | 402 | - |
 | Qwen3.8-27B | Two cards, `replica` | - | - | - | - | 452 |
+| Muse Glimmer 1.5 30B | One card | 102 | 132 | 157 | 178 | - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 147 | 186 | 211 | 251 | - |
 | Inkling 2 Mini | One card | 164 | - | - | 236 | - |
 | Inkling 2 Mini | Two cards, `tp` | 205 | - | - | 329 | - |
 | Inkling 2 Mini | Two cards, `replica` | - | - | - | - | 395 |
 
-A Flash-Next server started with `--max-num-seqs 16` gives 274 / 330 t/s at 2 / 4 requests.
+A Flash-Next server started with `--max-num-seqs 16` gives 281 / 346 / 409 t/s at 2 / 4 / 8 requests.
 
 What one request sees, as medians at each level:
 
@@ -115,26 +124,31 @@ What one request sees, as medians at each level:
 ## The prompt pass
 
 The prompt pass alone (`b70-decode --bench`: no drafter, no prefix cache). **int8** is the opt-in
-`--prefill-backend l0-int8` pass with `--kv-cache int8`; **bf16** is the default pass.
+`--prefill-backend l0-int8` pass with `--kv-cache int8` (Muse Glimmer 1.5 keeps its own cache format and takes the first
+flag alone); **bf16** is the default pass.
 
 | Model | Setup | Pass | 4k prompt | 32k prompt |
 |---|---|---|---:|---:|
-| Qwen4-35B-A3B | One card | bf16 | 10,278 | 9,412 |
-| Qwen4-35B-A3B | One card | int8 | 11,944 | 11,247 |
-| Qwen4-35B-A3B | Two cards, `tp` | bf16 | 14,379 | 16,622 |
-| Qwen4-35B-A3B | Two cards, `tp` | int8 | 16,406 | 18,911 |
+| Qwen4-35B-A3B | One card | bf16 | 10,836 | 9,688 |
+| Qwen4-35B-A3B | One card | int8 | 12,718 | 11,828 |
+| Qwen4-35B-A3B | Two cards, `tp` | bf16 | 15,640 | 17,688 |
+| Qwen4-35B-A3B | Two cards, `tp` | int8 | 18,595 | 20,512 |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | bf16 | 12,616 | 14,568 |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | int8 | 13,654 | 16,746 |
-| Qwen3.8-Flash-Next | Two cards, `tp` | bf16 | 5,938 | 6,273 |
-| Qwen3.8-Flash-Next | Two cards, `tp` | int8 | 6,941 | 7,568 |
-| Inkling 2 Mini | One card | bf16 | 5,512 | 4,787 |
-| Inkling 2 Mini | One card | int8 | 5,742 | 4,880 |
-| Inkling 2 Mini | Two cards, `tp` | bf16 | 7,563 | 7,431 |
-| Inkling 2 Mini | Two cards, `tp` | int8 | 9,687 | 9,154 |
-| Qwen3.8-27B | One card | bf16 | 2,088 | 1,695 |
-| Qwen3.8-27B | One card | int8 | 3,321 | 2,783 |
-| Qwen3.8-27B | Two cards, `tp` | bf16 | 3,604 | 2,980 |
-| Qwen3.8-27B | Two cards, `tp` | int8 | 6,196 | 5,170 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | bf16 | 6,323 | 6,867 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | int8 | 7,695 | 8,652 |
+| Inkling 2 Mini | One card | bf16 | 5,744 | 4,984 |
+| Inkling 2 Mini | One card | int8 | 6,052 | 5,130 |
+| Inkling 2 Mini | Two cards, `tp` | bf16 | 7,979 | 7,748 |
+| Inkling 2 Mini | Two cards, `tp` | int8 | 10,699 | 9,869 |
+| Muse Glimmer 1.5 30B | One card | bf16 | 1,893 | 1,802 |
+| Muse Glimmer 1.5 30B | One card | int8 | 3,558 | 2,911 |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | bf16 | 3,491 | 3,562 |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | int8 | 5,705 | 5,095 |
+| Qwen3.8-27B | One card | bf16 | 2,088 | 1,707 |
+| Qwen3.8-27B | One card | int8 | 3,386 | 2,846 |
+| Qwen3.8-27B | Two cards, `tp` | bf16 | 3,696 | 3,200 |
+| Qwen3.8-27B | Two cards, `tp` | int8 | 6,498 | 5,315 |
 
 The context is sized for the prompt: `--max-len 65536` for the Qwen4-35B-A3B rows and W8A16's bf16 row, `--max-len 33280`
 for the others. A larger context can plan narrower prompt chunks and read a little slower: on two cards Qwen4-35B-A3B takes 8192-row chunks up to

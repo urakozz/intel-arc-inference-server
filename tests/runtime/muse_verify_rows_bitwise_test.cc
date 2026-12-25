@@ -1,11 +1,24 @@
-// Bitwise verify-rows test for Muse Glimmer 1.5 (runtime::muse::MuseEngine::verify):
-//   muse_verify_rows_bitwise_test <snapshot> <prompts-dir>
+// Bitwise verify-rows test for Muse Glimmer 1.5 (runtime::muse::MuseEngine and MuseTpEngine):
+//   muse_verify_rows_bitwise_test <snapshot> <prompts-dir> [--tp] [--seqs N]
+//   muse_verify_rows_bitwise_test <snapshot> <prompts-dir> --time <depth>[,<depth>...] [--draft <snapshot>] [--tp]
 //
-// Compares every row's soft-capped fp32 logits from multi-row verify lists (M = 2, 4, 8, 16) against the plain
-// one-row step() over 256 positions of each golden prompt (prose, code, cjk) plus 64 positions straddling the
-// 2,048-position sliding-window boundary (positions 2,032..2,095). Every row must match bit for bit (memcmp == 0),
-// and persistent state after the walk must match byte for byte. Exits 77 (SKIP) when the snapshot is absent.
+// A verify row's bits do not depend on the list that computes it. After a prompt pass over a prefix, the next
+// positions are computed three ways and compared bit for bit (every row's soft-capped fp32 logits, and the
+// persistent state after the walk byte for byte):
+//   - the plain one-row step, the reference;
+//   - one request's lists of 2, 4, 8 and 16 rows, full and part-filled (3, 5, 11, 13 rows);
+//   - with --seqs 2 or more, several requests' lists: rows of two requests at different depths in one list, in every
+//     list size.
+// Prefixes: the three short golden prompts from position 0, then about 600, 1,100, 2,100, 4,200 and 9,000 positions,
+// 2,032 (rows across the 2,048-position sliding window) and 8,180 (rows on both sides of 8,192 keys, where a global
+// layer's key blocks grow past 32 keys on one card) and 16,372 (the same place on two cards).
+// --tp: both cards (`--parallel tp`). Exits 77 (SKIP) when the snapshot is absent or --tp finds no two cards.
+//
+// --time compares nothing: after a prompt pass to each depth it times a verify list and its commit at 1, 2, 4, 8 and
+// 16 rows (and with --draft a 15-row draft), 9 rounds interleaved, and prints the medians in units of the one-row
+// list as server::MtpCost's muse_stepped_cost(r2, r4, r8, r16, rd) rows (src/server/adaptive_k.cc).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,11 +29,14 @@
 #include <string>
 #include <vector>
 
+#include "check.h"
 #include "l0/context.h"
 #include "runtime/muse/muse_engine.h"
-#include "check.h"
+#include "runtime/muse/muse_tp_engine.h"
 
 namespace {
+
+using RowRun = runtime::muse::MuseEngine::RowRun;
 
 std::vector<uint32_t> read_ids(const std::string& path) {
   std::ifstream f(path);
@@ -31,102 +47,283 @@ std::vector<uint32_t> read_ids(const std::string& path) {
   return ids;
 }
 
-void check_prompt(runtime::muse::MuseEngine& eng, const std::string& name, const std::vector<uint32_t>& seq,
-                  uint32_t prefix_len = 0) {
-  const uint32_t vocab = eng.desc().vocab;
-  const uint32_t total = uint32_t(seq.size());
-  CHECK(total > prefix_len);
-  const uint32_t n_check = total - prefix_len;
-  const std::vector<uint32_t> prefix(seq.begin(), seq.begin() + prefix_len);
+// `n` ids of `src`, repeated from its second id on when it is shorter (the first is the start token).
+std::vector<uint32_t> take(const std::vector<uint32_t>& src, size_t n) {
+  std::vector<uint32_t> out(src.begin(), src.begin() + std::min(n, src.size()));
+  while (out.size() < n) out.push_back(src[1 + (out.size() - 1) % (src.size() - 1)]);
+  return out;
+}
 
-  // Reference: optional prefix via prefill, then plain 1-row step() for every checked position.
-  eng.reset();
-  if (!prefix.empty()) (void)eng.prefill(prefix);
-  std::vector<float> ref_logits(size_t(n_check) * vocab);
-  for (uint32_t i = 0; i < n_check; ++i) {
-    (void)eng.step(seq[prefix_len + i], prefix_len + i);
-    eng.read_logits({ref_logits.data() + size_t(i) * vocab, vocab});
+bool same_row(const std::string& what, uint32_t pos, const float* ref, const float* got, uint32_t vocab) {
+  if (std::memcmp(ref, got, size_t(vocab) * sizeof(float)) == 0) return true;
+  float max_abs = 0.0f;
+  size_t n_diff = 0, first_i = 0;
+  for (uint32_t j = 0; j < vocab; ++j) {
+    if (std::memcmp(&ref[j], &got[j], sizeof(float)) != 0) {
+      if (n_diff == 0) first_i = j;
+      ++n_diff;
+      max_abs = std::max(max_abs, std::fabs(ref[j] - got[j]));
+    }
   }
-  std::vector<uint8_t> ref_state(eng.state_bytes());
-  std::vector<uint8_t> ref_kv(eng.kv_bytes(eng.position()));
-  eng.save_state(ref_state.data());
-  eng.save_kv(0, eng.position(), ref_kv.data());
+  std::fprintf(stderr, "FAIL %s pos=%u: %zu/%u logits differ (first=%zu: %.9g vs %.9g, max_abs=%.9g)\n", what.c_str(),
+               pos, n_diff, vocab, first_i, ref[first_i], got[first_i], max_abs);
+  return false;
+}
 
-  // Compare M = 2, 4, 8, 16 row lists against the 1-row reference bit for bit.
-  for (uint32_t M : {2u, 4u, 8u, 16u}) {
+struct Saved {
+  std::vector<uint8_t> state, kv;
+  bool operator==(const Saved&) const = default;
+};
+
+template <class Engine>
+Saved save(Engine& eng) {
+  Saved s{std::vector<uint8_t>(eng.state_bytes()), std::vector<uint8_t>(eng.kv_bytes(eng.position()))};
+  eng.save_state(s.state.data());
+  eng.save_kv(0, eng.position(), s.kv.data());
+  return s;
+}
+
+template <class Engine>
+void start(Engine& eng, uint32_t slot, const std::vector<uint32_t>& seq, uint32_t prefix_len) {
+  eng.select_slot(slot);
+  eng.reset();
+  if (prefix_len) (void)eng.prefill(std::vector<uint32_t>(seq.begin(), seq.begin() + prefix_len));
+}
+
+// The plain step's logits of seq[prefix_len ..) on `slot`, and the state it leaves.
+template <class Engine>
+std::vector<float> reference(Engine& eng, uint32_t slot, const std::vector<uint32_t>& seq, uint32_t prefix_len,
+                             Saved& state) {
+  const uint32_t vocab = eng.desc().vocab, n = uint32_t(seq.size()) - prefix_len;
+  start(eng, slot, seq, prefix_len);
+  std::vector<float> ref(size_t(n) * vocab);
+  for (uint32_t i = 0; i < n; ++i) {
+    (void)eng.step(seq[prefix_len + i], prefix_len + i);
+    eng.read_logits({ref.data() + size_t(i) * vocab, vocab});
+  }
+  state = save(eng);
+  return ref;
+}
+
+// One request's lists: every list size, full, then part-filled lists.
+template <class Engine>
+size_t check_one_request(Engine& eng, const std::string& name, const std::vector<uint32_t>& seq, uint32_t prefix_len) {
+  const uint32_t vocab = eng.desc().vocab, n_check = uint32_t(seq.size()) - prefix_len;
+  Saved ref_state;
+  const std::vector<float> ref = reference(eng, 0, seq, prefix_len, ref_state);
+  size_t bad = 0;
+  auto walk = [&](const std::string& what, const std::vector<uint32_t>& sizes) {
+    start(eng, 0, seq, prefix_len);
+    std::vector<float> got;
+    uint32_t off = 0;
+    for (size_t k = 0; off < n_check; ++k) {
+      const uint32_t rows = std::min(sizes[k % sizes.size()], n_check - off);
+      eng.verify(std::vector<uint32_t>(seq.begin() + prefix_len + off, seq.begin() + prefix_len + off + rows), got);
+      for (uint32_t r = 0; r < rows; ++r)
+        if (!same_row(name + " " + what + " rows=" + std::to_string(rows), prefix_len + off + r,
+                      ref.data() + size_t(off + r) * vocab, got.data() + size_t(r) * vocab, vocab))
+          ++bad;
+      off += rows;
+    }
+    CHECK_EQ(eng.position(), uint32_t(seq.size()));
+    if (!(save(eng) == ref_state)) {
+      std::fprintf(stderr, "FAIL %s %s: the state after the walk differs from the plain step's\n", name.c_str(),
+                   what.c_str());
+      ++bad;
+    }
+  };
+  for (uint32_t M : {2u, 4u, 8u, 16u}) walk("lists of " + std::to_string(M), {M});
+  walk("part-filled lists", {3u, 5u, 11u, 13u});
+  std::printf("  [%s] %-12s one request, %u rows from pos %u: lists of 2, 4, 8, 16 and part-filled\n",
+              bad ? "FAIL" : "PASS", name.c_str(), n_check, prefix_len);
+  return bad;
+}
+
+// Several requests' lists: slot 0 after `prefix0` of seq0 and slot 1 after `prefix1` of seq1, their rows in one list.
+template <class Engine>
+size_t check_two_requests(Engine& eng, const std::string& name, const std::vector<uint32_t>& seq0, uint32_t prefix0,
+                          const std::vector<uint32_t>& seq1, uint32_t prefix1) {
+  const uint32_t vocab = eng.desc().vocab;
+  // rows of slot 0 and of slot 1 in each list: 2, 4, 4, 8, 8, 16, 16, 16 rows a list
+  static constexpr uint32_t kMix[][2] = {{1, 1}, {1, 3}, {3, 1}, {5, 3}, {2, 6}, {8, 8}, {15, 1}, {1, 15}};
+  uint32_t need[2] = {0, 0};
+  for (const auto& m : kMix) {
+    need[0] += m[0];
+    need[1] += m[1];
+  }
+  CHECK(seq0.size() >= prefix0 + need[0] && seq1.size() >= prefix1 + need[1]);
+  const std::vector<uint32_t> s0(seq0.begin(), seq0.begin() + prefix0 + need[0]);
+  const std::vector<uint32_t> s1(seq1.begin(), seq1.begin() + prefix1 + need[1]);
+  Saved ref_state[2];
+  const std::vector<float> ref0 = reference(eng, 0, s0, prefix0, ref_state[0]);
+  const std::vector<float> ref1 = reference(eng, 1, s1, prefix1, ref_state[1]);
+
+  start(eng, 0, s0, prefix0);
+  start(eng, 1, s1, prefix1);
+  size_t bad = 0;
+  uint32_t off0 = 0, off1 = 0;
+  std::vector<float> got;
+  for (const auto& m : kMix) {
+    const std::vector<uint32_t> ids0(s0.begin() + prefix0 + off0, s0.begin() + prefix0 + off0 + m[0]);
+    const std::vector<uint32_t> ids1(s1.begin() + prefix1 + off1, s1.begin() + prefix1 + off1 + m[1]);
+    (void)eng.verify_rows({RowRun{0, ids0}, RowRun{1, ids1}}, &got);
+    const std::string what = name + " two requests " + std::to_string(m[0]) + "+" + std::to_string(m[1]);
+    for (uint32_t r = 0; r < m[0]; ++r)
+      if (!same_row(what + " slot 0", prefix0 + off0 + r, ref0.data() + size_t(off0 + r) * vocab,
+                    got.data() + size_t(r) * vocab, vocab))
+        ++bad;
+    for (uint32_t r = 0; r < m[1]; ++r)
+      if (!same_row(what + " slot 1", prefix1 + off1 + r, ref1.data() + size_t(off1 + r) * vocab,
+                    got.data() + size_t(m[0] + r) * vocab, vocab))
+        ++bad;
+    eng.commit_slot(0, m[0], 0);
+    eng.commit_slot(1, m[1], m[0]);
+    off0 += m[0];
+    off1 += m[1];
+  }
+  for (uint32_t s = 0; s < 2; ++s) {
+    eng.select_slot(s);
+    if (!(save(eng) == ref_state[s])) {
+      std::fprintf(stderr, "FAIL %s two requests: slot %u's state differs from the plain step's\n", name.c_str(), s);
+      ++bad;
+    }
+  }
+  eng.select_slot(0);
+  std::printf("  [%s] %-12s two requests in one list, from pos %u and %u: 8 lists of 2 to 16 rows\n",
+              bad ? "FAIL" : "PASS", name.c_str(), prefix0, prefix1);
+  return bad;
+}
+
+template <class Engine>
+size_t run_all(Engine& eng, const std::string& pdir, uint32_t seqs) {
+  size_t bad = 0;
+  constexpr uint32_t kRows = 48;
+  for (const char* name : {"prose", "code", "cjk"})
+    bad += check_one_request(eng, name, take(read_ids(pdir + "/muse_" + name + ".ids"), 256), 0);
+  const std::vector<uint32_t> agentic = read_ids(pdir + "/muse_agentic.ids");
+  const std::vector<uint32_t> other = read_ids(pdir + "/muse_long.ids");
+  const std::vector<uint32_t> prefixes = {600, 1100, 2032, 2100, 4200, 8180, 9000, 16372};
+  for (uint32_t prefix : prefixes) {
+    const std::string name = "prefix_" + std::to_string(prefix);
+    const std::vector<uint32_t> seq = take(agentic, prefix + kRows);
+    bad += check_one_request(eng, name, seq, prefix);
+    // the other request sits at another depth: near 600 positions, or deep when this one is shallow
+    if (seqs > 1) bad += check_two_requests(eng, name, seq, prefix, other, prefix < 2000 ? 3000 : 610);
+  }
+  return bad;
+}
+
+// --time: the cost of a verify list of 1, 2, 4, 8 and 16 rows with its commit, and of a 15-row draft, at each depth.
+template <class Engine>
+void time_lists(Engine& eng, const std::vector<uint32_t>& ids, const std::vector<uint32_t>& depths) {
+  constexpr uint32_t kRounds = 9, kSizes[] = {1, 2, 4, 8, 16};
+  for (uint32_t depth : depths) {
     eng.reset();
-    if (!prefix.empty()) (void)eng.prefill(prefix);
-    std::vector<float> got_logits;
-    for (uint32_t off = 0; off < n_check; off += M) {
-      const uint32_t chunk = std::min(M, n_check - off);
-      std::vector<uint32_t> batch(seq.begin() + prefix_len + off, seq.begin() + prefix_len + off + chunk);
-      eng.verify(batch, got_logits);
-      for (uint32_t r = 0; r < chunk; ++r) {
-        const float* ref_row = ref_logits.data() + size_t(off + r) * vocab;
-        const float* got_row = got_logits.data() + size_t(r) * vocab;
-        if (std::memcmp(ref_row, got_row, size_t(vocab) * sizeof(float)) != 0) {
-          float max_abs = 0.0f;
-          size_t n_diff = 0, first_i = 0;
-          for (uint32_t j = 0; j < vocab; ++j) {
-            if (std::memcmp(&ref_row[j], &got_row[j], sizeof(float)) != 0) {
-              if (n_diff == 0) first_i = j;
-              ++n_diff;
-              max_abs = std::max(max_abs, std::fabs(ref_row[j] - got_row[j]));
-            }
-          }
-          std::fprintf(stderr,
-                       "FAIL %s M=%u pos=%u: %zu/%u logits differ (first=%zu: %.9g vs %.9g, max_abs=%.9g)\n",
-                       name.c_str(), M, prefix_len + off + r, n_diff, vocab, first_i, ref_row[first_i],
-                       got_row[first_i], max_abs);
-          CHECK(false);
+    uint32_t head = eng.prefill(take(ids, depth));
+    std::vector<double> ms[6];
+    for (uint32_t round = 0; round < kRounds + 1; ++round) {   // the first round warms the lists up
+      for (uint32_t i = 0; i < 6; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (i < 5) {
+          const std::vector<uint32_t> out = eng.verify_spec_greedy(std::vector<uint32_t>(kSizes[i], head));
+          eng.commit_spec(kSizes[i]);
+          head = out.back();
+        } else if (eng.has_drafter()) {
+          (void)eng.propose(head, 15);
         }
+        const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - t0;
+        if (round) ms[i].push_back(took.count());
       }
     }
-    CHECK_EQ(eng.position(), total);
-    std::vector<uint8_t> got_state(eng.state_bytes());
-    std::vector<uint8_t> got_kv(eng.kv_bytes(eng.position()));
-    eng.save_state(got_state.data());
-    eng.save_kv(0, eng.position(), got_kv.data());
-    CHECK(ref_state == got_state);
-    CHECK(ref_kv == got_kv);
+    double med[6];
+    for (uint32_t i = 0; i < 6; ++i) {
+      std::sort(ms[i].begin(), ms[i].end());
+      med[i] = ms[i][ms[i].size() / 2];
+      if (i == 5 && !eng.has_drafter()) med[i] = 0.0;   // no --draft: nothing was timed
+    }
+    std::printf("{%uu, muse_stepped_cost(%.3f, %.3f, %.3f, %.3f, %.3f)},   // plain step %.2f ms, draft %.2f ms\n",
+                depth, med[1] / med[0], med[2] / med[0], med[3] / med[0], med[4] / med[0], med[5] / med[0], med[0],
+                med[5]);
   }
-  std::printf("  [PASS] %-12s (%u checked rows from pos %u: M=2/4/8/16 == M=1 bitwise, state equal)\n", name.c_str(),
-              n_check, prefix_len);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: muse_verify_rows_bitwise_test <snapshot> <prompts-dir>\n");
+    std::fprintf(stderr, "usage: muse_verify_rows_bitwise_test <snapshot> <prompts-dir> [--tp] [--seqs N]\n"
+                         "       muse_verify_rows_bitwise_test <snapshot> <prompts-dir> --time <depth>[,<depth>...] "
+                         "[--draft <snapshot>] [--tp]\n");
     return 2;
   }
   const std::string snap = argv[1];
   const std::string pdir = argv[2];
+  bool tp = false;
+  uint32_t seqs = 1;
+  std::vector<uint32_t> depths;
+  std::string draft;
+  for (int i = 3; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--tp") {
+      tp = true;
+    } else if (a == "--seqs" && i + 1 < argc) {
+      seqs = uint32_t(std::stoul(argv[++i]));
+    } else if (a == "--time" && i + 1 < argc) {
+      const std::string list = argv[++i];
+      for (size_t at = 0; at < list.size();) {
+        depths.push_back(uint32_t(std::stoul(list.substr(at))));
+        const size_t comma = list.find(',', at);
+        at = comma == std::string::npos ? list.size() : comma + 1;
+      }
+    } else if (a == "--draft" && i + 1 < argc) {
+      draft = argv[++i];
+    } else {
+      std::fprintf(stderr, "muse_verify_rows_bitwise_test: unknown argument %s\n", a.c_str());
+      return 2;
+    }
+  }
   if (!std::filesystem::exists(snap + "/config.json")) {
     std::printf("muse_verify_rows_bitwise_test: SKIP (no %s/config.json)\n", snap.c_str());
     return 77;
   }
-  l0::Context ctx(0);
-  runtime::muse::MuseEngine eng(ctx, snap, /*max_len=*/4096, /*taps=*/false);
-  std::printf("muse_verify_rows_bitwise_test (%s):\n", snap.c_str());
-
-  // 256 positions of each golden prompt (prompt ids followed by deterministic extension up to 256 ids).
-  for (const char* name : {"prose", "code", "cjk"}) {
-    std::vector<uint32_t> seq = read_ids(pdir + "/muse_" + name + ".ids");
-    const size_t base_n = seq.size();
-    while (seq.size() < 256) seq.push_back(seq[seq.size() % base_n]);
-    seq.resize(256);
-    check_prompt(eng, name, seq, 0);
+  // --time: room for the deepest prompt and the timed lists, a multiple of 256
+  const bool timing = !depths.empty();
+  const uint32_t kMaxLen =
+      timing ? (*std::max_element(depths.begin(), depths.end()) + 2048 + 255) / 256 * 256 : 16640;
+  std::printf("muse_verify_rows_bitwise_test (%s, %s, %u request%s):\n", snap.c_str(), tp ? "two cards" : "one card",
+              seqs, seqs == 1 ? "" : "s");
+  size_t bad = 0;
+  l0::Context d0(0);
+  if (tp) {
+    if (l0::Context::gpu_count() < 2) {
+      std::printf("muse_verify_rows_bitwise_test: SKIP (--tp needs two cards)\n");
+      return 77;
+    }
+    l0::Context d1(d0, 1);
+    if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)) {
+      std::printf("muse_verify_rows_bitwise_test: SKIP (--tp: the cards cannot reach each other's memory)\n");
+      return 77;
+    }
+    // --time reads its prompts with the faster int8 pass: only the lists are timed
+    runtime::muse::MuseTpEngine eng(d0, d1, snap, kMaxLen, /*taps=*/false, /*pf_w4a8=*/timing,
+                                    /*deterministic=*/false, seqs);
+    if (timing) {
+      if (!draft.empty()) eng.attach_drafter(draft);
+      time_lists(eng, read_ids(pdir + "/muse_agentic.ids"), depths);
+      return 0;
+    }
+    bad = run_all(eng, pdir, seqs);
+  } else {
+    runtime::muse::MuseEngine eng(d0, snap, kMaxLen, /*taps=*/false, /*pf_w4a8=*/timing, /*deterministic=*/false,
+                                  seqs);
+    if (timing) {
+      if (!draft.empty()) eng.attach_drafter(draft);
+      time_lists(eng, read_ids(pdir + "/muse_agentic.ids"), depths);
+      return 0;
+    }
+    bad = run_all(eng, pdir, seqs);
   }
-
-  // 64 positions straddling the 2,048-position sliding-window boundary (positions 2,032..2,095).
-  {
-    std::vector<uint32_t> seq = read_ids(pdir + "/muse_long.ids");
-    CHECK(seq.size() >= 2096);
-    seq.resize(2096);
-    check_prompt(eng, "window_2048", seq, 2032);
-  }
+  CHECK_EQ(bad, size_t(0));
   std::printf("muse_verify_rows_bitwise_test OK\n");
   return 0;
 }

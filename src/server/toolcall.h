@@ -18,7 +18,9 @@
 // as reasoning. Nothing is sent meanwhile, as while a call after the reasoning is being written.
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -130,13 +132,45 @@ class OutputStream : public OutputParser {
   bool drop_cut_calls_ = true;
 };
 
-// A call's parameters converted by the tool's schema (a JSON value keeps its key order); exposed for tests.
+// JSON text whose arrays and objects open more than `depth` deep (brackets inside its strings do not count). The
+// server holds a JSON value in a tree it copies, prints and renders level by level on the call stack, so no JSON
+// from outside - a request body, a call's arguments, a value a model wrote - is read past kMaxJsonDepth: a body is
+// refused, a model's value stays the text it is.
+inline constexpr size_t kMaxJsonDepth = 256;
+bool json_nests_past(std::string_view text, size_t depth = kMaxJsonDepth);
+// The refusal of a request body that does.
+inline std::string body_too_deep() {
+  return "the request body nests more than " + std::to_string(kMaxJsonDepth) + " levels deep";
+}
+
+// The text a model wrote for parameter `key` of `function` as its JSON value, typed by what the tool's schema allows
+// there - its "type" (a name or a list), "enum", "const", "anyOf" / "oneOf" / "allOf", a "$ref" into the tool's
+// parameters, "nullable" (a JSON value keeps its key order, an integer its digits). A string only: the text as
+// written. A string or null: `null` is null, anything else the text. A string beside other types: a whole JSON value
+// of an allowed type, else the text. The rule is written out at the definition. A parameter a call writes twice holds
+// its last value, at its first place. Exposed for tests.
 nlohmann::ordered_json convert_value(const std::string& value, const std::string& function,
                              const std::string& key, const nlohmann::json& tools);
 
+// The same reading for a strict tool's grammar (server/structured_output.h), so that it writes what convert_value
+// reads. A parameter whose schema (`root`: the tool's parameters its "$ref" points into) allows a string and at most
+// null beside it is raw text, and this is what the text may be; nullopt: any other parameter, a JSON literal.
+struct TextForm {
+  bool null = false;   // the schema allows null: the text `null` is read as null
+  // the string's minLength and maxLength, in characters, from the schema that says what the string is (through
+  // "$ref", an "allOf" of one, the one string among "anyOf" / "oneOf" branches)
+  uint32_t min_chars = 0, max_chars = UINT32_MAX;
+  // the texts it may hold where the schema lists them - "enum" and "const" values, through "$ref", "anyOf" /
+  // "oneOf" and an "allOf" of one, a null as `null` where null is allowed
+  std::optional<std::vector<std::string>> listed;
+};
+std::optional<TextForm> text_form(const nlohmann::json& schema, const nlohmann::json& root);
+
 // Shared with the other families' parsers: how the tool's schema types `key` of `function` -
-// 1 a string (or string | null), 0 another type, -1 no type (no such tool or key, or no
-// "type"); and the call ids, "call_" + 24 hex chars from a per-stream seed.
+// 1 a string (or string | null, in any of the forms above), 0 other types, -1 none (no such tool or key, or no
+// keyword that types it); and the call ids, "call_" + 24 hex chars from a per-stream seed. A JSON call's value that
+// is no string where the schema allows a string only becomes its JSON text; a null stays null where the schema
+// allows null (parse_json_call).
 int schema_string_type(const std::string& function, const std::string& key,
                        const nlohmann::json& tools);
 // `name` is one of the tools' names, or (`whole` false) the start of one.

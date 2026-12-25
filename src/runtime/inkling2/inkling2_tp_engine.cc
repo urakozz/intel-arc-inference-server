@@ -269,13 +269,14 @@ std::span<const uint32_t> TpEngine::verify(std::span<const uint32_t> ids) {
     if (id >= D::vocab) throw std::invalid_argument("An Inkling input token is outside its embedding table");
   const auto m = uint32_t(ids.size());
   prepare(position() + m, "verify");
+  const bool deep = lead().deep_verify(m, position());   // one choice for both cards
   for (uint32_t r = 0; r < 2; ++r) {
     Engine& e = *cards_[r];
-    auto& list = target(r, m);
+    auto& list = target(r, m, deep);
     if (list) continue;
     list = std::make_unique<l0::CmdList>(Engine::verify_list(e.ctx_, m));
     const auto first = e.kernels_.size();
-    e.record_target(*list, m);
+    e.record_target(*list, m, false, deep);
     if (m == 1) e.record_commit(*list, m, 1);
     e.target_launches_[m - 1] = e.kernels_.size() - first;
     close(*list, r);
@@ -289,7 +290,7 @@ std::span<const uint32_t> TpEngine::verify(std::span<const uint32_t> ids) {
     e->written_ = std::max(e->written_, pos + m);
     if (m == 1) e->set_commit_control(1);
   }
-  run({target(0, m).get(), target(1, m).get()}, "a verify step");
+  run({target(0, m, deep).get(), target(1, m, deep).get()}, "a verify step");
   if (!std::equal(lead().ctrl_->out_token, lead().ctrl_->out_token + m, cards_[1]->ctrl_->out_token))
     fail("the two cards' predictions differ after a verify step");
   set_position(pos, m);
@@ -423,14 +424,18 @@ uint32_t TpEngine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vecto
     // Engine::step_drafted's one submission a card: the draft, the verify, the commit by ink_accept's count.
     const uint32_t k = std::min({max_drafts, kRows - 1, max_len() - position() - 1});
     prepare(position() + k + 1, "step_drafted");
+    const bool deep = e0.deep_verify(k + 1, position());
+    const auto rounds = [&](uint32_t r) -> std::unique_ptr<l0::CmdList>& {
+      return (deep ? cards_[r]->deep_rounds_ : cards_[r]->rounds_)[k - 1];
+    };
     for (uint32_t r = 0; r < 2; ++r) {
       Engine& e = *cards_[r];
-      auto& list = e.rounds_[k - 1];
+      auto& list = rounds(r);
       if (list) continue;
       list = std::make_unique<l0::CmdList>(l0::CmdList::regular(e.ctx_));   // in order, as one card's drafted round
       e.record_step_inputs(*list);
       e.record_draft(*list);
-      e.record_target(*list, k + 1, true);
+      e.record_target(*list, k + 1, true, deep);
       e.record_commit(*list, k + 1, 0, true);
       e.record_step_outputs(*list, true);
       close(*list, r);
@@ -445,7 +450,7 @@ uint32_t TpEngine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vecto
       e->lone_rows(position(), k + 1);
       e->written_ = std::max(e->written_, position() + k + 1);
     }
-    run({cards_[0]->rounds_[k - 1].get(), cards_[1]->rounds_[k - 1].get()}, "a drafted step");
+    run({rounds(0).get(), rounds(1).get()}, "a drafted step");
     const auto* io = e0.step_io();
     const auto* io1 = cards_[1]->step_io();
     const uint32_t accepted = io->accepted;

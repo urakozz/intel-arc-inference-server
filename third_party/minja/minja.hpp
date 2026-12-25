@@ -192,9 +192,17 @@ private:
       // b70 patch (spec 24e): a float inside a list / dict / tojson is Python's repr too (nlohmann writes
       // 1e+15 where Python and Jinja's tojson write 1000000000000000.0).
       out << python_float_repr(primitive_.get<double>());
+    } else if (primitive_.is_binary()) {
+      // b70 patch: an integer of more than 64 bits, held as its digits (JSON text has no binary values): printed as
+      // Python prints the int.
+      out << big_integer_digits();
     } else {
       out << primitive_.dump();
     }
+  }
+  std::string big_integer_digits() const {
+    const auto & bytes = primitive_.get_binary();
+    return std::string(bytes.begin(), bytes.end());
   }
 
 public:
@@ -559,6 +567,10 @@ public:
   }
   std::string to_str() const {
     if (is_string()) return get<std::string>();
+    // b70 patch: str(int) of an unsigned value above 2^63 - 1 (upstream read it as signed and printed it negative),
+    // and of an integer of more than 64 bits held as its digits.
+    if (primitive_.is_number_unsigned()) return std::to_string(primitive_.get<uint64_t>());
+    if (primitive_.is_binary()) return big_integer_digits();
     if (is_number_integer()) return std::to_string(get<int64_t>());
     if (is_number_float()) return python_float_repr(get<double>());
     if (is_boolean()) return get<bool>() ? "True" : "False";

@@ -21,25 +21,55 @@ class Int3ExpertBytesTest(unittest.TestCase):
     def test_an_x3_layer_reads_int3_routed_experts_and_an_int4_shared_one(self):
         use_model("flash-next")
         h, i = 2560, 640
-        rows_in = 8 * h * 2
+        rows = 8 * h * 2 + 8 * 11 * i * 2   # x in, the SwiGLU rows of ten routed experts and the shared one out
         g, b4 = launch_bytes("q4_moe_gate_up", "q4_moe_gate_up_M8", 8, True, 41)
         _, b3 = launch_bytes("q4_moe_gate_up", "q4_moe_gate_up_M8_X3", 8, True, 41)
         self.assertEqual(g, "MoE (routed + shared)")
         int4 = h * 2 * i / 2 + h / 128 * 2 * i * 2
-        self.assertEqual(b4, 42 * int4 + rows_in)
-        self.assertEqual(b3, 41 * (h * 2 * i * 3 / 8 + h / 64 * 2 * i * 2) + int4 + rows_in)
+        self.assertEqual(b4, 42 * int4 + rows)
+        self.assertEqual(b3, 41 * (h * 2 * i * 3 / 8 + h / 64 * 2 * i * 2) + int4 + rows + 8 * h * 2)   # x rotated too
         self.assertEqual(launch_bytes("q4_rot_x", "q4_rot_x_H2560", 8, True, 41)[0], "MoE (routed + shared)")
 
     def test_the_prompt_pass_reads_int3_experts_at_their_bytes(self):
-        e4 = prompt_work("flash-next", 4096, 2048, True, False)["experts"]
-        e3 = prompt_work("flash-next", 4096, 2048, True, False, routed_bits=3)["experts"]
-        self.assertEqual(e3[0], e4[0])   # the same FLOPs
-        self.assertLess(e3[1], e4[1])
+        e4 = prompt_work("flash-next", 4096, 1024, True, False)["experts"]
+        e3 = prompt_work("flash-next", 4096, 1024, True, False, routed_bits=3)["experts"]
+        self.assertEqual(sum(e3.flops().values()), sum(e4.flops().values()))
+        gate_up = lambda w: w.kinds[0][1]["bytes"]   # int3: the routed weights, and x's rows gathered a routed expert
+        self.assertEqual(gate_up(e4) - gate_up(e3), 4 * 48 * 512 * 0.125 * 2 * 2560 * 320 - 4096 * 48 * 10 * 2560 * 2)
 
-    def test_a_tp_card_combines_half_of_the_rows(self):
-        for model, group in (("flash-next", "HC combine + norm"), ("inkling-2-mini", "glue (mixes, controllers, norms)")):
-            one, card = (prompt_work(model, 4096, 4096, tp, False)[group][1] for tp in (False, True))
-            self.assertEqual(card, one / 2)
+
+class PromptBytesTest(unittest.TestCase):
+    ARGS = argparse.Namespace(gbs=600.0, link_gbs=9.6, host_gbs=12.0, cache_gbs=3000.0)
+    PEAK = {"bf16": 183.5e12, "int8": 367e12}
+
+    def test_one_card_s_fold_reads_every_expert_row_of_a_token(self):
+        h, hc = 2048, 4 * 2048 * 2   # a bf16 row, the four streams'
+        mixer, moe = 3 * hc + h * 2, 3 * hc + 9 * h * 2   # H in and out, the normed row, the block's rows
+        act = 2 * 40 * 256 * 5
+        w = prompt_work("qwen4-35b-a3b", 4096, 4096, False, True)["HC combine + norm"]
+        self.assertEqual(w.bytes(), 4096 * (42 * mixer + 38 * moe + act))
+        # two cards: half of the rows each, the experts' sum as the cards' two halves
+        w = prompt_work("qwen4-35b-a3b", 4096, 4096, True, True)["HC combine + norm"]
+        self.assertEqual(w.bytes(), 2048 * (42 * mixer + 38 * (mixer + h * 2) + act) + 2048 * 40 * h * 2)
+
+    def test_an_expert_down_writes_a_row_for_each_of_a_token_s_top_k(self):
+        w = prompt_work("qwen4-35b-a3b", 4096, 4096, False, True)["experts"]
+        rows = 4096 * 40 * 8 * (512 * 17 / 16 + 2048 * 2)   # the SwiGLU rows int8 with their scales, y bf16
+        self.assertEqual(w.kinds[1][1]["bytes"], 40 * 256 * 0.53125 * 2048 * 512 + rows)
+
+    def test_the_embedding_and_the_n_gram_rows_come_over_the_host_link(self):
+        fl, _, card = prompt_work("qwen4-35b-a3b", 4096, 4096, False, False)["host tables (embed, n-gram)"].floor(
+            self.ARGS, self.PEAK)
+        self.assertAlmostEqual(fl.ms(), 4096 * (2048 * 2 + 2048 + 32) / 12e6)
+        self.assertEqual(fl.bound(), "host")
+        self.assertLess(card, fl.ms())
+
+    def test_a_group_s_floor_adds_its_launches_bounds(self):
+        w = step_budget.Work()
+        w.kinds = [({"bf16": 183.5e9}, dict(bytes=0.0)), ({}, dict(bytes=6e8))]   # 1 ms of compute, then 1 ms of bytes
+        fl, compute, card = w.floor(self.ARGS, self.PEAK)
+        self.assertAlmostEqual(fl.ms(), 2.0)
+        self.assertEqual((round(compute, 6), round(card, 6)), (1.0, 1.0))
 
 
 class SeveralRequestsBytesTest(unittest.TestCase):
@@ -78,6 +108,13 @@ class ExchangeFloorTest(unittest.TestCase):
         # 8 rows of 5120 columns: 81,920 B as bf16, 163,840 B as fp32, at 8 GB/s, plus the crossing's 5 us
         self.assertIn("| 0.015 |", self.table("tp_cross_M8_K5120_G20_S4_F_BF16"))
         self.assertIn("| 0.025 |", self.table("tp_cross_M8_K5120_G20_S4_F"))
+
+
+    def test_a_launch_smaller_than_an_empty_one_is_bound_by_launches(self):
+        use_model("qwen3.8-27b")
+        fl = step_budget.Floor()
+        fl.add(launches=0.00045, bytes=launch_bytes("prep_norm_finish", "prep_norm_finish_M1_K5120", 1, False, 0)[1] / 6e8)
+        self.assertEqual(fl.bound(), "launches")
 
 
 class DraftAttnBytesTest(unittest.TestCase):

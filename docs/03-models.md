@@ -295,7 +295,7 @@ From `qat_quantization_spec.json` and `tools/oracle/muse_ref.py`:
 | Recipe component | Specification | Engine implementation |
 |---|---|---|
 | Int4 weights (`fractional_q4` g256) | `bf16((q + offset) * scale)` for all 418 text modules | Applied in every path (`gemv.cl` `GEMV_FQ4`, `muse_pf_gemm_fq4`, `muse_dequant`, `muse_pf_gemm_w4a8`) |
-| Per-token int8 activations | Symmetric per-token `sq = f16(max(amax / 127, 2^-24))`, `q = clamp(round_even(x / sq), -127, 127)` before `q\|k\|v\|g`, `o_proj`, `gate\|up`, `down` and `lm_head` | Applied in decode (`muse_prep.cl` `QUANT_ROW`), default `l0` prefill (dequantised bf16 `q * sq`), and native int8 `l0-int8` prefill (`OUT_I8=1`, `muse_pf_gemm_w4a8`) |
+| Per-token int8 activations | Symmetric per-token `sq = f16(max(amax / 127, 2^-24))`, `q = clamp(round_even(x / sq), -127, 127)` before `q\|k\|v\|g`, `o_proj`, `gate\|up`, `down` and `lm_head` | Applied in decode (`muse_prep.cl` `QUANT_ROW`), default `l0` prefill (dequantised bf16 `q * sq`), and native int8 `l0-int8` prefill (`OUT_I8=1`, `muse_pf_gemm_w4a8`). On two cards (`--parallel tp`) the `o_proj` and `down` inputs take `amax` over each card's half of the row |
 | 4-bit KV cache on global layers | Asymmetric uint4 per group of 32 dims with fp16 `scale` and `offset`, K in interleaved order (`16*j..16*j+15` paired with `64+16*j..64+16*j+15`), V contiguous (`32*j..32*j+31`); sliding layers stay bf16 | Applied in both decode and prefill (`muse_prep.cl` `WINDOW == 0`, `muse_attn.cl`, `muse_kv_widen`) |
 
 Rounding points and fp32 operations of the `qat` reference (`tools/oracle/muse_ref.py`):
@@ -316,30 +316,35 @@ Rounding points and fp32 operations of the `qat` reference (`tools/oracle/muse_r
 - **Vocabulary:** 202,048 ids (`tokenizer.json`, byte-level BPE with regex pre-tokenizer, `tokenizer_config.json`
   `bos_token = <|begin_of_text|>` id `200000`, `eos_token_id = [200001, 200008]` = `<|end_of_text|>` and `<|eot|>`,
   `pad_token = <|finetune_right_pad|>` id `200018`). `tokenizer.json` has `"truncation": null` (no silent truncation).
-- **Template and tool calls:** `chat_template.jinja` prepends `<|begin_of_text|>` (id `200000`), supports
-  `reasoning_effort` (`low` / `medium` / `high` / `xhigh`), emits multi-channel messages (`<|start|>assistant
-  to=self|commentary|<tool>|user<|message|>...<|eom|>`) and formats tool calls as
-  `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`
-  (parsed by `server::ChatFormat::muse()` and `tools/toolcall/score.py --format muse`).
+- **Template and tool calls:** `chat_template.jinja` prepends `<|begin_of_text|>` (id `200000`) and writes one
+  system turn: the model's identity, the knowledge cutoff, the current date, the request's system prompt, the tools
+  as JSON schemas, `Reasoning strength: N` (`reasoning_effort` `low` 8, `medium` 32, `high` 256, `xhigh` 512) and
+  the recipients a message may name. A turn is a list of messages, `<|start|>ROLE to=RECIPIENT<|message|>BODY`
+  closed by `<|eom|>` (the same role goes on) or `<|eot|>` (the turn ends). The assistant addresses `self`
+  (reasoning), `commentary` (text while it goes on working), `user` (the answer, which ends the turn) or a tool by
+  its name, with the body
+  `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`,
+  one call a message. A tool's result is a `tool NAME` message in `<tool_output name="NAME">`. The generation prompt
+  is `<|start|>assistant`: the model names the recipient. `src/server/chat_muse.h` renders it,
+  `src/server/toolcall_muse.h` reads the output, and `tools/toolcall/score.py --format muse` scores recorded runs.
 - **Default sampling (`generation_config.json`):** `temperature = 1.0`, `top_p = 0.95`, `top_k = 64`.
 
-### Derived sizes
+### Sizes
 
-All figures below are **derived** from `config.json` and `src/runtime/muse/muse_sizes.h` (verified against the loaded
-bytes at startup):
+From `config.json` and `src/runtime/muse/muse_sizes.h`; the loader checks them against the loaded bytes:
 
-| Quantity | Formula | Size (**derived**) |
+| Quantity | Formula | Size |
 |---|---|---|
 | Per-layer int4 weights (`q\|k\|v\|g`, `o`, `gate\|up`, `down`) | `K * N * (1/2 + 4/256)` bytes across 8 linears | 249.56 MB / layer (12.977 GB for 52 layers) |
 | `lm_head` (int4) | `6,656 * 202,048 * (1/2 + 4/256)` bytes | 693.47 MB |
 | Norms (fp32 widened: 4 per layer + final) | `(52 * 4 + 1) * 6,656 * 4` bytes | 5.56 MB |
-| Weights read per decode token (`W`) | 52 layers + `lm_head` + fp32 norms | **13.668 GB** (derived; 590 GB/s floor -> 43.2 t/s ceiling) |
+| Weights read per decode token (`W`) | 52 layers + `lm_head` + fp32 norms | **13.668 GB** |
 | `embed_tokens` (int4, resident, gathered) | `202,048 * 6,656 * (1/2 + 4/256)` bytes | 693.47 MB |
-| Total resident text weights | `W` + `embed_tokens` | **14.362 GB** (derived) |
-| Sliding-window KV rings (fixed per request) | `39 layers * 8,192 slots * 2 KV heads * 128 * 2 (K,V) * 2 B` | **327.16 MB** (derived; prefix snapshot keeps 2,047 rows = 81.75 MB) |
-| Global KV cache per position (4-bit packed) | `13 layers * 2 KV heads * (128/2 * 2 + 8 * 4) B` = `13 * 320 B` | **4,160 B / pos** (derived; 4.36 GB at 1,048,576 positions) |
+| Total resident text weights | `W` + `embed_tokens` | **14.362 GB** |
+| Sliding-window KV rings (fixed per request) | `39 layers * 8,192 slots * 2 KV heads * 128 * 2 (K,V) * 2 B` | **327.16 MB** (prefix snapshot keeps 2,047 rows = 81.75 MB) |
+| Global KV cache per position (4-bit packed) | `13 layers * 2 KV heads * (128/2 * 2 + 8 * 4) B` = `13 * 320 B` | **4,160 B / pos** (4.36 GB at 1,048,576 positions) |
 | RoPE table (fp32 cos/sin) | `max_len * 128 * 4 B` | 512 B / pos (536.9 MB at 1,048,576 positions) |
-| Vision tower (when `--vision on`) | 50-layer quantized ViT + adapter + projection + scratch | ~2.12 GB (derived, depends on `--vision-max-pixels`) |
+| Vision tower (when `--vision on`) | 50-layer quantized ViT + adapter + projection + scratch | 2.08 GB (depends on `--vision-max-pixels`) |
 
 ### Comparison with Qwen3.8-27B
 
@@ -351,5 +356,5 @@ bytes at startup):
 | Attention | GQA 6:1, partial RoPE, bf16/int8 KV | GQA 16:1 (32q / 2kv, hd 128), full 128-dim half-split RoPE, q scale 3.87, per-channel sigmoid gate, 4-bit interleaved global KV | `src/kernels/muse/muse_attn.cl`, `muse_pf_attn.cl`, `muse_kv_widen` |
 | Activation quant | bf16 decode / opt-in int8 prefill | Trained per-token int8 into every linear and `lm_head` | Fused `QUANT_ROW` / `OUT_I8` in `muse_prep.cl` |
 | Output head | Uncapped bf16/int8 `lm_head` | Int4 `lm_head`, `20 * tanh(logits * 0.196116... / 20)` | `muse_head` in `muse_prep.cl` |
-| Chat / tool calls | Qwen XML | `<\|thought\|>` + `<\|atem:function_calls\|>` | `server::ChatFormat::muse()`, `tools/toolcall/score.py --format muse` |
+| Chat / tool calls | Qwen XML in `<tool_call>` | messages to a recipient, a call as `<atem:function_calls>` in a message to the tool | `src/server/chat_muse.*`, `src/server/toolcall_muse.*`, `tools/toolcall/score.py --format muse` |
 | Vision tower | Qwen VL | 50-layer quantized ViT (`int4_affine` + `int8_symmetric` gs=32) | `src/vision/muse_image.*`, `src/runtime/vision/muse_tower.*`, `src/cli/muse_vision_side.h` |

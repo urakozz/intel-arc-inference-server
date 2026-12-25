@@ -41,6 +41,7 @@
 #include "server/step_k.h"
 #include "server/structured_output.h"
 #include "server/thinking_sign.h"
+#include "server/toolcall_muse.h"
 #include "server/trace.h"
 
 namespace server {
@@ -227,6 +228,24 @@ void LoadingListener::stop() {
   if (impl_->thread.joinable()) impl_->thread.join();
 }
 
+// Muse: its marker ids, the headers that open no call and the fixed part of a request's header rules.
+struct Server::MuseIds {
+  std::vector<std::pair<uint32_t, std::string>> marks;   // a marker's id and its text
+  SeenIds::CallMessages messages;
+  HeaderRules rules;   // role, message, ends; a request copies it and adds its own headers and flags
+  // The text the parser, the guard and the opener read for one generated id: a marker's code (muse_mark) for a
+  // marker id, the id's text otherwise - a marker spelled out in text is text.
+  std::string read(uint32_t id, std::string piece) const {
+    std::erase(piece, muse_mark::kLead);
+    for (const auto& [mark, text] : marks) {
+      if (mark != id) continue;
+      if (piece.ends_with(text)) piece.erase(piece.size() - text.size());
+      return piece + std::string(muse_marked(text));
+    }
+    return piece;
+  }
+};
+
 struct Server::Impl {
   httplib::Server svr;
   std::set<uint32_t> eos;
@@ -276,6 +295,9 @@ struct Server::Impl {
   // first request with an exempt server-side penalty; nullopt: either marker is not one id.
   bool call_marks_read = false;
   std::optional<std::pair<uint32_t, uint32_t>> call_marks;
+  // Muse's ids (MuseIds), read once (under prompt_mutex; nullopt: a marker is not one id).
+  bool muse_ids_read = false;
+  std::optional<MuseIds> muse_ids;
   // Structured output (under prompt_mutex): every id's bytes and markers, read once, and the output grammars by their
   // spec (server/structured_output.h output_grammar_key), at most kGrammars of them kept.
   std::shared_ptr<const grammar::TokenTable> tokens;
@@ -754,6 +776,20 @@ void Server::release() {
   impl_->queue_changed.notify_all();
 }
 
+struct Server::HeldTurn {
+  explicit HeldTurn(Server& s) : server(s) {}
+  HeldTurn(const HeldTurn&) = delete;
+  HeldTurn& operator=(const HeldTurn&) = delete;
+  ~HeldTurn() { give_back(); }
+  void give_back() {
+    if (held) server.release();
+    held = false;
+  }
+  Server& server;
+  bool held = true;
+  bool begun = false;   // the stream's writer ran
+};
+
 namespace {
 // The request holds an image part (parse_request brought every one to this form).
 bool has_image_parts(const Request& r) {
@@ -803,8 +839,9 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
       for (const PromptPiece& p : pieces) prompt += p.text;
     } else if (opts_.chat_format.kind == ChatFormat::Kind::Muse) {
       // Muse Glimmer 1.5's native renderer (server/chat_muse.h, O(M) tool-call lookup, no Jinja).
-      prompt = muse_prompt(r.messages, r.tools, muse_controls(r.template_kwargs, r.reasoning_effort, r.enable_thinking),
-                           &images);
+      MuseControls controls = muse_controls(r.template_kwargs, r.reasoning_effort, r.enable_thinking);
+      controls.calls = r.tool_choice != Request::ToolChoice::None;
+      prompt = muse_prompt(r.messages, r.tools, controls, &images);
     } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
       const nlohmann::json kwargs =
@@ -1013,14 +1050,30 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   return outcome;
 }
 
+bool Server::may_call(const Request& r) {
+  return r.chat && r.tools.is_array() && !r.tools.empty() && r.tool_choice != Request::ToolChoice::None;
+}
+
+int64_t Server::reasoning_budget(const Request& r) const {
+  // Muse with thinking off and tools to call: its prompt ends as with thinking on, so a reasoning message the model
+  // still opens is closed at once
+  if (opts_.chat_format.kind == ChatFormat::Kind::Muse && may_call(r) &&
+      !muse_controls(r.template_kwargs, r.reasoning_effort, r.enable_thinking).enable_thinking)
+    return 0;
+  return r.reasoning_budget.value_or(opts_.reasoning_budget);
+}
+
 std::unique_ptr<LoopGuard> Server::make_guard(const Request& r, const std::string& prompt) const {
   if (!r.chat) return nullptr;
-  const int64_t budget = r.reasoning_budget.value_or(opts_.reasoning_budget);
+  const int64_t budget = reasoning_budget(r);
   // A request with ignore_eos is a fixed-length run (the repo's benches): the model may legitimately write new turns, so
   // no loop check - its explicit budget still holds.
   const bool detect = opts_.loop_guard && !r.ignore_eos;
   if (!detect && budget < 0) return nullptr;
-  return std::make_unique<LoopGuard>(guard_tags(opts_.chat_format, prompt), detect, budget);
+  GuardTags tags = guard_tags(opts_.chat_format, prompt, may_call(r));
+  // required: no close of the server's opens the answer, which would end the turn without a call
+  if (r.tool_choice == Request::ToolChoice::Required) tags.close_again.clear();
+  return std::make_unique<LoopGuard>(std::move(tags), detect, budget);
 }
 
 uint32_t Server::system_ids(const Request& r, const std::string& prompt, const std::vector<uint32_t>& ids) {
@@ -1039,10 +1092,44 @@ const std::vector<uint32_t>& Server::guard_close_ids(const std::string& close_te
   return impl_->guard_close;
 }
 
+const Server::MuseIds* Server::muse_ids() {
+  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
+  if (!impl_->muse_ids_read) {
+    impl_->muse_ids_read = true;
+    MuseIds m;
+    bool one = true;
+    for (const char* marker : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"}) {
+      const std::vector<uint32_t> ids = deps_.tok.encode(marker);
+      one = one && ids.size() == 1;
+      m.marks.emplace_back(ids.empty() ? 0u : ids[0], marker);
+    }
+    m.messages = muse_call_messages(deps_.tok);
+    m.rules = muse_header_rules(deps_.tok, opts_.eos_ids);
+    if (one) {
+      std::print(stderr, "muse: message markers read by id\n");
+      impl_->muse_ids = std::move(m);
+    } else {
+      std::print(stderr, "muse: a message marker is not one token of this tokenizer: markers are read in the text and "
+                         "no header rule applies\n");
+    }
+    std::fflush(stderr);
+  }
+  return impl_->muse_ids ? &*impl_->muse_ids : nullptr;
+}
+
 Sampling Server::request_sampling(const Request& r, const std::string& prompt, SeenIds& seen) {
   const GuardTags tags = guard_tags(opts_.chat_format, prompt);
   Sampling s = with_loop_default(r, default_presence_penalty(opts_.chat_format, tags.starts_thinking),
                                  opts_.override_presence);
+  if (opts_.chat_format.kind == ChatFormat::Kind::Muse) {
+    // where the output stands among its messages is read for every chat request: the penalties' exemption and the
+    // header rules (HeaderRules) both go by it
+    if (const MuseIds* ids = r.chat ? muse_ids() : nullptr)
+      seen.exempt_call_messages(&ids->messages, prompt.ends_with("<|start|>assistant"));
+    else
+      s.presence_exempt = s.frequency_exempt = false;
+    return s;
+  }
   if (s.presence_exempt || s.frequency_exempt) {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
     if (!impl_->call_marks_read) {
@@ -1097,16 +1184,34 @@ struct Server::TextRouter {
   // The loop guard / thinking budget of a chat request (null: none) and its verdict on the last id pushed.
   std::unique_ptr<LoopGuard> guard;
   GuardVerdict verdict;
-  // A Messages API request (Request::messages_api): the ids generated up to the first output after the reasoning,
-  // copied once and handed out with the next delta emitted (Delta::reasoning_ids).
+  // A Messages API request (Request::messages_api): the reply's blocks in the order they are emitted (Outcome::blocks),
+  // and for every run of reasoning the generated ids it is signed over - the first run's from the output's start, a
+  // later run's from the id that brought its first text, each up to the first output after it - copied when the run
+  // ends and handed out with the next delta emitted (Delta::reasoning_ids).
   bool keep_reasoning_ids = false;
-  bool reasoning_seen = false, reasoning_kept = false;
+  bool reasoning_open = false;
   std::vector<uint32_t> reasoning_ids;
   std::vector<size_t> text_ends;   // ... and, per generated id, out.raw_text's size after it
   // tool_choice required or a named tool: the call written where the answer starts (null: neither). `banned`: the
   // ids the request's sampler masks (Sampling::banned points here).
   std::unique_ptr<ToolOpener> opener;
   std::vector<uint32_t> banned;
+  // Muse: the marker ids (null: another format), and the request's header rules where it may call a tool (`ruled`:
+  // its sampling reads them). After the first close the server writes, no reasoning message is opened again.
+  const MuseIds* muse = nullptr;
+  bool marks_in_text = false;   // Muse on a tokenizer whose markers are not single ids: they are read in the text
+  HeaderRules rules;
+  bool ruled = false;
+  // The guard's closes written so far, and the text of the one the server writes now (GuardTags::close_text, then
+  // close_again).
+  uint32_t closes = 0;
+  const std::string& next_close() {
+    const GuardTags& tags = guard->tags();
+    if (closes++ == 0 && ruled) rules.no_self = true;
+    return closes > 1 && !tags.close_again.empty() ? tags.close_again : tags.close_text;
+  }
+  // The text the server writes itself, as the opener reads it.
+  std::string written(const std::string& text) const { return muse || marks_in_text ? muse_marked(text) : text; }
   // a greedy request with a ban on an engine that redraws banned ids (EngineIface::redraws_banned): its sampling with
   // the mask, for the redraw; the request itself stays on the device path
   std::optional<Sampling> masked;
@@ -1140,20 +1245,38 @@ struct Server::TextRouter {
     out.text += d.text;
     out.parsed.content += d.text;
     pending.erase(0, d.text.size());
+    send(d);
+  }
+  // A delta to the client; a Messages API request's reply keeps it as a block, or as more text of the last one.
+  void send(const Delta& d) {
+    if (keep_reasoning_ids) {
+      if (d.kind == Delta::Call || out.blocks.empty() || out.blocks.back().kind != d.kind) {
+        Outcome::Block block;
+        block.kind = d.kind;
+        // (the first block's reasoning is signed from the output's first id, as a reply with one thinking block is)
+        if (d.kind == Delta::Reasoning && !out.blocks.empty() && !out.out_ids.empty())
+          block.from = out.out_ids.size() - 1;
+        out.blocks.push_back(std::move(block));
+      }
+      if (d.kind == Delta::Call) out.blocks.back().call = d.call;
+      else out.blocks.back().text += d.text;
+    }
     emit(d);
   }
   void route(const std::vector<Delta>& deltas) {
     for (const Delta& d : deltas) {
       if (d.kind == Delta::Reasoning) {
-        reasoning_seen = true;
-      } else if (keep_reasoning_ids && reasoning_seen && !reasoning_kept) {
-        reasoning_kept = true;
+        reasoning_open = keep_reasoning_ids;
+      } else if (reasoning_open) {
+        reasoning_open = false;
         size_t n = out.out_ids.size();
         // a call the open reasoning ended in: the reasoning's ids are those before the first such call's marker
         if (d.open_bytes != 0)
           n = size_t(std::ranges::upper_bound(text_ends, out.raw_text.size() - d.open_bytes) - text_ends.begin());
-        reasoning_ids.assign(out.out_ids.begin(), out.out_ids.begin() + n);
-        out.reasoning_end = n;
+        // the run's block is the last one: reasoning is sent as it comes, and nothing was sent after it
+        Outcome::Block& block = out.blocks.back();
+        block.to = std::max(n, block.from);
+        reasoning_ids.assign(out.out_ids.begin() + block.from, out.out_ids.begin() + block.to);
       }
       if (d.open_bytes != 0) ++out.open_calls;
       if (d.kind == Delta::Content) {
@@ -1169,17 +1292,19 @@ struct Server::TextRouter {
         out.parsed.tool_calls.push_back(d.call);
         Delta call = d;
         call.reasoning_ids = std::exchange(reasoning_ids, {});
-        emit(call);
+        send(call);
         continue;
       }
-      emit(d);
+      send(d);
     }
   }
-  void add_text(const std::string& text) {
+  // `read`: the text as the parser reads it (Muse: a marker id as its code), the id's own text otherwise.
+  void add_text(const std::string& text, const std::string& read) {
     out.raw_text += text;
-    if (parser) route(parser->push(text));
+    if (parser) route(parser->push(read));
     else pending += text;
   }
+  void add_text(const std::string& text) { add_text(text, text); }
   // One generated id (already in out.out_ids): its text, then the stop strings. True when one ended the request.
   // `forced`: an id the server wrote (the close of the reasoning, a tool_choice call), which the guard reads for its
   // markers only; the opener was given the text of the server's ids before they were written.
@@ -1187,11 +1312,12 @@ struct Server::TextRouter {
     verdict = GuardVerdict{};
     if (!is_eos) {
       const std::string piece = streamer->push(id);
-      add_text(piece);
-      if (opener && !forced) opener->push(piece);
+      const std::string read = muse ? muse->read(id, piece) : marks_in_text ? muse_marked(piece) : piece;
+      add_text(piece, read);
+      if (opener && !forced) opener->push(read);
       if (guard) {
-        if (forced) guard->push_forced(id, piece);
-        else verdict = guard->push(id, piece);
+        if (forced) guard->push_forced(id, read);
+        else verdict = guard->push(id, read);
       }
     }
     if (keep_reasoning_ids) text_ends.push_back(out.raw_text.size());
@@ -1292,22 +1418,54 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
 }
 
 void Server::tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s,
-                               bool redraws) {
+                               const SeenIds& seen, bool redraws) {
   using C = Request::ToolChoice;
-  if (!r.chat || r.tool_choice == C::Auto) return;
+  if (!r.chat) return;
+  const bool muse = opts_.chat_format.kind == ChatFormat::Kind::Muse;
+  C choice = r.tool_choice;
+  std::string name = r.tool_choice_name;
+  if (muse) {
+    text.muse = muse_ids();
+    text.marks_in_text = !text.muse;
+    // required with one tool to call is that tool named: the server writes its header
+    if (choice == C::Required && r.tools.is_array() && r.tools.size() == 1) {
+      const nlohmann::ordered_json& tool = r.tools[0];
+      const nlohmann::ordered_json& fn = tool.is_object() && tool.contains("function") ? tool.at("function") : tool;
+      if (fn.is_object() && fn.contains("name") && fn.at("name").is_string()) {
+        choice = C::Named;
+        name = fn.at("name").get<std::string>();
+      }
+    }
+  }
+  // Muse, a request that may call a tool: its header rules (HeaderRules). No reasoning message with a reasoning
+  // budget of 0 (thinking off) and after a close the server writes; under required no end of the turn before a call.
+  // A greedy request takes its ids on the host for them, so it gets them only where one can apply: a sampled one
+  // reads whole rows on Muse anyway.
+  const int64_t budget = muse && may_call(r) ? reasoning_budget(r) : -1;
+  if (muse && may_call(r) && text.muse && seen.reads_messages()) {
+    text.rules = text.muse->rules;
+    {
+      std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
+      muse_request_rules(deps_.tok, text.rules, r.tools, /*no_self=*/budget == 0, /*call_first=*/choice == C::Required);
+    }
+    if (!s.greedy || budget >= 0 || text.rules.call_first) {
+      s.rule(text.rules, seen);
+      text.ruled = true;
+    }
+  }
+  if (choice == C::Auto) return;
   // none: no call at all. Inkling's calls close the thinking they stand in, and the server then writes the required one.
-  if (r.tool_choice == C::None || opts_.chat_format.kind == ChatFormat::Kind::Inkling)
-    text.parser->set_open_calls(false);
+  if (choice == C::None || opts_.chat_format.kind == ChatFormat::Kind::Inkling) text.parser->set_open_calls(false);
   // Muse's calls are messages with no marker of one id: under none a message to a tool is read as content.
-  if (r.tool_choice == C::None && opts_.chat_format.kind == ChatFormat::Kind::Muse) text.parser->set_parse_calls(false);
-  if (r.tool_choice == C::None) {
+  if (choice == C::None && muse) text.parser->set_parse_calls(false);
+  if (choice == C::None) {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
     for (const std::string& marker : tool_call_markers(opts_.chat_format))
       if (const std::vector<uint32_t> ids = deps_.tok.encode(marker); ids.size() == 1) text.banned.push_back(ids[0]);
-  } else {
-    text.opener = std::make_unique<ToolOpener>(opts_.chat_format, prompt, r.tool_choice_name);
+  } else if (choice == C::Named || !muse) {
+    text.opener = std::make_unique<ToolOpener>(opts_.chat_format, prompt, name, budget != 0);
   }
-  if (r.tool_choice != C::None && text.opener->banned().empty()) return;
+  if (choice != C::None && (!text.opener || text.opener->banned().empty())) return;
   if (s.greedy && redraws) {
     text.masked = s;
     text.masked->ban(text.banned);
@@ -1346,7 +1504,9 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   text.keep_reasoning_ids = r.messages_api;
   text.grammar = make_constraint(r, prompt);
   if (text.grammar) sampling.constrain(*text.grammar);
-  tool_choice_setup(r, prompt, text, sampling, deps_.engine.redraws_banned());
+  tool_choice_setup(r, prompt, text, sampling, seen, deps_.engine.redraws_banned());
+  // the ids the request consumes go to `seen` where a penalty counts them or the header rules read them
+  const bool counted = penalised || sampling.header_rules;
   // A speculative step's drafts verified and kept, for the loop guard (looping text is accepted almost whole) and
   // --metrics.
   Metrics* const metrics = impl_->metrics.get();
@@ -1580,12 +1740,13 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     burst_head_indexed = false;
     deps_.engine.ingest(ids);
     for (uint32_t id : ids) text.consume(id);   // before the draw: the id after them follows them in the grammar
+    if (counted)   // ... and its row's penalties and rules stand after them
+      for (uint32_t id : ids) seen.add_output(id);
     (void)deps_.engine.pending_id(sampling);   // a sampled request draws its next id from the replay's row now
     forced_total += static_cast<uint32_t>(ids.size());
     bool ended = false;
     for (uint32_t id : ids) {
       session.fed(id);
-      if (penalised) seen.add_output(id);
       if (lookup || dflash_lookup || mtp_lookup) matcher.append(id);
       outcome.out_ids.push_back(id);
       if (text.push_id(id, false, /*forced=*/true)) {
@@ -1606,13 +1767,13 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   const auto force_close = [&]() -> bool {
     const GuardVerdict why = text.verdict;
     text.verdict = GuardVerdict{};
-    const std::string& close_text = text.guard->tags().close_text;
+    const std::string& close_text = text.next_close();
     const std::vector<uint32_t>& close = guard_close_ids(close_text);
     if (close.empty() || outcome.out_ids.size() + close.size() > max_tokens) {
       text.guard->give_up();
       return false;
     }
-    if (text.opener) text.opener->push(close_text);
+    if (text.opener) text.opener->push(text.written(close_text));
     outcome.guard_notes.push_back(why);
     return write_ids(with_call(close));
   };
@@ -1671,7 +1832,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       metrics->set_kv_usage(double(deps_.engine.pos()) / deps_.engine.max_len());
     }
     session.fed(id);
-    if (penalised) seen.add_output(id);
+    if (counted) seen.add_output(id);
     text.consume(id);
     bool taken = false;   // the peeked first id went through the text rules before the loop
     if (generated == 0) {
@@ -1993,7 +2154,8 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
     if (body.contains("continue_final_message") && body.at("continue_final_message") == true)
       throw BadRequest("continue_final_message is not supported: the prompt always ends with the assistant turn's "
                        "start, as a chat request's does");
-    const Request parsed = parse_request(request.body, body.contains("messages"));
+    const Request parsed = parse_request(request.body, body.contains("messages"), Sampling{},
+                                         opts_.chat_format.kind == ChatFormat::Kind::Muse);
     const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
     const std::vector<uint32_t> ids = prompt_ids(parsed);
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
@@ -2010,6 +2172,7 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
 // vLLM's /detokenize: {"tokens": [ids]} -> {"prompt": text}, special tokens kept (the text the ids are).
 void Server::you_make_me_wanna_hiss(const httplib::Request& request, httplib::Response& response) {
   try {
+    if (json_nests_past(request.body)) throw BadRequest(body_too_deep());
     const nlohmann::json body = nlohmann::json::parse(request.body, nullptr, /*allow_exceptions=*/false);
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
     if (!body.contains("tokens") || !body.at("tokens").is_array()) throw BadRequest("tokens must be an array of ids");
@@ -2154,6 +2317,7 @@ void Server::reconfigure(const httplib::Request& request, httplib::Response& res
   };
   if (!is_loopback(request.remote_addr))
     return refuse(403, "reconfigure answers clients on this machine only (a loopback address)", "permission_error");
+  if (json_nests_past(request.body)) return refuse(400, body_too_deep(), "invalid_request_error");
   nlohmann::json body = nlohmann::json::parse(request.body, nullptr, /*allow_exceptions=*/false);
   if (!body.is_object())
     return refuse(400, "request body must be a JSON object of settings named as the flags, e.g. {\"spec\": \"off\"}",
@@ -2335,22 +2499,29 @@ struct Server::MessagesReply : Server::Reply {
         stream(id, r.model, r.thinking_omitted, [s = &owner](const std::vector<uint32_t>& ids, const std::string& text) {
           return s->sign_thinking(ids, text);
         }) {}
-  // the ids the thinking block is signed over: those up to the first output after it, else every one
-  static std::vector<uint32_t> reasoning_ids(const Outcome& o) {
-    return o.reasoning_end != 0 ? std::vector<uint32_t>(o.out_ids.begin(), o.out_ids.begin() + o.reasoning_end)
-                                : o.out_ids;
+  // the ids a reasoning block is signed over: its own, up to the first output after it or else the output's end
+  static std::vector<uint32_t> reasoning_ids(const Outcome& o, const Outcome::Block& b) {
+    const size_t to = std::min(b.to, o.out_ids.size()), from = std::min(b.from, to);
+    return std::vector<uint32_t>(o.out_ids.begin() + from, o.out_ids.begin() + to);
   }
   std::string body(const Outcome& outcome, double) override {
-    const std::string signature = outcome.parsed.reasoning.empty()
-                                      ? std::string()
-                                      : owner.sign_thinking(reasoning_ids(outcome), outcome.parsed.reasoning);
-    return message_body(id, r.model, outcome.parsed, signature, r.thinking_omitted,
+    std::vector<ReplyBlock> blocks;
+    for (const Outcome::Block& b : outcome.blocks) {
+      ReplyBlock block{b.kind, b.text, {}, b.call};
+      if (b.kind == Delta::Reasoning && !b.text.empty())
+        block.signature = owner.sign_thinking(reasoning_ids(outcome, b), b.text);
+      blocks.push_back(std::move(block));
+    }
+    return message_body(id, r.model, blocks, r.thinking_omitted,
                         stop_reason(outcome.finish_reason, outcome.stop_sequence), outcome.usage);
   }
   std::string start() override { return stream.start(); }
   std::string delta(const Delta& d) override { return stream.delta(d); }
   std::string end(const Outcome& outcome, double) override {
-    return stream.end(stop_reason(outcome.finish_reason, outcome.stop_sequence), outcome.usage, reasoning_ids(outcome));
+    // a thinking block the stream still holds open is the reply's last block
+    const bool open = !outcome.blocks.empty() && outcome.blocks.back().kind == Delta::Reasoning;
+    return stream.end(stop_reason(outcome.finish_reason, outcome.stop_sequence), outcome.usage,
+                      open ? reasoning_ids(outcome, outcome.blocks.back()) : std::vector<uint32_t>());
   }
   Server& owner;
   const Request& r;
@@ -2434,7 +2605,7 @@ Request Server::parse_messages_request(const std::string& body) {
     if (r.kind == ThinkingSigner::Restored::FromIds && opts_.chat_format.kind == ChatFormat::Kind::Qwen4)
       kept.ids = std::move(r.ids);
     return kept;
-  });
+  }, /*turn_order=*/opts_.chat_format.kind == ChatFormat::Kind::Muse);   // its template joins assistant messages
   if (dropped > 0) {
     std::print(stderr, "messages: {:d} thinking block{} left out of the prompt ({})\n", dropped, dropped == 1 ? "" : "s",
                why);
@@ -2461,7 +2632,8 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   Request parsed;
   try {
     parsed = messages ? parse_messages_request(request.body)
-                      : parse_request(request.body, route == Route::Chat, opts_.sampling_defaults.value_or(Sampling{}));
+                      : parse_request(request.body, route == Route::Chat, opts_.sampling_defaults.value_or(Sampling{}),
+                                      /*developer_role=*/opts_.chat_format.kind == ChatFormat::Kind::Muse);
   } catch (const BadRequest& error) {
     refuse(response, messages, 400, error.what(), "invalid_request_error");
     return;
@@ -2537,6 +2709,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
                          "server busy: " + std::to_string(ticket) + " requests queued");
     case Turn::Late: return late_reply(response, parsed, t_start);
   }
+  const auto turn = std::make_shared<HeldTurn>(*this);
 
   if (!parsed.stream) {
     try {
@@ -2567,7 +2740,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       refuse_failed(response, messages, error);
     }
     drop_media();
-    release();
+    turn->give_back();
     return;
   }
 
@@ -2575,8 +2748,9 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   response.set_header("X-Accel-Buffering", "no");
   response.set_chunked_content_provider(
       "text/event-stream",
-      [this, parsed, images, messages, body = request.body, t_start, deadline, closed = request.is_connection_closed](
-          size_t, httplib::DataSink& sink) mutable {
+      [this, parsed, images, messages, body = request.body, t_start, deadline, turn,
+       closed = request.is_connection_closed](size_t, httplib::DataSink& sink) mutable {
+        turn->begun = true;
         const std::unique_ptr<Reply> reply = make_reply(parsed);
         bool alive = true;   // every frame written so far went out
         double t_written = steady_seconds();
@@ -2642,10 +2816,20 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
         // The next request renders and tokenizes its prompt while this one stores its request-end snapshot; it waits
         // for the store before it touches the engine (wait_stored).
         std::unique_lock<std::mutex> storing(impl_->store_mutex);
-        release();
+        turn->give_back();
         if (ok) finish_request();
         drop_media();
         return true;
+      },
+      // A client that left before the stream began (while the request waited in the queue) never reaches the writer:
+      // the request ends here and the next one gets its turn.
+      [this, parsed, t_start, turn](bool) {
+        if (!turn->begun) {
+          std::print(stderr, "request: cancelled (the client hung up while it waited for its turn)\n");
+          std::fflush(stderr);
+          meter_failed(parsed, t_start, true, "the client hung up before the stream began");
+        }
+        turn->give_back();
       });
 }
 
@@ -2780,15 +2964,16 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   }
   run->text->grammar = make_constraint(r, prompt);
   if (run->text->grammar) sr.sampling.constrain(*run->text->grammar);
-  tool_choice_setup(r, prompt, *run->text, sr.sampling, impl_->batch->redraws_banned());
+  tool_choice_setup(r, prompt, *run->text, sr.sampling, run->seen, impl_->batch->redraws_banned());
+  const bool counted = penalised || sr.sampling.header_rules;
   sr.masked = run->text->masked;
   const std::shared_ptr<Run> rp = run;   // the callbacks keep the run alive until the scheduler drops them
   const std::set<uint32_t>* eos = &impl_->eos;
   Metrics* const metrics = impl_->metrics.get();
   const std::string key = key_name(r);
-  sr.on_token = [rp, eos, penalised, metrics, key](uint32_t id) {
+  sr.on_token = [rp, eos, counted, metrics, key](uint32_t id) {
     Outcome& o = rp->out;
-    if (penalised) rp->seen.add_output(id);
+    if (counted && rp->forced_left == 0) rp->seen.add_output(id);   // the server's own ids went in when it wrote them
     if (o.out_ids.empty() && o.t_first_token == 0) o.t_first_token = steady_seconds();
     if (metrics && rp->forced_left == 0 && (!rp->stepped || rp->t_step == 0)) {   // not the close's replayed ids
       const double now = steady_seconds();
@@ -2839,7 +3024,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
     const TextRouter& t = *rp->text;
     return close_due(t) || (t.opener && t.opener->due());
   };
-  sr.take_forced = [this, rp, close_due](uint32_t room) -> std::vector<uint32_t> {
+  sr.take_forced = [this, rp, close_due, counted](uint32_t room) -> std::vector<uint32_t> {
     TextRouter& t = *rp->text;
     std::vector<uint32_t> ids;
     if (close_due(t)) {
@@ -2849,13 +3034,13 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
         why.kind = GuardVerdict::EndThinking;
         why.budget = true;
       }
-      const std::string& close_text = t.guard->tags().close_text;
+      const std::string& close_text = t.next_close();
       ids = guard_close_ids(close_text);
       if (ids.empty() || ids.size() > room) {
         t.guard->give_up();
         return {};
       }
-      if (t.opener) t.opener->push(close_text);
+      if (t.opener) t.opener->push(t.written(close_text));
       rp->out.guard_notes.push_back(why);
     }
     if (t.opener && t.opener->due()) {
@@ -2864,6 +3049,8 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
     }
     rp->forced_left = static_cast<uint32_t>(ids.size());
     for (uint32_t id : ids) t.consume(id);   // before the replay draws the id after them
+    if (counted)
+      for (uint32_t id : ids) rp->seen.add_output(id);
     return ids;
   };
   PrefixSlots* const slot_cache = impl_->slot_cache.get();

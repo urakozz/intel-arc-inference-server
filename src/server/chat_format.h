@@ -35,11 +35,15 @@
 
 //   Muse        Muse Glimmer 1.5 (model_type muse_glimmer): native C++ renderer (server/chat_muse.h), not the Jinja
 //               template; harmony-like format ending "<|start|>assistant" with reasoning_effort (low | medium | high |
-//               xhigh, default xhigh). With enable_thinking false, the prompt ends with " to=user<|message|>" so the
-//               reply starts in content; otherwise the model writes " to=self<|message|>...<|eom|>" reasoning,
-//               " to=user" / " to=commentary" content, and " to=NAME<|message|><atem:function_calls>..." tool calls
-//               (server/toolcall_muse.h). EOS [200001, 200008] and sampling defaults (generation_config.json) are
-//               b70-serve's.
+//               xhigh, default xhigh). The model writes " to=self<|message|>...<|eom|>" reasoning, " to=user" /
+//               " to=commentary" content, and " to=NAME<|message|><atem:function_calls>..." tool calls
+//               (server/toolcall_muse.h). The markers are read as ids: the parser, the loop guard and the tool
+//               opener get a marker id as a code and never find one in text. The template has no "thinking off".
+//               With enable_thinking false and no tool to call, the prompt ends with " to=user<|message|>" so the
+//               reply starts in content. With tools the prompt keeps the template's ending - a message to the user
+//               ends the turn, so a call must come before it - and a row inside a header may not complete the
+//               recipient "self" (HeaderRules, server/deps.h), with a reasoning budget of 0 behind it. EOS
+//               [200001, 200008] and sampling defaults (generation_config.json) are b70-serve's.
 
 #include <memory>
 #include <string>
@@ -113,9 +117,11 @@ std::string loop_default_line(const ChatFormat& format, bool override_presence, 
 //   Kolibri       <tool_call>\n                      named: <tool_call>\n{"name": "NAME", "arguments":
 //   Inkling       <|message_model|>, its markers of a text, thinking or error block masked from there on (banned());
 //                                                    named: <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":
-//   Muse          <|start|>assistant to=             (the model names the recipient)
+//   Muse          nothing: until a message to a tool has ended no row may end the turn, address the user or
+//                 close a header without a recipient (HeaderRules); with one tool to call it is that tool named
 //                                                    named: <|start|>assistant to=NAME<|message|><atem:function_calls>\n
 //                                                           <atem:invoke name="NAME">\n
+//                 (without "<|start|>assistant" where the prompt, or a close the server wrote, left the header open)
 // The answer starts after the reasoning's close (</think>, Inkling's <|end_message|> of its thinking block, Muse's
 // <|eom|> of its to=self message) and what
 // the template writes after it (Qwen "\n\n"), or at the first id when there is no reasoning: the prompt closed it
@@ -124,8 +130,9 @@ std::string loop_default_line(const ChatFormat& format, bool override_presence, 
 // (" {", "<parameter="). One object per request, fed each generated id's text. Pure host code: no engine, no tokenizer.
 class ToolOpener {
  public:
-  // `name`: the named tool, empty for required
-  ToolOpener(const ChatFormat& format, const std::string& prompt, const std::string& name);
+  // `name`: the named tool, empty for required. `thinking` false: the model writes no reasoning before the answer
+  // (Muse, whose prompt ends the same way with thinking on and off).
+  ToolOpener(const ChatFormat& format, const std::string& prompt, const std::string& name, bool thinking = true);
   // the text of the next generated id
   void push(std::string_view piece);
   // the answer starts here (before the first id when the prompt leaves no reasoning)
@@ -142,6 +149,16 @@ class ToolOpener {
   bool inkling_ = false, muse_ = false;
   std::vector<std::string> banned_;
 };
+
+// Muse Glimmer 1.5, read from its tokenizer once. muse_call_messages: the ids of its message markers and the
+// headers that open no call (SeenIds::CallMessages). muse_header_rules: the rules' fixed part (HeaderRules) - the
+// role's ids, <|message|> and `ends`, the ids that end a turn. muse_request_rules: one request's part - the headers
+// its `tools` and the fixed recipients write, as the tree over ids, no reasoning message from the first id
+// (`no_self`), a call before the turn may end (`call_first`); it reads the tokenizer.
+SeenIds::CallMessages muse_call_messages(TokIface& tok);
+HeaderRules muse_header_rules(TokIface& tok, const std::vector<uint32_t>& ends);
+void muse_request_rules(TokIface& tok, HeaderRules& rules, const nlohmann::ordered_json& tools, bool no_self,
+                        bool call_first);
 
 // tool_choice none: the format's call markers, masked on the logits for the whole request (Qwen, Qwen4, Kolibri
 // <tool_call>; Inkling <|content_invoke_tool_json|>). Muse has none: its calls are messages to a tool, read as content

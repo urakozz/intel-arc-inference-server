@@ -151,4 +151,81 @@ void Q4PleStage::note(uint32_t base, const uint32_t* ids, uint32_t n) {
 
 void Q4PleStage::set_ring(const uint32_t* ring) { std::memcpy(ring_.data(), ring, sizeof(ring_)); }
 
+Q4PleChunks::~Q4PleChunks() {
+  {
+    const std::lock_guard l(mu_);
+    stop_ = true;
+  }
+  cv_.notify_all();
+  if (look_up_.joinable()) look_up_.join();
+  if (land_.joinable()) land_.join();
+}
+
+size_t Q4PleChunks::start(Q4PleStage& stage, uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst,
+                          l0::SyncEventPool& ev, uint32_t at) {
+  ev.host_reset(at);
+  size_t k;
+  {
+    const std::lock_guard l(mu_);
+    k = jobs_.size();
+    jobs_.push_back({&stage, base, ids, pos, C, dst, &ev, at});
+  }
+  if (!look_up_.joinable()) {
+    look_up_ = std::thread([this] { look_up(); });
+    land_ = std::thread([this] { land(); });
+  }
+  cv_.notify_all();
+  return k;
+}
+
+void Q4PleChunks::wait(size_t k) {
+  std::unique_lock l(mu_);
+  Job& j = jobs_.at(k);
+  cv_.wait(l, [&] { return j.landed; });
+  if (j.err) std::rethrow_exception(j.err);
+}
+
+void Q4PleChunks::look_up() {
+  for (size_t k = 0;; ++k) {
+    std::unique_lock l(mu_);
+    cv_.wait(l, [&] { return stop_ || k < jobs_.size(); });
+    if (k >= jobs_.size()) return;
+    Job& j = jobs_[k];
+    l.unlock();
+    try {
+      j.ticket = j.stage->chunk(j.base, j.ids, j.pos, j.C, j.dst);
+    } catch (...) {
+      j.err = std::current_exception();
+    }
+    l.lock();
+    j.looked_up = true;
+    cv_.notify_all();
+  }
+}
+
+void Q4PleChunks::land() {
+  for (size_t k = 0;; ++k) {
+    std::unique_lock l(mu_);
+    cv_.wait(l, [&] { return k < jobs_.size() ? jobs_[k].looked_up : stop_; });
+    if (k >= jobs_.size()) return;
+    Job& j = jobs_[k];
+    l.unlock();
+    std::exception_ptr err = j.err;
+    try {
+      if (!err) j.stage->collect(j.ticket);
+    } catch (...) {
+      err = std::current_exception();
+    }
+    try {
+      j.ev->host_signal(j.at);
+    } catch (...) {
+      if (!err) err = std::current_exception();
+    }
+    l.lock();
+    j.err = err;
+    j.landed = true;
+    cv_.notify_all();
+  }
+}
+
 }  // namespace runtime::qwen4exp

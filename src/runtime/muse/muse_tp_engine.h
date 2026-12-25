@@ -71,6 +71,14 @@ class MuseTpEngine {
 
   void reset();
   void set_media(std::shared_ptr<const PromptMedia> m);
+  // Each card's bound for the l0 pass's bf16 weight copies (MuseEngine::set_weight_cache_budget).
+  void set_weight_cache_budget(size_t card0, size_t card1) {
+    cards_[0]->set_weight_cache_budget(card0);
+    cards_[1]->set_weight_cache_budget(card1);
+  }
+  // Every device byte card `r`'s engine allocated, and its weight copies' share of them.
+  size_t device_bytes(uint32_t r) const { return cards_.at(r)->device_bytes(); }
+  size_t weight_copy_bytes(uint32_t r) const { return cards_.at(r)->weight_copy_bytes(); }
   void set_deterministic(bool on);
   bool deterministic() const { return lead().deterministic(); }
   bool pf_w4a8() const { return lead().pf_w4a8(); }
@@ -79,6 +87,8 @@ class MuseTpEngine {
   uint32_t position() const { return lead().position(); }
   uint32_t max_len() const { return lead().max_len(); }
 
+  // A mid-prompt hook may throw (a cancelled request): prefill() rethrows once both cards are idle, and the request is
+  // refused until its reset() or load_state().
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t positions) const;
@@ -101,7 +111,25 @@ class MuseTpEngine {
   // Diagnostics & testing helpers.
   MuseEngine& card(uint32_t r) { return *cards_.at(r); }
   const MuseEngine& card(uint32_t r) const { return *cards_.at(r); }
+  // Failures on demand, for tests: the next call's list of a card left out (its crossings wait out their bound on the
+  // other card), or refused at its submit; the prompt walk throwing before it records its `parts`-th part (a card's
+  // share of a unit; an odd count stops between two units, an even one after card 0's part of a unit) or, with
+  // `in_part`, inside that part after its waits for the other card's rows, where a kernel binary missing at its first
+  // use throws; other wait bounds. And whether the prompt pass's lists are idle.
   void drop_next(uint32_t card_idx) { drop_ = int(card_idx); }
+  void refuse_next(uint32_t card_idx) { refuse_ = int(card_idx); }
+  void throw_in_walk(uint32_t parts, bool in_part = false) { walk_throw_ = parts, walk_throw_in_part_ = in_part; }
+  bool prompt_lists_idle() const {
+    bool idle = true;
+    for (uint32_t r = 0; r < 2; ++r)
+      for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), kv_copy_[r].get()})
+        if (l) idle = l->host_synchronize(0) && idle;
+    return idle;
+  }
+  void set_timeouts_ms(uint32_t step_ms, uint32_t prefill_ms) {
+    timeout_ns_ = uint64_t(step_ms) * 1000000ull;
+    prefill_timeout_ns_ = uint64_t(prefill_ms) * 1000000ull;
+  }
   void poison_scratch();
   void read_persistent_state(std::vector<uint8_t>& out);
 
@@ -110,17 +138,31 @@ class MuseTpEngine {
   const MuseEngine& lead() const { return *cards_[0]; }
   void run_lists(std::array<l0::CmdList*, 2> lists, const char* what, bool check_crossings = true);
   void check_crossings(const char* what);
+  // A call failed with the crossings' state unknown: its requests (call_slots_; the selected one without any) lose
+  // their state, and the crossings restart before the next call. The other requests' buffers were not written.
+  void call_failed();
   [[noreturn]] void fail(const std::string& what);
+  // Throws when request `slot`'s state is not valid (lost_).
+  void need_state(uint32_t slot) const;
+  // After a failed crossing: waits for every list of the failed call, then both cards' crossings start from zero. Every
+  // request's buffers stay as they are.
+  void restart_crossings();
   void project_prefill_both(uint32_t pos0, uint32_t n, uint32_t lane);
   void invoke_mid_hook(uint32_t hook_pos);
   void read_verify_logits_merged(uint32_t rows, std::vector<float>& dst);
 
   std::array<std::unique_ptr<MuseEngine>, 2> cards_;
-  const uint64_t timeout_ns_, prefill_timeout_ns_;
+  uint64_t timeout_ns_, prefill_timeout_ns_;
   SideThread side_;
-  bool broken_ = false;
-  int drop_ = -1;
+  bool broken_ = false;   // a call failed or left lists running: no list runs before restart_crossings()
+  std::array<bool, 2> pending_{};   // a card's list submitted with its fence not yet waited out
+  int drop_ = -1, refuse_ = -1;
+  uint32_t walk_throw_ = 0;
+  bool walk_throw_in_part_ = false;
+  // The requests whose state is not valid until their own reset() or load_state(): those of a call that failed, the
+  // one whose prompt pass stopped part way.
   std::vector<bool> lost_;
+  std::vector<uint32_t> call_slots_;   // the requests of a call over several (verify_rows, commit_slot)
   BlockHook block_hook_;
   bool in_mid_hook_ = false;
   uint32_t mid_hook_pos_ = 0;

@@ -9,6 +9,8 @@
 //   3. Batched DFlash 2 speculative decode (step_spec, row_budget = 16) with 4 concurrent slots accepts > 1 token/iter
 //      and matches single-slot greedy tokens on every slot, including mid-stream truncate_to on one slot while the
 //      other 3 continue undisturbed.
+//   4. One active slot with the draft stop on, as a server of several requests runs it: a round returns at most the K
+//      asked and one more id, and the tokens are the plain step's.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -145,6 +147,9 @@ int main(int argc, char** argv) {
   CHECK_EQ(spec_slots.row_budget(1), 0u);
   CHECK_EQ(spec_slots.row_budget(2), 16u);
   CHECK_EQ(spec_slots.row_budget(4), 16u);
+  CHECK_EQ(spec_slots.row_budget(6), 16u);
+  CHECK_EQ(spec_slots.row_budget(7), 7u);   // the pending ids alone: no drafts
+  CHECK_EQ(spec_slots.row_budget(8), 8u);
 
   for (uint32_t s = 0; s < kSlots; ++s) {
     spec_slots.reset(s);
@@ -161,8 +166,11 @@ int main(int argc, char** argv) {
       if (sgot[s].size() < kGen) active.push_back(s);
     }
     if (active.empty()) break;
-    // Budget split: 16 rows total across active slots -> k = (16 - active) / active (or 15 if active == 1)
-    const uint32_t k_per = active.size() == 1 ? 15u : (16u - uint32_t(active.size())) / uint32_t(active.size());
+    // Budget split: 16 rows total across active slots -> k = (16 - active) / active (or 15 if active == 1); the second
+    // round is plain, as while more requests run than draft, and the drafts go on after it
+    const uint32_t k_per = total_iters == 1     ? 0u
+                           : active.size() == 1 ? 15u
+                                                : (16u - uint32_t(active.size())) / uint32_t(active.size());
     std::vector<uint32_t> drafted(active.size(), 0);
     for (size_t i = 0; i < active.size(); ++i) {
       rows.push_back({active[i], &greedy, &rng, k_per, nullptr, false, nullptr, nullptr, false, nullptr, &drafted[i]});
@@ -208,6 +216,37 @@ int main(int argc, char** argv) {
   CHECK(total_iters < kGen);  // must actually accept drafts across batched slots
   CHECK(did_truncate);
   (void)mean_emitted;
+
+  // --- 5) One active slot, the draft stop and live costs on: each round within the K asked ---
+  {
+    server::LiveCost live(server::MtpCost::muse_dflash_by_depth(/*tp=*/false), server::RowCost{true});
+    spec_slots.set_live_costs(&live);
+    spec_slots.set_draft_stop(true);
+    CHECK(!spec_slots.adapter(0).drafts_deepest());
+    spec_slots.reset(0);
+    spec_slots.prefill({{0, prompts[0].data(), uint32_t(prompts[0].size()), true, false, &greedy, 0}});
+    std::vector<uint32_t> got;
+    for (uint32_t k = 7; got.size() < kGen; k = k > 1 ? k - 1 : 7) {
+      uint32_t drafted = 0;
+      const auto runs = spec_slots.step_spec({{0, &greedy, &rng, k, nullptr, false, nullptr, nullptr, false, nullptr, &drafted}});
+      CHECK(drafted <= k);
+      CHECK(!runs[0].empty() && runs[0].size() <= size_t(drafted) + 1);
+      got.insert(got.end(), runs[0].begin(), runs[0].end());
+    }
+    for (uint32_t t = 0; t < kGen; ++t) CHECK_EQ(got[t], ref[0][t]);
+    std::printf("  [PASS] one active slot with the draft stop: every round within the K asked, %u tokens exact\n", kGen);
+    spec_slots.set_draft_stop(false);
+    spec_slots.set_live_costs(nullptr);
+  }
+  // What the engine allocated against the plan: the planner counts every buffer.
+  {
+    namespace rm = runtime::muse;
+    const size_t plan = rm::sizes(eng.desc(), kMaxLen, /*pf_w4a8=*/true, kSlots).total() +
+                        rm::muse_dflash_bytes(eng.desc(), kSlots);
+    std::printf("device memory: %.1f MB allocated, %.1f MB planned\n", double(eng.device_bytes()) / 1e6,
+                double(plan) / 1e6);
+    CHECK(eng.device_bytes() <= plan + (size_t(1) << 20));
+  }
   std::printf("muse_slots_test OK\n");
   return 0;
 }

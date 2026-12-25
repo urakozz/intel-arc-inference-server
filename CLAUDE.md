@@ -24,8 +24,9 @@ holds a machine's own rules; read it too when it is there.
 ## Contracts
 
 - A verify row's bits do not depend on which list computes it (the plain step, 2..4, 5..8 or 16 rows, several
-  requests' row lists): a kernel role has one form at every row count. docs/19-reproducibility.md lists the cases that
-  hold only with `--deterministic`.
+  requests' row lists): a kernel role computes the same bits at every row count. Another binary at some row counts is
+  fine where its output is byte-equal. docs/19-reproducibility.md lists the cases that hold only with
+  `--deterministic`.
 - One card and `tp` stay in step: a prompt-pass or decode feature is built for both.
 - The default prompt pass is lossless; an approximation belongs to `--prefill-backend l0-int8`.
 

@@ -254,12 +254,14 @@ inline uint32_t mtp_kv_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 
 // `pos` is the chunk's first position - a short chunk deep in the cache splits its
 // attention (flash_split_span) and adds the merge per FA layer.
 // `one_card`: step_chunk's walk (false: the tp card's four-launch GDN form).
+// `paged`: a sequence slot's cache (attn_launch_rows).
 size_t step_chunk_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
-                           KvCache kv = KvCache::Bf16, uint32_t pos = 0, bool one_card = true);
+                           KvCache kv = KvCache::Bf16, uint32_t pos = 0, bool one_card = true,
+                           bool paged = false);
 // step_pass's launches on one card: step_chunk_launches at the pass's rows, its one run's per-run launches replaced
 // by every run's own (`runs`: each run's (pos, rows); one run is step_chunk_launches).
 size_t step_pass_launches(const model::ModelDesc& d, PrefillBackend b, std::span<const std::pair<uint32_t, uint32_t>> runs,
-                          KvCache kv = KvCache::Bf16);
+                          KvCache kv = KvCache::Bf16, bool paged = false);
 inline constexpr size_t kStepHeadLaunches = 5;   // 2 norm + lm_head + 2 argmax
 // on a dense model's one-card walk (and a tp card's unit) l0-int8's linears (the
 // MLP's, and the mixer's: walk_layers, step_tp_unit) take the bf16 l0 walk on a chunk of at most this many rows

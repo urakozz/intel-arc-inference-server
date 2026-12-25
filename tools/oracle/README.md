@@ -208,3 +208,31 @@ the committed prompt id files live at `tests/golden/prompts/muse_{prose,code,cjk
 `muse_golden.sh` regenerates `$B70_DATA/oracle-out/muse/qat-{bf16,f32}/{prose,code,cjk}.golden.safetensors` (`--gen
 32`). The golden file holds `embed`, `mixer.L*`, `mlp.L*`, `resid.L*` (prompt rows), `logits` (every row), `tokens`
 and `nll`.
+
+`run` takes several `--prompt` / `--out` pairs and loads each layer once a pass for all of them, so a greedy step
+costs one dequant of the model whatever the number of prompts. For the long prompts: `--chunk 1024` cuts the prompt
+pass into 1024-row passes through the cache, `--taps resid` keeps `resid.L*` only (`none`: no taps), and the file is
+written in place, so memory does not grow with the prompt. The bf16 twin of a judge is `--mode bf16 --force
+<f32 golden>`: the judge's tokens run inside the prompt passes, so its rows are in the judge's context. `--device xpu`
+runs the f32 mode on a GPU (`device.py`). `--split-scale 2` is a variant, not the recipe: the inputs of o_proj and
+down_proj take one int8 scale for each half of their columns in place of one scale a row, as two cards that each hold
+half of the heads and of the SwiGLU intermediate compute without an exchange; run it forced with the judge's tokens
+and compare the logits with the judge's.
+
+```sh
+P=tests/golden/prompts; O=$B70_DATA/oracle-out/muse
+python tools/oracle/muse_ref.py run $S --mode f32 --chunk 1024 --taps resid --max-prompt 16384 \
+  --prompt $P/muse_long.ids --out $O/qat-f32/long.golden.safetensors \
+  --prompt $P/muse_4k.ids --out $O/qat-f32/4k.golden.safetensors
+python tools/oracle/muse_ref.py run $S --mode bf16 --chunk 1024 --taps resid --max-prompt 16384 \
+  --prompt $P/muse_long.ids --out $O/qat-bf16/long.golden.safetensors --force $O/qat-f32/long.golden.safetensors
+python tools/oracle/muse_vision_ref.py --weights $S --image tests/vision/fixtures/rgba_alpha_ramp.png
+```
+
+The fp32 judge does not reproduce itself row for row: its int8 activation codes still round, so one code that falls
+the other way (the order of an fp32 sum is enough: a prompt in one pass or in 16-row passes) moves every later row,
+and the recipe in another pass shape, the bf16 twin and the two-scale variant all sit at the same distance from the
+judge - on the 30B's prose prompt mean KL 0.034 to 0.047, another top id in 9 to 13 of 75 rows and a row cosine
+median of 0.9983 to 0.9986, on code mean KL 0.004 to 0.007 and no row; the residual of the twin is 2 % from the
+judge's after layer 0 and 20 % after the last. `muse_golden_test` therefore holds the engine to that spread
+(`spread:` the set `qat-f32-reorder`, `baseline:` the twin) and not to a row cosine.

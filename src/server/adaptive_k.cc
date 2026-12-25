@@ -196,26 +196,27 @@ MtpCost muse_stepped_cost(double r2, double r4, double r8, double r16, double rd
 }
 }  // namespace
 
-// Muse Glimmer 1.5 with its packed int4 DFlash 2 drafter (verify_spec_greedy(M) + commit_spec and propose(15) in units
-// of the plain step, interleaved medians across depths 4096 / 32768 / 131072 / 474496 with shared-KV M = 4 / 8 / 16
-// global attention). At deep contexts (131k 1-card, 474k both) shared-KV M = 4 beats per-row M = 2, so M = 4 is
-// strictly preferred over M = 2.
-MtpCost MtpCost::muse_dflash() { return muse_stepped_cost(1.020, 1.034, 1.079, 1.201, 0.202); }
-MtpCost MtpCost::muse_dflash_tp() { return muse_stepped_cost(1.036, 1.086, 1.182, 1.430, 0.235); }
+// Muse Glimmer 1.5 with its packed int4 DFlash 2 drafter: verify_spec_greedy(M) + commit_spec and propose(15) in units
+// of the plain step, interleaved medians at depths 4096 / 32768 / 131072 / 262144, measured by
+//   muse_verify_rows_bitwise_test <snapshot> <prompts-dir> --time 4096,32768,131072,262144 --draft <drafter snapshot>
+//   [--tp]
+// which prints each depth's row in this form.
+MtpCost MtpCost::muse_dflash() { return muse_stepped_cost(1.021, 1.046, 1.109, 1.292, 0.197); }
+MtpCost MtpCost::muse_dflash_tp() { return muse_stepped_cost(1.034, 1.092, 1.208, 1.554, 0.238); }
 
 std::vector<std::pair<uint32_t, MtpCost>> MtpCost::muse_dflash_by_depth(bool tp) {
   if (tp) {
-    // TP=2 plain steps: 16.56 / 17.02 / 17.69 / 19.45 ms; draft pass: 3.88 / 3.91 / 3.99 / 3.99 ms.
-    return {{4096u, muse_stepped_cost(1.036, 1.086, 1.182, 1.430, 0.235)},
-            {32768u, muse_stepped_cost(1.048, 1.081, 1.178, 1.434, 0.230)},
-            {131072u, muse_stepped_cost(1.091, 1.092, 1.208, 1.510, 0.225)},
-            {474496u, muse_stepped_cost(1.175, 1.131, 1.319, 1.771, 0.205)}};
+    // two cards: plain steps 16.73 / 17.17 / 17.79 / 18.53 ms, draft pass 3.99 / 4.06 / 4.03 / 4.09 ms
+    return {{4096u, muse_stepped_cost(1.034, 1.092, 1.208, 1.554, 0.238)},
+            {32768u, muse_stepped_cost(1.041, 1.107, 1.244, 1.663, 0.236)},
+            {131072u, muse_stepped_cost(1.087, 1.150, 1.337, 1.824, 0.227)},
+            {262144u, muse_stepped_cost(1.127, 1.182, 1.400, 1.995, 0.220)}};
   }
-  // 1-card plain steps: 27.86 / 28.30 / 29.40 / 33.14 ms; draft pass: 5.62 / 5.63 / 5.66 / 5.65 ms.
-  return {{4096u, muse_stepped_cost(1.020, 1.034, 1.079, 1.201, 0.202)},
-          {32768u, muse_stepped_cost(1.032, 1.039, 1.092, 1.232, 0.199)},
-          {131072u, muse_stepped_cost(1.066, 1.060, 1.142, 1.348, 0.193)},
-          {474496u, muse_stepped_cost(1.171, 1.124, 1.294, 1.696, 0.171)}};
+  // one card: plain steps 28.27 / 28.71 / 29.86 / 31.31 ms, draft pass 5.56 / 5.55 / 5.60 / 5.60 ms
+  return {{4096u, muse_stepped_cost(1.021, 1.046, 1.109, 1.292, 0.197)},
+          {32768u, muse_stepped_cost(1.037, 1.067, 1.149, 1.376, 0.193)},
+          {131072u, muse_stepped_cost(1.066, 1.100, 1.238, 1.567, 0.188)},
+          {262144u, muse_stepped_cost(1.113, 1.142, 1.331, 1.772, 0.179)}};
 }
 
 MtpCost MtpCost::with_free_drafts() const {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Regenerate Muse Glimmer 1.5 golden sets under $B70_DATA/oracle-out/muse/ (outside the repository).
 # Usage:
-#   B70_DATA=/home/echo/b70-data PYTHON=/home/echo/venvs/muse-oracle/bin/python \
-#     SNAP=/home/echo/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-INT4/snapshots/a40eef960bfbb0afd41ced4ba1fc168f46d968bf \
+#   B70_DATA=<data root> PYTHON=<venv>/bin/python \
+#     SNAP=<snapshot of meta-models/Muse-Glimmer-1.5-30B-INT4> \
 #     tools/oracle/muse_golden.sh
 set -euo pipefail
 

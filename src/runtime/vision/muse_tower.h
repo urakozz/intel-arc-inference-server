@@ -33,6 +33,11 @@ MuseDesc muse_vision_desc(const std::string& snapshot_dir);
 // True if config.json has vision_config.model_type == "muse_glimmer_vision" and shard index holds model.vision_tower.*.
 bool has_muse_vision(const std::string& snapshot_dir);
 
+// Throws std::runtime_error, naming the tensor, when the snapshot's tower is not stored as the tower loads it: the
+// blocks' linears packed (4-bit affine and int8 symmetric in groups of 32), as the INT4 release holds them. Reads the
+// files' headers only.
+void check_muse_vision_layout(const std::string& snapshot_dir);
+
 // Exact byte sizes of the two device allocations (weights and scratch for up to max_patches patches).
 size_t weight_bytes(const MuseDesc& d);
 size_t scratch_bytes(const MuseDesc& d, uint32_t max_patches);
@@ -47,6 +52,18 @@ class MuseTower {
   // Encodes one image: `patches` bf16 [grid_h * grid_w][1176] (from vision::preprocess_muse), grid_t == 1,
   // grid_h and grid_w even (in patches) -> `out` bf16 [(grid_h / 2) * (grid_w / 2)][6656] in host memory.
   void encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, uint16_t* out);
+
+  // The values inside the next encodes, for a test that places a difference: bf16 in raster patch order, read back from
+  // the card at each point. Null (the default): none read.
+  struct Stages {
+    std::vector<uint16_t> embed;    // the patches with their position rows after ln_pre, [patches][hidden]
+    std::vector<uint16_t> block0;   // after block 0, the same shape
+    static constexpr uint32_t kMid[4] = {12, 24, 36, 48};
+    std::vector<uint16_t> mid[4];   // after the blocks kMid
+    std::vector<uint16_t> last;     // after the last block
+    std::vector<uint16_t> tower;    // after ln_post and the 2 x 2 pixel shuffle, [tokens][out_hidden]
+  };
+  void capture(Stages* stages);
 
   uint32_t max_patches() const { return max_patches_; }
   double last_ms() const { return last_ms_; }

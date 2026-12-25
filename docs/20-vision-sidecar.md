@@ -32,6 +32,11 @@ b70-visiond --socket /run/iais/vision.sock --model <release> [--device N] [--max
 b70-serve <model> --vision on --vision-sidecar /run/iais/vision.sock   # or connect to a daemon someone else started
 ```
 
+The sidecar serves the Qwen family's tower (Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next). Inkling 2 Mini's
+and Muse Glimmer 1.5's towers load in `b70-serve` itself with `--vision on`: with one of those models
+`--vision-sidecar` is refused by name before anything loads, and `b70-visiond --model` on a Muse Glimmer 1.5
+release ends with the same reason.
+
 `--vision-sidecar` requires `--vision on` or `--vision RELEASE`; the combination with `--vision off` is
 refused before model dispatch. For an external daemon, match the effective pixel bounds, not just the
 flag names. With the server default `--vision-max-pixels 4194304`, start the daemon with

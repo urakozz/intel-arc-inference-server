@@ -77,6 +77,11 @@ uint64_t disk_build_hash(const std::string& kernel_dir);
 // `snapshot` (config.json, the safetensors index, the weights; the hub's links followed). A local directory's path
 // stays the same when weights are exported into it again; these do not.
 uint64_t disk_snapshot_hash(const std::string& snapshot);
+// The serve flags' part of it, those that change the numbers an entry holds: `prefill_backend` and `layers` as given
+// ("" when not), and --deterministic, under which an engine computes other blocks (an int8 prompt pass at every
+// width, the one-pass attention) and the store keeps no block decode wrote. Each is named only when set, so a server
+// without them keeps the namespace it has.
+std::string disk_flags_identity(const std::string& prefill_backend, const std::string& layers, bool deterministic);
 // Free bytes on the filesystem holding `dir`, and the bytes `dir` already holds (every namespace).
 uint64_t disk_free_bytes(const std::string& dir);
 uint64_t disk_held_bytes(const std::string& dir);

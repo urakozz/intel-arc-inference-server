@@ -326,11 +326,11 @@ void case_calls() {
   expect("<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": \"</tool_call>\"}}</tool_call>", kTools, "",
          "<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": \"</tool_call>\"}}</tool_call>", none);
   // Schema typing: a schema string written as a number is its JSON text; integers stay integers;
-  // a string | null schema written as null becomes "null".
+  // a string | null schema written as null stays null (the call is JSON: nothing is guessed).
   expect("<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": 123, \"limit\": 5}}</tool_call>", kTools, "",
          "", json::array({json::array({"read", {{"filePath", "123"}, {"limit", 5}}})}));
   expect("<tool_call>{\"name\": \"grep\", \"arguments\": {\"pattern\": \"x\", \"include\": null}}</tool_call>", kTools,
-         "", "", json::array({json::array({"grep", {{"pattern", "x"}, {"include", "null"}}})}));
+         "", "", json::array({json::array({"grep", {{"pattern", "x"}, {"include", nullptr}}})}));
   // Whitespace-only content is dropped; content whitespace at the very end is kept.
   expect("\n\n", nullptr, "", "", none);
   expect("<think>\nx\n</think>\n\n", nullptr, "x", "", none);

@@ -486,6 +486,7 @@ class Qwen4ExpTpEngine {
   // the prompt chunks' staged PLE rows (--n-gram-location ssd; host; lazy)
   [[=gs::Outside("--n-gram-location ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
   std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
+  std::unique_ptr<l0::SyncEventPool> ple_landed_;   // an event a slot (a pass: a part) for both cards' gathers (Q4PleChunks)
   bool ple_check_ = false;
   uint64_t ple_checked_ = 0, ple_mismatched_ = 0;
   // Several requests: the cards' descriptors the pools are laid out for, each card's KV page pool (before seqs_: the

@@ -2,9 +2,11 @@
 // sliding layer at positions where the 2048-key window (the query included) wraps the 8192-row ring and where it has not
 // filled yet, and a global layer over every key. Bound: one bf16 ulp of each output, at least 2^-8's (the card's sums
 // are fp32 in its own order, the host's double: an output that cancels to ~1e-6 differs by more than its own ulp).
+// Then a global layer's rows in lists of 2, 4, 8 and 16 against the one-row binary, bit for bit.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -459,101 +461,118 @@ int main() {
     }
   }
 
-  // Shared-KV multi-row global decode for both 1-card (Q32KV2) and TP=2 (Q16KV1) across M in {4, 8, 16} with varied
-  // per-group scales/offsets, straddling the 8,192 block-stride boundary and exercising non-128-multiple blk_keys
-  // (POS = 132096 -> blk_keys = 2080 on M = 8 TP=2).
-  struct ShCase {
-    uint32_t M, TGT, qh, kvh, pos;
-    const char* bin;
+  // A global layer's rows at 2, 4, 8 and 16 rows against the one-row binary, every output bit: one card (32 / 2 heads,
+  // 256 key blocks) and a card of two (16 / 1 heads, 512 blocks), at depths on both sides of where a row's block
+  // grows past 32 keys (8,192 keys in 256 blocks, 16,384 in 512), rows in a run of positions and rows of several
+  // requests (each row its own position); both entries, a row a work-group and the list a work-group.
+  struct RowCase {
+    uint32_t tgt, qh, kvh;
+    const char* tag;
   };
-  for (const auto& scase : std::array<ShCase, 7>{
-           {{4u, 64u, 32u, 2u, 8184u, "muse_attn_M4_T64_Q32KV2_F"},
-            {8u, 32u, 32u, 2u, 8184u, "muse_attn_M8_T32_Q32KV2_F"},
-            {16u, 16u, 32u, 2u, 8184u, "muse_attn_M16_T16_Q32KV2_F"},
-            {4u, 128u, 16u, 1u, 8184u, "muse_attn_M4_T128_Q16KV1_F"},
-            {8u, 64u, 16u, 1u, 8184u, "muse_attn_M8_T64_Q16KV1_F"},
-            {16u, 32u, 16u, 1u, 8184u, "muse_attn_M16_T32_Q16KV1_F"},
-            {8u, 64u, 16u, 1u, 132096u, "muse_attn_M8_T64_Q16KV1_F"}}}) {
-    const uint32_t M = scase.M, TGT = scase.TGT, qh = scase.qh, kvh = scase.kvh, RG = M, POS = scase.pos;
-    const char* bin = scase.bin;
-    const uint32_t kv_rows = POS + M;
-    std::uniform_real_distribution<float> u(-1.f, 1.f), usc(0.04f, 0.14f), uoff(-9.0f, -6.0f);
-    std::vector<uint16_t> q16(size_t(M) * qh * HD);
-    for (auto& x : q16) x = common::f32_to_bf16(u(rng));
-    std::vector<uint32_t> kq(size_t(kv_rows) * kvh * 16), vq(size_t(kv_rows) * kvh * 16),
-        kv_so(size_t(kv_rows) * kvh * 8);
-    for (uint32_t p = 0; p < kv_rows; ++p) {
-      for (uint32_t j = 0; j < kvh; ++j) {
-        const size_t base = (size_t(p) * kvh + j) * 16;
-        const size_t sbase = (size_t(p) * kvh + j) * 8;
-        for (uint32_t i = 0; i < 16; ++i) {
-          kq[base + i] = uint32_t(rng());
-          vq[base + i] = uint32_t(rng());
+  for (const RowCase& rc : {RowCase{256u, 32u, 2u, "Q32KV2"}, RowCase{512u, 16u, 1u, "Q16KV1"}}) {
+    // 132,096: blocks of 544 keys in 256 blocks and 288 in 512, longer than the 64 or 128 keys the list a work-group
+    // unpacks at a time, so its loop refills and carries the softmax state over.
+    for (const uint32_t POS : {600u, 2100u, 8184u, 9000u, 16376u, 40000u, 132096u}) {
+      const uint32_t tgt = rc.tgt, qh = rc.qh, kvh = rc.kvh, kMaxRows = 16;
+      const uint32_t kv_rows = POS + kMaxRows;
+      std::uniform_real_distribution<float> u(-1.f, 1.f), usc(0.04f, 0.14f), uoff(-9.0f, -6.0f);
+      std::vector<uint16_t> q16(size_t(kMaxRows) * qh * HD);
+      for (auto& x : q16) x = common::f32_to_bf16(u(rng));
+      std::vector<uint32_t> kq(size_t(kv_rows) * kvh * 16), vq(kq.size()), kv_so(size_t(kv_rows) * kvh * 8);
+      for (auto& x : kq) x = uint32_t(rng());
+      for (auto& x : vq) x = uint32_t(rng());
+      for (auto& x : kv_so) x = uint32_t(common::f32_to_f16(usc(rng))) | (uint32_t(common::f32_to_f16(uoff(rng))) << 16);
+      l0::Mem d_ctrl(ctx, l0::MemKind::Device, 832), d_q(ctx, l0::MemKind::Device, q16.size() * 2),
+          d_k(ctx, l0::MemKind::Device, kq.size() * 4), d_v(ctx, l0::MemKind::Device, vq.size() * 4),
+          d_so(ctx, l0::MemKind::Device, kv_so.size() * 4),
+          d_acc(ctx, l0::MemKind::Device, size_t(qh) * tgt * kMaxRows * HD * 4),
+          d_ms(ctx, l0::MemKind::Device, size_t(qh) * tgt * kMaxRows * 8),
+          d_out(ctx, l0::MemKind::Device, q16.size() * 2);
+      imm.copy(d_k.ptr(), kq.data(), kq.size() * 4);
+      imm.copy(d_v.ptr(), vq.data(), vq.size() * 4);
+      imm.copy(d_so.ptr(), kv_so.data(), kv_so.size() * 4);
+      // `rows` rows of q (row i the test's row qrow[i]) through the M-row binary: their positions pos0 + i, or
+      // `row_pos` as several requests' rows carry them. `shared`: muse_attn_decode_shared, the list a work-group.
+      auto run = [&](uint32_t M, uint32_t rows, const std::vector<uint32_t>& qrow, uint32_t pos0,
+                     const std::vector<uint32_t>* row_pos, bool shared = false) {
+        std::vector<uint16_t> qm(size_t(M) * qh * HD, 0);
+        for (uint32_t i = 0; i < rows; ++i)
+          std::copy_n(q16.begin() + size_t(qrow[i]) * qh * HD, size_t(qh) * HD, qm.begin() + size_t(i) * qh * HD);
+        imm.copy(d_q.ptr(), qm.data(), qm.size() * 2);
+        std::vector<uint32_t> ctrl(208, 0u);
+        ctrl[0] = pos0;
+        ctrl[1] = rows;
+        if (row_pos) {
+          for (uint32_t i = 0; i < rows; ++i) ctrl[64 + i] = (*row_pos)[i];
+          ctrl[96] = kv_rows;
         }
-        for (uint32_t i = 0; i < 8; ++i) {
-          const uint16_t sc = common::f32_to_f16(usc(rng)), off = common::f32_to_f16(uoff(rng));
-          kv_so[sbase + i] = uint32_t(sc) | (uint32_t(off) << 16);
+        imm.copy(d_ctrl.ptr(), ctrl.data(), ctrl.size() * 4);
+        l0::Module mod(ctx, kernels::path("muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" +
+                                          rc.tag + "_F"));
+        l0::Kernel dec(mod, shared ? "muse_attn_decode_shared" : "muse_attn_decode"), red(mod, "muse_attn_reduce");
+        dec.group_size(shared ? 32u * M : 32u);
+        dec.arg_ptr(0, d_ctrl.ptr());
+        dec.arg_ptr(1, d_q.ptr());
+        dec.arg_ptr(2, d_k.ptr());
+        dec.arg_ptr(3, d_v.ptr());
+        dec.arg_ptr(4, d_so.ptr());
+        dec.arg_ptr(5, d_acc.ptr());
+        dec.arg_ptr(6, d_ms.ptr());
+        red.group_size(HD);
+        red.arg_ptr(0, d_ctrl.ptr());
+        red.arg_ptr(1, d_acc.ptr());
+        red.arg_ptr(2, d_ms.ptr());
+        red.arg_ptr(3, d_out.ptr());
+        l0::CmdList L = l0::CmdList::regular(ctx);
+        L.launch(dec, kvh, tgt, shared ? 1u : M);
+        L.launch(red, qh, M, 1);
+        L.close();
+        q.execute(L, &fence);
+        fence.wait();
+        std::vector<uint16_t> out(size_t(rows) * qh * HD);
+        imm.copy(out.data(), d_out.ptr(), out.size() * 2);
+        return out;
+      };
+      // the one-row binary: row r at position POS + r
+      std::vector<std::vector<uint16_t>> one(kMaxRows);
+      for (uint32_t r = 0; r < kMaxRows; ++r) one[r] = run(1, 1, {r}, POS + r, nullptr);
+      size_t rows_bad = 0, shared_lists = 0;
+      const auto blk = [&](uint32_t len) { return std::max(32u, ((len + tgt - 1u) / tgt + 31u) & ~31u); };
+      for (const uint32_t M : {2u, 4u, 8u, 16u}) {
+        std::vector<uint32_t> ident(M), rev(M), rev_pos(M);
+        for (uint32_t i = 0; i < M; ++i) {
+          ident[i] = i;
+          rev[i] = kMaxRows - 1 - i * (kMaxRows / M);
+          rev_pos[i] = POS + rev[i];
+        }
+        const std::vector<uint16_t> run_rows = run(M, M, ident, POS, nullptr);
+        const std::vector<uint16_t> req_rows = run(M, M, rev, 0, &rev_pos);
+        for (uint32_t i = 0; i < M; ++i) {
+          const size_t n = size_t(qh) * HD;
+          if (std::memcmp(run_rows.data() + i * n, one[ident[i]].data(), n * 2) != 0) ++rows_bad;
+          if (std::memcmp(req_rows.data() + i * n, one[rev[i]].data(), n * 2) != 0) ++rows_bad;
+        }
+        // muse_attn_decode_shared on the lists the engine gives it - 4 or more rows of one request whose block
+        // lengths are equal: a full list, one with its last row empty, and one whose rows carry their positions.
+        if (M < 4u || blk(POS + 1u) != blk(POS + M)) continue;
+        ++shared_lists;
+        std::vector<uint32_t> ident_pos(M);
+        for (uint32_t i = 0; i < M; ++i) ident_pos[i] = POS + i;
+        const std::vector<uint16_t> sh_full = run(M, M, ident, POS, nullptr, true);
+        const std::vector<uint16_t> sh_part = run(M, M - 1u, ident, POS, nullptr, true);
+        const std::vector<uint16_t> sh_pos = run(M, M, ident, 0, &ident_pos, true);
+        for (uint32_t i = 0; i < M; ++i) {
+          const size_t n = size_t(qh) * HD;
+          if (std::memcmp(sh_full.data() + i * n, one[i].data(), n * 2) != 0) ++rows_bad;
+          if (i + 1u < M && std::memcmp(sh_part.data() + i * n, one[i].data(), n * 2) != 0) ++rows_bad;
+          if (std::memcmp(sh_pos.data() + i * n, one[i].data(), n * 2) != 0) ++rows_bad;
         }
       }
+      std::printf("global rows %s pos %u: %zu rows of 2, 4, 8, 16-row lists differ from the one-row binary (%zu list "
+                  "sizes also in the shared form)\n",
+                  rc.tag, POS, rows_bad, shared_lists);
+      bad += rows_bad;
     }
-    l0::Module mod(ctx, kernels::path(bin));
-    l0::Mem d_ctrl(ctx, l0::MemKind::Device, 832);
-    l0::Mem d_q(ctx, l0::MemKind::Device, q16.size() * 2);
-    l0::Mem d_k(ctx, l0::MemKind::Device, kq.size() * 4);
-    l0::Mem d_v(ctx, l0::MemKind::Device, vq.size() * 4);
-    l0::Mem d_so(ctx, l0::MemKind::Device, kv_so.size() * 4);
-    l0::Mem d_acc(ctx, l0::MemKind::Device, size_t(qh) * TGT * M * HD * 4);
-    l0::Mem d_ms(ctx, l0::MemKind::Device, size_t(qh) * TGT * M * 8);
-    l0::Mem d_out_ref(ctx, l0::MemKind::Device, q16.size() * 2);
-    l0::Mem d_out_sh(ctx, l0::MemKind::Device, q16.size() * 2);
-    imm.copy(d_q.ptr(), q16.data(), q16.size() * 2);
-    imm.copy(d_k.ptr(), kq.data(), kq.size() * 4);
-    imm.copy(d_v.ptr(), vq.data(), vq.size() * 4);
-    imm.copy(d_so.ptr(), kv_so.data(), kv_so.size() * 4);
-
-    auto run = [&](bool shared, void* dst) {
-      std::vector<uint32_t> ctrl(208, 0u);
-      ctrl[0] = POS;
-      ctrl[1] = M;
-      ctrl[97] = shared ? RG : 0u;
-      imm.copy(d_ctrl.ptr(), ctrl.data(), ctrl.size() * 4);
-      l0::Kernel dec(mod, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
-      dec.group_size(shared ? 32u * RG : 32u);
-      dec.arg_ptr(0, d_ctrl.ptr());
-      dec.arg_ptr(1, d_q.ptr());
-      dec.arg_ptr(2, d_k.ptr());
-      dec.arg_ptr(3, d_v.ptr());
-      dec.arg_ptr(4, d_so.ptr());
-      dec.arg_ptr(5, d_acc.ptr());
-      dec.arg_ptr(6, d_ms.ptr());
-      l0::Kernel red(mod, "muse_attn_reduce");
-      red.group_size(HD);
-      red.arg_ptr(0, d_ctrl.ptr());
-      red.arg_ptr(1, d_acc.ptr());
-      red.arg_ptr(2, d_ms.ptr());
-      red.arg_ptr(3, dst);
-      l0::CmdList L = l0::CmdList::regular(ctx);
-      L.launch(dec, kvh, TGT, shared ? M / RG : M);
-      L.launch(red, qh, M, 1);
-      L.close();
-      q.execute(L, &fence);
-      fence.wait();
-    };
-    run(false, d_out_ref.ptr());
-    run(true, d_out_sh.ptr());
-    std::vector<uint16_t> href(q16.size()), hsh(q16.size());
-    imm.copy(href.data(), d_out_ref.ptr(), href.size() * 2);
-    imm.copy(hsh.data(), d_out_sh.ptr(), hsh.size() * 2);
-    size_t sh_bad = 0;
-    for (size_t i = 0; i < href.size(); ++i) {
-      const float r = common::bf16_to_f32(href[i]), g = common::bf16_to_f32(hsh[i]);
-      const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(double(r)), 0x1p-8)) - 7);
-      if (std::fabs(double(g) - double(r)) > ulp && sh_bad++ < 5)
-        std::fprintf(stderr, "shared global M=%u qh=%u pos %u idx %zu: shared %.6g, base %.6g\n", M, qh, POS, i, g, r);
-    }
-    std::printf("shared global M=%u qh=%u pos %u (RG=%u, TGT=%u): %zu of %zu outside one bf16 ulp\n", M, qh, POS, RG,
-                TGT, sh_bad, href.size());
-    bad += sh_bad;
   }
 
   CHECK_EQ(bad, size_t(0));

@@ -882,8 +882,7 @@ void test_prompt(Gpu& g) {
     const auto want = pass(false, page_table(true));
     for (const bool identity : {true, false}) CHECK(pass(true, page_table(identity)) == want);
     std::printf("%s prompt prep%s and its flash forms: _PAGED bitwise the contiguous builds\n", card, kv.c_str());
-    // the deep verify (the split flash on Control), 5 rows at depth 6000 crossing page 2 -> 3 (one card's: tp's half
-    // heads stay on the decode attention)
+    // the deep verify (the split flash on Control), 5 rows at depth 6000 crossing page 2 -> 3 (one card's heads)
     if (!TP) {
       constexpr uint32_t vpos = 6142, m = 5;
       std::vector<uint8_t> vk(base.size());

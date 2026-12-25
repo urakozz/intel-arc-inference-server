@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common/beside_wait.h"
+#include "runtime/hook_copies.h"
 #include "runtime/prefill_chunks.h"
 #include "server/batch_engine.h"
 #include "server/deps.h"
@@ -355,9 +356,11 @@ struct StateMockEngine : server::EngineIface {
   std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset() keeps it)
   std::shared_ptr<const runtime::PromptMedia> seen;    // the last set_media's that was not null
   size_t media_sets = 0;
-  // save_kv inside a block hook lands its copy only as prefill() returns, as Qwen4ExpEngine's do (on the prefill's own
-  // lists, which it waits for before returning); until then the host bytes are 0xA5
+  // save_kv inside a block hook lands its copy only as prefill() returns or throws, as Qwen4ExpEngine's do (on the
+  // prefill's own lists, which it waits for first); until then the host bytes are 0xA5
   bool late_kv = false;
+  // a prefill that throws does not see those copies end: it throws HookCopiesRunning and leaves them in `late`
+  bool stuck_kv = false;
   bool in_prefill = false;
   struct LateCopy {
     uint32_t b, e;
@@ -407,13 +410,17 @@ struct StateMockEngine : server::EngineIface {
       }
     } catch (...) {
       in_prefill = false;
-      late.clear();
+      if (stuck_kv && !late.empty()) throw runtime::HookCopiesRunning("mock: the hooks' copies still run");
+      land();
       throw;
     }
     in_prefill = false;
     if (late.empty()) return;
     // the time a disk writer that did not wait would take to read the 0xA5 bytes
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    land();
+  }
+  void land() {
     for (const LateCopy& c : std::exchange(late, {})) std::memcpy(c.host, kv.data() + c.b, size_t(c.e - c.b) * 4);
   }
   void prefill_part(const std::vector<uint32_t>& ids) override {

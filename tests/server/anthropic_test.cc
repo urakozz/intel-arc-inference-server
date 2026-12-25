@@ -173,7 +173,14 @@ void case_golden(Golden& g) {
       if (!d.reasoning_ids.empty()) reasoning_ids = d.reasoning_ids;
     const std::string signature =
         parsed.reasoning.empty() ? std::string() : signer.sign(fingerprint, reasoning_ids, parsed.reasoning);
-    const std::string body = server::message_body("msg_golden", r.model, parsed, signature, r.thinking_omitted, stop, usage);
+    // the reply's blocks, as the server keeps them: a run of deltas of one kind is one block
+    std::vector<server::ReplyBlock> blocks;
+    for (const server::Delta& d : deltas) {
+      if (d.kind == server::Delta::Call || blocks.empty() || blocks.back().kind != d.kind)
+        blocks.push_back({d.kind, "", d.kind == server::Delta::Reasoning ? signature : std::string(), d.call});
+      if (d.kind != server::Delta::Call) blocks.back().text += d.text;
+    }
+    const std::string body = server::message_body("msg_golden", r.model, blocks, r.thinking_omitted, stop, usage);
     g.check(name + ".reply.json", ojson::parse(body).dump(2) + "\n");
 
     server::MessagesStream stream("msg_golden", r.model, r.thinking_omitted,

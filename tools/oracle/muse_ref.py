@@ -8,7 +8,21 @@ ones NoPE. Layer at a time, weights by tensor name from the release's packed for
 BF16 release), dequantised by packed_quant_config.json's rule. The vision tower is not read.
 
     muse_ref.py run <snapshot> --prompt <ids-file> --out <file.safetensors> [--gen 32] [--recipe qat] [--mode bf16]
+                    [--prompt <ids-file> --out <file> ...] [--chunk N] [--taps all|resid|none] [--force <ids|golden>]
+                    [--layers N] [--device xpu]
     muse_ref.py facts <snapshot-or-config.json>
+
+`run` takes several --prompt / --out pairs: every pass loads each layer once for all of them (a greedy step costs one
+dequant of the model, whatever the number of prompts). --chunk N cuts a prompt pass into N rows through the cache (a
+global layer's scores are rows x keys per head: 15 GB at 10,782 rows in one piece). --taps resid keeps only the
+residual taps (a long prompt's file: 52 x rows x 6656 values a tap kind), none only logits, tokens and nll. --force
+teacher-forces ids (a file of ids, or another golden file's `tokens`) inside the prompt passes: the twin of a judge,
+its rows in the judge's context. The file is written in place as the rows arrive (<out>.partial, renamed at the end),
+so a run's memory does not grow with the prompt. --device xpu runs on a GPU (device.py pins and checks fp32): the
+f32 mode, and the qat recipe's bf16 mode with its GEMMs as fp32 sums of the bf16 values rounded once, as cpu_bf16.py
+does them on the CPU; the hf recipe's bf16 runs stay on the CPU. --split-scale N is a variant of the qat recipe, not the recipe: the inputs of
+o_proj and down_proj are quantised with one int8 scale for each of N equal column ranges (the heads, the SwiGLU
+intermediate) in place of one scale a row, which is what N cards that each hold a range compute without an exchange.
 
 Semantics (HF = transformers 5.27.1 models/muse_glimmer/modeling_muse_glimmer.py; ET = Meta's ExecuTorch port,
 pytorch/executorch examples/models/muse-glimmer/model/model.py, what muse-inference serves):
@@ -307,9 +321,9 @@ class Checkpoint:
         return self.handles[self.wm[name]].get_tensor(name)
 
 
-def linear_weight(src, base: str, rows=None) -> torch.Tensor:
+def linear_weight(src, base: str, rows=None, device=None) -> torch.Tensor:
     """The [out, in] bf16 weight of `base` (only `rows` of it, if given): `.weight` as stored, or the packed codes
-    dequantised."""
+    dequantised. With a GPU `device` the codes cross to it packed and are dequantised there."""
     if src.has(base + ".weight"):
         w = src.tensor(base + ".weight")
         return w if rows is None else w[rows]
@@ -318,13 +332,22 @@ def linear_weight(src, base: str, rows=None) -> torch.Tensor:
     p, s, o = (src.tensor(base + n) for n in (".weight_packed", ".weight_scale", ".weight_offset"))
     if rows is not None:
         p, s, o = p[rows], s[rows], o[rows]
-    return dequant_fq4(p, s, o, src.cfg.group_size or 256)
+    gs = src.cfg.group_size or 256
+    if device is not None and device.type != "cpu":
+        return dequant_fq4(p.to(device), s.to(device), o.to(device), gs)
+    if p.shape[0] <= 256:
+        return dequant_fq4(p, s, o, gs)
+    # 256 rows at a time: the fp32 temporaries stay in the cache (the same values, a third of the time)
+    w = torch.empty(p.shape[0], p.shape[1] * 2, dtype=torch.bfloat16)
+    for r in range(0, p.shape[0], 256):
+        w[r:r + 256] = dequant_fq4(p[r:r + 256], s[r:r + 256], o[r:r + 256], gs)
+    return w
 
 
-def load_layer(src, c: MConfig, i: int) -> dict:
+def load_layer(src, c: MConfig, i: int, device=None) -> dict:
     """Layer i's tensors, keys relative to the layer."""
     p = f"{TEXT}layers.{i}."
-    d = {n: linear_weight(src, p + n) for n in LINEARS}
+    d = {n: linear_weight(src, p + n, device=device) for n in LINEARS}
     d.update({n: src.tensor(p + n + ".weight") for n in NORMS})
     return d
 
@@ -335,25 +358,35 @@ def load_layer(src, c: MConfig, i: int) -> dict:
 class Ops:
     """Recipe, activation dtype and device."""
 
-    def __init__(self, recipe: str = "qat", mode: str = "bf16", device: str = "cpu"):
+    def __init__(self, recipe: str = "qat", mode: str = "bf16", device: str = "cpu", split_scale: int = 1):
         if recipe not in RECIPES or mode not in ("bf16", "f32"):
             raise ValueError(f"recipe {recipe!r} / mode {mode!r}")
         self.recipe, self.mode, self.device = recipe, mode, torch.device(device)
+        self.split_scale = split_scale
         self.dt = torch.bfloat16 if mode == "bf16" else torch.float32
         self.qat = recipe == "qat"
 
     def w(self, t: torch.Tensor) -> torch.Tensor:
         return t.to(device=self.device, dtype=self.dt)
 
-    def linear(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    def linear(self, x: torch.Tensor, w: torch.Tensor, split: bool = False) -> torch.Tensor:
+        """`split`: an input whose columns several cards produce (o_proj's heads, down's intermediate); with
+        split_scale N each of its N equal column ranges takes its own int8 scale."""
         if not self.qat:
             return F.linear(x, self.w(w))
-        codes, scale = quant_act_int8(x, self.mode == "bf16")
-        xh = codes * scale
+        if split and self.split_scale > 1:
+            xh = torch.cat([c * s for c, s in (quant_act_int8(part, self.mode == "bf16")
+                                               for part in x.chunk(self.split_scale, dim=-1))], dim=-1)
+        else:
+            codes, scale = quant_act_int8(x, self.mode == "bf16")
+            xh = codes * scale
         if self.mode == "f32":
             return F.linear(xh, w.to(device=self.device, dtype=torch.float32))
         xh = xh.bfloat16()
         w = w.to(device=self.device, dtype=torch.bfloat16)
+        if self.device.type != "cpu":
+            # the CPU's bf16 GEMM (cpu_bf16.py) spelled out: the bf16 values' fp32 sums, rounded once
+            return F.linear(xh.float(), w.float()).bfloat16()
         # ET's packed linear runs output tiles of 128 rows
         return torch.cat([F.linear(xh, w[r:r + 128]) for r in range(0, w.shape[0], 128)], dim=-1)
 
@@ -430,44 +463,105 @@ def attention_f32(q, k, v, ok, n_rep: int, scaling: float):
 # the model
 
 class Recorder:
-    """What a forward leaves behind, in the golden layout (the other references' names)."""
+    """What a forward leaves behind, in the golden layout (the other references' names). With `sink` (a GoldenFile)
+    the prompt rows of the taps it holds go straight into the file; without, everything is kept in memory."""
 
-    def __init__(self, prompt_len: int):
+    def __init__(self, prompt_len: int, sink=None):
         self.prompt_len = prompt_len
         self.t: dict[str, list] = {}
+        self.sink = sink
+        self.rows: dict[str, int] = {}
 
     def add(self, name: str, x: torch.Tensor) -> None:
-        self.t.setdefault(name, []).append(x.detach().cpu().clone())
+        if self.sink is None:
+            self.t.setdefault(name, []).append(x.detach().cpu().clone())
+            return
+        r = self.rows.get(name, 0)
+        self.rows[name] = r + x.shape[0]
+        n = min(x.shape[0], self.prompt_len - r)
+        if n > 0 and name in self.sink.specs:
+            self.sink.put(name, r, x[:n])
 
-    def tensors(self, ops: Ops) -> dict:
-        out = {}
-        for k, v in self.t.items():
-            x = torch.cat(v, dim=0)
-            if k.startswith(("resid.", "mixer.", "mlp.", "embed")):
-                out[k] = x[: self.prompt_len].to(ops.dt).contiguous()
-            else:
-                out[k] = x.float().contiguous()
-        return out
+
+TAP_KINDS = {"all": ("embed", "mixer.", "mlp.", "resid."), "resid": ("resid.",), "none": ()}
+_ST = {torch.float32: "F32", torch.bfloat16: "BF16", torch.int32: "I32"}
+_ST_BYTES = {"F32": 4, "BF16": 2, "I32": 4}
+
+
+class GoldenFile:
+    """A safetensors file written in place: the header and every tensor's extent are fixed at the start, the rows are
+    stored as they arrive (a memory map), the metadata goes in at close. `specs`: name -> (torch dtype, shape)."""
+
+    def __init__(self, path: str, specs: dict, meta_bytes: int):
+        import numpy as np
+        self.np = np
+        self.path, self.tmp = path, path + ".partial"
+        # 4-byte tensors first: every extent stays aligned to its element
+        order = sorted(specs, key=lambda k: (-_ST_BYTES[_ST[specs[k][0]]], k))
+        self.specs, self.head, off = {}, {}, 0
+        for k in order:
+            dt, shape = _ST[specs[k][0]], [int(d) for d in shape_of(specs[k][1])]
+            size = _ST_BYTES[dt] * int(np.prod(shape, dtype=np.int64))
+            self.head[k] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + size]}
+            self.specs[k] = (dt, shape, off)
+            off += size
+        self.hlen = (len(json.dumps(self.head)) + meta_bytes + 64 + 7) // 8 * 8
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(self.tmp, "wb") as f:
+            f.truncate(8 + self.hlen + off)
+        self.mm = np.memmap(self.tmp, mode="r+", dtype=np.uint8)
+
+    def array(self, name: str):
+        """The tensor as a numpy view of the file (bf16 as uint16)."""
+        dt, shape, off = self.specs[name]
+        npdt = {"F32": self.np.float32, "BF16": self.np.uint16, "I32": self.np.int32}[dt]
+        n = _ST_BYTES[dt] * int(self.np.prod(shape, dtype=self.np.int64))
+        return self.mm[8 + self.hlen + off: 8 + self.hlen + off + n].view(npdt).reshape(shape)
+
+    def put(self, name: str, row: int, x: torch.Tensor) -> None:
+        dt = self.specs[name][0]
+        x = x.detach().cpu()
+        if dt == "BF16":
+            x = x.to(torch.bfloat16).contiguous().view(torch.int16)
+        else:
+            x = x.to(torch.int32 if dt == "I32" else torch.float32).contiguous()
+        a = self.array(name)
+        a[row: row + x.shape[0]] = x.numpy().view(a.dtype)
+
+    def close(self, meta: dict) -> None:
+        head = json.dumps({"__metadata__": meta, **self.head}).encode()
+        if len(head) > self.hlen:
+            raise SystemExit(f"{self.path}: the header grew past its {self.hlen} reserved bytes")
+        self.mm[:8] = self.np.frombuffer(self.hlen.to_bytes(8, "little"), dtype=self.np.uint8)
+        self.mm[8: 8 + self.hlen] = self.np.frombuffer(head.ljust(self.hlen), dtype=self.np.uint8)
+        self.mm.flush()
+        del self.mm
+        os.replace(self.tmp, self.path)
+
+
+def shape_of(s) -> tuple:
+    return tuple(s) if isinstance(s, (tuple, list)) else (s,)
 
 
 class MuseRef:
     """The reference, layer at a time. `src` is a Checkpoint or a DictSource."""
 
     def __init__(self, c: MConfig, src, recipe: str = "qat", mode: str = "bf16", device: str = "cpu",
-                 prefetch: bool = True):
-        self.c, self.src, self.ops = c, src, Ops(recipe, mode, device)
+                 prefetch: bool = True, split_scale: int = 1):
+        self.c, self.src, self.ops = c, src, Ops(recipe, mode, device, split_scale)
         self.norm_w = src.tensor(TEXT + "norm.weight")
-        self.lm_head = linear_weight(src, "lm_head")
+        self.lm_head = self.ops.w(linear_weight(src, "lm_head"))
         self.pf = None
-        if prefetch:
+        if prefetch and self.ops.device.type == "cpu":   # a GPU run dequantises on the card, in the forward's thread
             self.pf = stream_mod()._Prefetch(lambda i: load_layer(src, c, i), c.num_hidden_layers)
         self.load_seconds = 0.0
 
     def layer(self, i: int) -> dict:
         t = time.time()
-        d = self.pf.get(i) if self.pf else load_layer(self.src, self.c, i)
+        d = self.pf.get(i) if self.pf else load_layer(self.src, self.c, i, self.ops.device)
         self.load_seconds += time.time() - t
-        return d
+        # the linears once in the forward's dtype and on its device, for every context of the pass
+        return {k: self.ops.w(v) if k in LINEARS else v for k, v in d.items()}
 
     def new_cache(self) -> list:
         return [None] * self.c.num_hidden_layers
@@ -510,7 +604,7 @@ class MuseRef:
             o = (torch.sigmoid(g.view(B, T, H, d)) * o.view(B, T, H, d)).reshape(B, T, H * d)
         else:
             o = o * torch.sigmoid(g)
-        return ops.linear(o, lw["self_attn.o_proj"])
+        return ops.linear(o, lw["self_attn.o_proj"], split=True)
 
     def mlp(self, lw: dict, x: torch.Tensor) -> torch.Tensor:
         ops = self.ops
@@ -520,7 +614,7 @@ class MuseRef:
             h = (g * torch.sigmoid(g) * up.float()).to(gate.dtype)
         else:
             h = F.silu(gate) * up
-        return ops.linear(h, lw["mlp.down_proj"])
+        return ops.linear(h, lw["mlp.down_proj"], split=True)
 
     def decoder_layer(self, i, lw, h, q_idx, cos, sin, cache, rec=None):
         c, ops = self.c, self.ops
@@ -537,20 +631,29 @@ class MuseRef:
         return h
 
     @torch.no_grad()
-    def forward(self, ids, pos0: int, cache: list, rec: Recorder | None = None) -> torch.Tensor:
-        """Tokens `ids` at positions pos0.. through every layer; returns fp32 logits [T, vocab]."""
+    def forward_many(self, jobs: list) -> list:
+        """Several contexts through every layer, each layer's weights loaded once for all of them. A job is
+        (ids, pos0, cache, rec); returns each one's fp32 logits [T, vocab]."""
         c = self.c
-        ids = torch.as_tensor(ids, dtype=torch.long).flatten()
-        pos = torch.arange(pos0, pos0 + ids.numel())
-        cos, sin = rope_cos_sin(self.ops, pos, c.head_dim, c.rope_theta)
-        h = self.embed(ids)
-        if rec:
-            rec.add("embed", h[0])
+        st = []
+        for ids, pos0, cache, rec in jobs:
+            ids = torch.as_tensor(ids, dtype=torch.long).flatten()
+            pos = torch.arange(pos0, pos0 + ids.numel())
+            cos, sin = rope_cos_sin(self.ops, pos, c.head_dim, c.rope_theta)
+            h = self.embed(ids)
+            if rec:
+                rec.add("embed", h[0])
+            st.append([h, pos, cos, sin, cache, rec])
         for i in range(c.num_hidden_layers):
             lw = self.layer(i)
-            h = self.decoder_layer(i, lw, h, pos, cos, sin, cache, rec)
+            for s in st:
+                s[0] = self.decoder_layer(i, lw, *s)
             del lw
-        return self.head(h[0])
+        return [self.head(s[0][0]) for s in st]
+
+    def forward(self, ids, pos0: int, cache: list, rec: Recorder | None = None) -> torch.Tensor:
+        """Tokens `ids` at positions pos0.. through every layer; returns fp32 logits [T, vocab]."""
+        return self.forward_many([(ids, pos0, cache, rec)])[0]
 
     def head(self, h: torch.Tensor) -> torch.Tensor:
         """Final norm, lm_head and the soft cap -> fp32 logits."""
@@ -558,8 +661,8 @@ class MuseRef:
         x = ops.norm(h, self.norm_w, c.rms_norm_eps, False)
         logits = ops.linear(x, self.lm_head)
         if ops.qat:
-            mult = torch.tensor(c.output_multiplier, dtype=torch.float32)
-            cap = torch.tensor(c.final_logit_softcapping, dtype=torch.float32)
+            mult = torch.tensor(c.output_multiplier, dtype=torch.float32, device=ops.device)
+            cap = torch.tensor(c.final_logit_softcapping, dtype=torch.float32, device=ops.device)
             return torch.tanh(logits.float() * mult / cap) * cap
         logits = logits * c.output_multiplier
         logits = logits / c.final_logit_softcapping
@@ -609,43 +712,116 @@ def _check_names(src, c):
         raise SystemExit(f"checkpoint lacks {len(missing)} text tensors, e.g. {missing[:5]}")
 
 
+def _force_ids(path: str, gen: int) -> list[int]:
+    """--force: a file of ids, or the `tokens` of another golden file."""
+    if path.endswith(".safetensors"):
+        from safetensors import safe_open
+        with safe_open(path, framework="pt") as f:
+            ids = [int(x) for x in f.get_tensor("tokens")]
+    else:
+        ids = _read_ids(path)
+    if len(ids) < gen:
+        raise SystemExit(f"--force {path} has {len(ids)} ids, --gen is {gen}")
+    return ids[:gen]
+
+
 def cmd_run(a) -> None:
-    from safetensors.torch import save_file
+    import numpy as np
     t0 = time.time()
+    if len(a.prompt) != len(a.out) or (a.force and len(a.force) != len(a.prompt)):
+        raise SystemExit("run: one --out (and, when forcing, one --force) for every --prompt")
+    device = "cpu"
+    if a.device != "cpu":
+        # device.py pins and checks fp32; the qat recipe's bf16 mode runs its GEMMs as fp32 sums rounded once there
+        if a.mode != "f32" and a.recipe != "qat":
+            raise SystemExit("run --device: f32, or the qat recipe's bf16 (the hf recipe's bf16 runs on the CPU)")
+        spec = importlib.util.spec_from_file_location("muse_oracle_device", os.path.join(_HERE, "device.py"))
+        devices = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(devices)
+        device = devices.describe(devices.setup(a.device))
     print(f"torch {torch.__version__}, intra-op threads {torch.get_num_threads()}", flush=True)
     src = Checkpoint(a.snapshot)
     c = src.cfg
+    if a.layers:
+        c.num_hidden_layers, c.layer_types = a.layers, c.layer_types[: a.layers]
     _check_names(src, c)
-    ids = _read_ids(a.prompt)
-    if len(ids) > a.max_prompt:
-        raise SystemExit(f"prompt is {len(ids)} ids, --max-prompt is {a.max_prompt}")
-    print(f"{a.snapshot}: {c.num_hidden_layers} layers ({len(c.global_layers())} global), "
+    L, D, V = c.num_hidden_layers, c.hidden_size, c.vocab_size
+    print(f"{a.snapshot}: {L} layers ({len(c.global_layers())} global), "
           f"{'fractional_q4 g%d' % c.group_size if c.group_size else 'bf16'}; recipe {a.recipe}, mode {a.mode}; "
-          f"prompt {len(ids)} ids; gen {a.gen}", flush=True)
-    ref = MuseRef(c, src, recipe=a.recipe, mode=a.mode, device=a.device)
-    rec = Recorder(len(ids))
-    force = _read_ids(a.force) if a.force else None
-    if force is not None and len(force) < a.gen:
-        raise SystemExit(f"--force has {len(force)} ids, --gen is {a.gen}")
-    logits, toks = ref.generate(ids, a.gen, rec, log=lambda s: print(s, flush=True), force=force)
-    out = rec.tensors(ref.ops)
-    out["logits"] = logits.float().contiguous()
-    out["tokens"] = torch.tensor(toks, dtype=torch.int32)
-    out["nll"] = nll(logits[: len(ids)], ids)
-    if not torch.isfinite(out[f"resid.L{c.num_hidden_layers - 1}"].float()).all():
-        raise SystemExit("the last residual is not finite - the weights are wrong")
-    ppl = float(torch.exp(out["nll"].mean())) if len(ids) > 1 else float("nan")
-    meta = {"snapshot": os.path.abspath(a.snapshot), "prompt_ids": " ".join(map(str, ids)),
-            "n_prompt": str(len(ids)), "gen": str(a.gen), "recipe": a.recipe, "mode": a.mode, "ppl": f"{ppl:.6g}",
-            "reference": "tools/oracle/muse_ref.py (Muse Glimmer 1.5, layer at a time)",
-            "weights": f"fractional_q4 g{c.group_size} packed_quant_config rule" if c.group_size else "bf16 as stored",
-            "torch": torch.__version__, "threads": str(torch.get_num_threads()), "device": a.device}
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    save_file(out, a.out, metadata=meta)
+          f"gen {a.gen}", flush=True)
+    ref = MuseRef(c, src, recipe=a.recipe, mode=a.mode, device=a.device, split_scale=a.split_scale)
+    taps = [n for n in ["embed"] + [f"{k}L{i}" for i in range(L) for k in ("mixer.", "mlp.", "resid.")]
+            if n.startswith(TAP_KINDS[a.taps])]
+    runs = []
+    for k, (path, out) in enumerate(zip(a.prompt, a.out)):
+        ids = _read_ids(path)
+        if len(ids) > a.max_prompt:
+            raise SystemExit(f"{path} is {len(ids)} ids, --max-prompt is {a.max_prompt}")
+        force = _force_ids(a.force[k], a.gen) if a.force else None
+        T = len(ids)
+        specs = {"logits": (torch.float32, (T + a.gen, V)), "tokens": (torch.int32, a.gen),
+                 "nll": (torch.float32, T - 1)}
+        specs.update({n: (ref.ops.dt, (T, D)) for n in taps})
+        meta = {"snapshot": os.path.abspath(a.snapshot), "prompt_ids": " ".join(map(str, ids)),
+                "n_prompt": str(T), "gen": str(a.gen), "recipe": a.recipe, "mode": a.mode,
+                "reference": "tools/oracle/muse_ref.py (Muse Glimmer 1.5, layer at a time)",
+                "weights": f"fractional_q4 g{c.group_size} packed_quant_config rule" if c.group_size
+                else "bf16 as stored",
+                "torch": torch.__version__, "threads": str(torch.get_num_threads()), "device": device,
+                "taps": a.taps, "layers": str(L), "chunk": str(a.chunk or T + a.gen),
+                "split_scale": str(a.split_scale),
+                "tokens_from": "greedy" if force is None else f"forced in the prompt pass ({a.force[k]})"}
+        f = GoldenFile(out, specs, len(json.dumps(meta)) + 256)
+        runs.append({"ids": ids, "feed": ids + (force or []), "force": force, "file": f, "rec": Recorder(T, f),
+                     "cache": ref.new_cache(), "done": 0, "toks": [], "meta": meta, "last": None})
+        print(f"{path}: {T} ids{'' if force is None else ' + %d forced' % a.gen} -> {out}", flush=True)
+    chunk = a.chunk or max(len(r["feed"]) for r in runs)
+    n_pass = 0
+    while True:
+        batch = [r for r in runs if r["done"] < len(r["feed"])]
+        if not batch:
+            break
+        t = time.time()
+        jobs = [(r["feed"][r["done"]: r["done"] + chunk], r["done"], r["cache"], r["rec"]) for r in batch]
+        for r, job, lg in zip(batch, jobs, ref.forward_many(jobs)):
+            r["file"].put("logits", r["done"], lg)
+            r["done"] += len(job[0])
+            r["last"] = lg[-1].clone()
+        print(f"prompt pass {n_pass}: rows {[len(j[0]) for j in jobs]}, {time.time() - t:.1f}s", flush=True)
+        n_pass += 1
+    greedy = [r for r in runs if r["force"] is None]
+    for step in range(a.gen if greedy else 0):
+        t = time.time()
+        for r in greedy:
+            r["toks"].append(int(torch.argmax(r["last"])))
+        jobs = [([r["toks"][-1]], len(r["ids"]) + step, r["cache"], r["rec"]) for r in greedy]
+        for r, lg in zip(greedy, ref.forward_many(jobs)):
+            r["file"].put("logits", len(r["ids"]) + step, lg)
+            r["last"] = lg[-1]
+        print(f"  step {step}: tokens {[r['toks'][-1] for r in greedy]}, {time.time() - t:.1f}s", flush=True)
+    for r in runs:
+        f, ids, toks = r["file"], r["ids"], r["force"] or r["toks"]
+        T = len(ids)
+        f.put("tokens", 0, torch.tensor(toks, dtype=torch.int32))
+        lg = f.array("logits")
+        total = 0.0
+        for s in range(0, T + a.gen, 1024):
+            rows = torch.from_numpy(np.array(lg[s: s + 1024]))
+            if not torch.isfinite(rows).all():
+                raise SystemExit(f"{f.path}: logits rows from {s} are not finite - the weights are wrong")
+            e = min(s + 1024, T - 1)
+            if e > s:
+                part = nll(rows[: e - s], ids[s: e + 1])
+                f.put("nll", s, part)
+                total += float(part.double().sum())
+        ppl = float(np.exp(total / (T - 1))) if T > 1 else float("nan")
+        f.close({**r["meta"], "ppl": f"{ppl:.6g}"})
+        print(f"wrote {f.path}: {len(f.specs)} tensors; prompt perplexity {ppl:.4g}; tokens {toks}", flush=True)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
-    print(f"prompt perplexity {ppl:.4g}; tokens {toks}")
-    print(f"wrote {a.out}: {len(out)} tensors; layer-load wait {ref.load_seconds:.1f}s; "
-          f"wall {time.time() - t0:.1f}s; peak RSS {rss:.1f} GiB")
+    print(f"layer-load wait {ref.load_seconds:.1f}s; wall {time.time() - t0:.1f}s; peak RSS {rss:.1f} GiB")
+    # the prefetch of the next pass's first layer is still running: an interpreter that ends under it aborts
+    for th, _ in list(ref.pf.jobs.values()) if ref.pf else []:
+        th.join()
 
 
 def cmd_facts(a) -> None:
@@ -817,15 +993,22 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("snapshot")
-    r.add_argument("--prompt", required=True, help="file of whitespace-separated token ids")
-    r.add_argument("--out", required=True)
+    r.add_argument("--prompt", required=True, action="append", help="file of whitespace-separated token ids")
+    r.add_argument("--out", required=True, action="append", help="one for every --prompt")
+    r.add_argument("--chunk", type=int, default=0, help="rows of a prompt pass (default: the whole prompt)")
+    r.add_argument("--taps", choices=tuple(TAP_KINDS), default="all", help="the per-layer taps the file keeps")
+    r.add_argument("--layers", type=int, default=0, help="only the first N layers (a check of the tool)")
+    r.add_argument("--split-scale", type=int, default=1,
+                   help="qat: the inputs of o_proj and down_proj take an int8 scale for each of N equal column "
+                        "ranges, as N cards that each hold a range would (default 1: one scale a row, the recipe)")
     r.add_argument("--gen", type=int, default=32)
     r.add_argument("--max-prompt", type=int, default=4096)
     r.add_argument("--recipe", choices=RECIPES, default="qat")
     r.add_argument("--mode", choices=("bf16", "f32"), default="bf16")
     r.add_argument("--device", default="cpu")
-    r.add_argument("--force", help="ids to teacher-force instead of the greedy argmax (the f32 judge: its rows line "
-                                   "up with the bf16 golden's)")
+    r.add_argument("--force", action="append",
+                   help="ids to teacher-force instead of the greedy argmax, one for every --prompt: a file of ids or "
+                        "a golden file (its tokens); they run inside the prompt passes")
     f = sub.add_parser("facts")
     f.add_argument("path", help="snapshot directory or config.json")
     w = sub.add_parser("weights")

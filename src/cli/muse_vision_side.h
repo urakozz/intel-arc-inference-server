@@ -54,6 +54,12 @@ class MuseVisionSide : public server::VisionIface {
     if (cfg_.tile() != desc_.tile())
       throw std::runtime_error("processor_config.json tile is " + std::to_string(cfg_.tile()) +
                                " pixels, vision tower expects " + std::to_string(desc_.tile()));
+    // The features kept and alive, in pictures of 1,920 x 1,080 (2,691 tokens of 6,656 bf16 values, 35.8 MB): 60 kept
+    // (2.1 GB of host memory), as the other models keep, and 8 requests of 64 alive (18.3 GB). A request's own images
+    // are bounded sooner by its context: 13,312 bytes a token of max_len.
+    const uint64_t picture = uint64_t(2691) * desc_.text_hidden * sizeof(uint16_t);
+    kept_limit_ = 60 * picture;
+    live_limit_ = 8 * 64 * picture;
   }
 
   uint32_t pad_id() const override { return pad_; }
@@ -66,8 +72,11 @@ class MuseVisionSide : public server::VisionIface {
     const vision::ImageInfo info = vision::probe_image(vision::decode_data_url(url));
     const vision::PatchGrid g = vision::muse_patch_grid(info.height, info.width, cfg_, max_tokens_);
     const uint32_t tokens = g.tokens(cfg_.merge_size);
-    const uint64_t preprocess =
-        3 * uint64_t(info.width) * info.height + 12 * uint64_t(tokens) * cfg_.tile() * cfg_.tile();
+    // the picture beside the resize's horizontal pass (the picture's rows at the new width) and the resized picture,
+    // then beside the resized picture and the patches (2 bytes a value, two frames)
+    const uint64_t resized = 3 * uint64_t(g.h) * g.w * cfg_.patch_size * cfg_.patch_size;
+    const uint64_t preprocess = 3 * uint64_t(info.width) * info.height + resized +
+                                std::max(3 * uint64_t(info.height) * g.w * cfg_.patch_size, 4 * resized);
     return {tokens, std::max(info.peak_bytes, preprocess + (1 << 20)), uint64_t(info.width) * info.height};
   }
   Decoded decode(const std::string& url) override {

@@ -39,6 +39,7 @@ Inside the reasoning the server closes the reasoning and the model goes on to an
 | variable | read by | default | what it does |
 |---|---|---|---|
 | `B70_PREFILL_PROFILE` | the prompt pass | off | `1` times each phase of the prompt pass, `2` also names the kernel of every launch, `3` adds each launch's grid. `b70-decode --bench --prefill-length` prints the table on stderr. It adds a host wait per phase; under `--parallel tp` it adds none and prints each card's kernels and idle time. d1-Omni-2B reads `2` only |
+| `B70_BENCH_IDS` | `b70-decode --bench` | the built-in 42 ids, repeated | a file of token ids: the bench's prompt, repeated to its length. A real text routes to more distinct experts than the repeated ids |
 | `B70_Q4_PROFILE` | `b70-decode --bench`, Qwen4-35B-A3B and Qwen3.8-Flash-Next | off | a number R: after the bench, print each launch's mean device time over R replays |
 | `B70_STEP_LOG` | `b70-serve` with several requests | off | `1` prints one line on stderr per scheduler round: the time, rows and requests of the prompt call, the time and requests of the decode step, and the time of the admissions. A second line splits each decode round, from the end of the one before to its own end, into parts in ms that add up to it: `grants` and `prompt` (admissions, the prompt call), `choose` (each request's draft count, its pages), the draft call and the verify call (`build` on the host, `submit`, `wait` for the cards, `read` what came back, with the number of waits; the verify's `rows` is the time its lists wait for n-gram rows from the drive), `accept`, `commit`, `streams` (the tokens through each request's text and tool-call rules), `ends` (finished requests) and `rest`. A draft and verify submitted together count as the verify. Under `--parallel replica` each card has its own rounds, and with no drafter or lookup one round covers both |
 | `B70_MOE_COUNTS` | the prompt pass of Qwen4-35B-A3B and Qwen3.8-Flash-Next | off | a file: the number of rows each expert received, appended after each prompt call. `tools/probe/moe_routing.py <file>` summarises it |
@@ -60,7 +61,6 @@ Each variable replaces a choice the engine makes itself.
 | `B70_Q4_RESIDENT` | Qwen3.8-Flash-Next | the planner's choice | where the routed experts are placed: `all`, `none`, `random:<fraction>:<seed>` or `adversarial`, which puts the most used experts in host memory. The output is the same for every placement |
 | `B70_CPU_EXPERTS_AVX2` | experts computed on the CPU | off | `1` uses the AVX2 code path on a CPU with AVX-512 |
 | `B70_REQUIRE_GPU_LOCK` | every program that opens a card | off | for machines on which GPU jobs share a lock: opening a card fails unless `B70_GPU_LOCK_HELD` is set too, which the lock's wrapper does |
-| `MUSE_W4A8` | `b70-decode` and `muse_golden_test`, Muse Glimmer 1.5 | `0` | `1` takes the `l0-int8` prompt pass when `--prefill-backend` is not on the command line |
 
 ## Scripts in `tools/`
 

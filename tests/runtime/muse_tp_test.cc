@@ -2,12 +2,20 @@
 //   1. Card 0 == Card 1 bitwise tap equality across all 53 residual tap points (embed + 52 layers).
 //   2. Replay determinism + scratch poison invariance on decode and generate.
 //   3. Multi-row verify (M = 2, 4, 8, 16) bitwise identical to M = 1 decode, plus multi-slot verify_rows.
-//   4. 2-chunk-in-flight TP prefill consistency (single-chunk vs multi-chunk) + prefix-cache block-hook
+//   4. 2-chunk-in-flight TP prefill consistency (single-chunk vs multi-chunk, bit for bit) + prefix-cache block-hook
 //      snapshot/restore across the 2048-token sliding window boundary (bit-identical to cold prefill).
 //   5. DFlash 2 TP drafter: greedy speculative decode is bit-identical to plain decode + snapshot/restore.
-//   6. Crossing timeout detection (drop_next) and clean recovery after reset().
+//   6. Calls that fail (a list left out of a step, a verify, a draft, a commit; a refused submit; waits that run out;
+//      a throw inside the prompt walk): the request refused until its own reset() or load_state(), the one beside it
+//      going on.
+//   7. A prompt pass stopped by its hook (a cancelled request): restore without a reset, beside a second request; at
+//      8192, where the rings wrap, when --max-len leaves room.
+//   8. The bytes each card's engine allocated against the plan.
 //
-// Usage: muse_tp_test <muse_snapshot> [dflash_snapshot] [--l0|--l0-int8]
+// Usage: muse_tp_test <muse_snapshot> [dflash_snapshot] [--l0|--l0-int8] [--no-deterministic] [--seqs N]
+//                     [--max-len N]
+// The defaults are l0-int8, deterministic, two requests, max_len 4096; what a default server runs is
+// --l0 --no-deterministic --seqs 1 with the drafter (muse_tp_served_test, at --max-len 16384).
 // Exits 77 (CTest skip) when < 2 P2P-capable GPUs or checkpoint is absent.
 #include <algorithm>
 #include <cmath>
@@ -17,6 +25,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -25,17 +34,6 @@
 #include "server/spec_accept.h"
 
 namespace {
-
-double cosine(const std::vector<float>& a, const std::vector<float>& b) {
-  CHECK_EQ(a.size(), b.size());
-  double dot = 0.0, na = 0.0, nb = 0.0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    dot += double(a[i]) * double(b[i]);
-    na += double(a[i]) * double(a[i]);
-    nb += double(b[i]) * double(b[i]);
-  }
-  return dot / std::sqrt(na * nb);
-}
 
 std::vector<uint32_t> make_prompt(uint32_t bos, uint32_t n) {
   static constexpr uint32_t kSeed[] = {200000, 128, 3842, 421, 9012, 55, 1984, 7731, 1024, 512, 333, 4444, 8192, 65};
@@ -54,13 +52,20 @@ int main(int argc, char** argv) {
   }
   const std::string snap = argv[1];
   std::string dflash_snap;
-  bool pf_w4a8 = true;
+  bool pf_w4a8 = true, deterministic = true;
+  uint32_t seqs = 2, max_len = 4096;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--l0")
       pf_w4a8 = false;
     else if (a == "--l0-int8")
       pf_w4a8 = true;
+    else if (a == "--no-deterministic")
+      deterministic = false;
+    else if (a == "--seqs" && i + 1 < argc)
+      seqs = uint32_t(std::stoul(argv[++i]));
+    else if (a == "--max-len" && i + 1 < argc)
+      max_len = uint32_t(std::stoul(argv[++i]));
     else if (!a.empty() && std::filesystem::exists(a + "/config.json"))
       dflash_snap = a;
   }
@@ -77,9 +82,17 @@ int main(int argc, char** argv) {
     return 77;
   }
 
-  constexpr uint32_t kMaxLen = 4096;
-  constexpr uint32_t kSeqs = 2;
-  runtime::muse::MuseTpEngine eng(d0, d1, snap, kMaxLen, /*taps=*/true, pf_w4a8, /*deterministic=*/true, kSeqs);
+  const uint32_t kMaxLen = max_len, kSeqs = seqs;
+  runtime::muse::MuseTpEngine eng(d0, d1, snap, kMaxLen, /*taps=*/true, pf_w4a8, deterministic, kSeqs);
+  const bool two = eng.slots() > 1;   // a second request beside the first
+  const auto throws = [](auto&& f) {
+    try {
+      f();
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
   const uint32_t bos = eng.desc().bos;
   const uint32_t V = eng.desc().vocab;
   std::printf("loaded MuseTpEngine (%s, %.2f s, %.2f GB/card)\n", pf_w4a8 ? "l0-int8" : "l0", eng.load_seconds(),
@@ -137,6 +150,7 @@ int main(int argc, char** argv) {
       CHECK_EQ(eng.position(), 4u + n);
     }
     // Multi-slot verify_rows: slot 0 and slot 1 run in one pass and match their solo M=1 predictions bitwise.
+    if (two) {
     const std::vector<uint32_t> p1 = {bos, 777, 888, 999, 111};
     eng.select_slot(1);
     eng.reset();
@@ -159,6 +173,7 @@ int main(int argc, char** argv) {
     eng.commit_slot(0, 2, 0);
     eng.commit_slot(1, 2, 2);
     eng.select_slot(0);
+    }
     std::printf("  [2] multi-row verify (M=2,4,8,16) + multi-slot verify_rows bitwise M=1 OK\n");
   }
 
@@ -175,8 +190,8 @@ int main(int argc, char** argv) {
     const uint32_t id_4ch = eng.prefill(p_short, nullptr, nullptr, /*chunk_rows=*/64);
     const std::vector<float> log_4ch = eng.logits();
     const std::vector<uint32_t> gen_4ch = eng.generate(4);
-    const double cos_ch = cosine(log_1ch, log_4ch);
-    CHECK(cos_ch > 0.99999);
+    // a row's bits do not depend on the chunk it is read in: one chunk of 256 rows against four of 64
+    CHECK(std::memcmp(log_1ch.data(), log_4ch.data(), log_1ch.size() * sizeof(float)) == 0);
     CHECK_EQ(id_1ch, id_4ch);
     CHECK(gen_1ch == gen_4ch);
 
@@ -210,7 +225,8 @@ int main(int argc, char** argv) {
     CHECK_EQ(id_cold, id_warm);
     CHECK(log_cold == log_warm);
     CHECK(gen_cold == gen_warm);
-    std::printf("  [3] 2-chunk-in-flight prefill (cos=%.6f) + 2048-block hook snapshot/restore bitwise OK\n", cos_ch);
+    std::printf("  [3] 2-chunk-in-flight prefill, chunks of 256 == 64 bitwise + 2048-block hook snapshot/restore "
+                "bitwise OK\n");
   }
 
   // 4. DFlash 2 TP drafter: greedy speculative decode == plain decode bit-for-bit + snapshot/restore.
@@ -269,34 +285,230 @@ int main(int argc, char** argv) {
                 (unsigned long long)rounds, (unsigned long long)accepted, (unsigned long long)proposed);
   }
 
-  // 5. Crossing timeout detection (drop_next) and clean recovery after reset().
+  // 5. Calls that fail, each on a request restored to the same state: a list left out of a plain step, of a verify,
+  //    of a draft and of a commit; a submit refused on either card; a step whose wait ran out with its list still
+  //    running; a prompt pass whose wait ran out; a throw inside the prompt walk. Each time the call throws, the
+  //    request is refused (its saves too) until its own reset() or load_state(), the request beside it goes on with its
+  //    own ids, and the restored or reset request then gives the ids of the run that never failed.
   {
-    eng.reset();
-    const uint32_t ok_id = eng.step(bos, 0);
-    eng.reset();
-    eng.drop_next(1);
-    bool caught = false;
-    try {
-      (void)eng.step(bos, 0);
-    } catch (const std::runtime_error& e) {
-      caught = std::string(e.what()).find("card 0") != std::string::npos;
-    }
-    CHECK(caught);
-    // Must stay broken until every slot is reset.
-    bool still_broken = false;
-    try {
-      (void)eng.step(bos, 0);
-    } catch (const std::runtime_error&) {
-      still_broken = true;
-    }
-    CHECK(still_broken);
-    for (uint32_t s = 0; s < eng.slots(); ++s) {
-      eng.select_slot(s);
+    const std::vector<uint32_t> p = make_prompt(bos, 64);
+    const std::vector<uint32_t> p_long = make_prompt(bos, 3072);
+    const uint32_t P0 = uint32_t(p.size());
+    std::vector<uint32_t> ref1;   // the request beside: its ids, a step after each failure
+    uint32_t i1 = 0;
+    if (two) {
+      eng.select_slot(1);
       eng.reset();
+      for (uint32_t i = 0; i < 16; ++i) ref1.push_back(eng.step(p[i + 1], i));
+      eng.reset();
+      eng.select_slot(0);
     }
     eng.select_slot(0);
-    CHECK_EQ(eng.step(bos, 0), ok_id);
-    std::printf("  [5] crossing timeout detection + broken-session latch + reset recovery OK\n");
+    eng.reset();
+    const uint32_t h0 = eng.prefill(p);
+    std::vector<uint8_t> st(eng.state_bytes()), kv(eng.kv_bytes(P0)), tmp(eng.state_bytes());
+    eng.save_state(st.data());
+    eng.save_kv(0, P0, kv.data());
+    const auto run4 = [&] {
+      std::vector<uint32_t> out;
+      for (uint32_t t = h0, i = 0; i < 4; ++i) out.push_back(t = eng.step(t, eng.position()));
+      return out;
+    };
+    const std::vector<uint32_t> good = run4();
+    uint32_t n_fail = 0;
+    const auto failed = [&](const char* what, auto&& call) {
+      CHECK(throws(call));
+      CHECK(throws([&] { (void)eng.step(bos, eng.position()); }));
+      CHECK(throws([&] { eng.save_state(tmp.data()); }));
+      CHECK(throws([&] { eng.save_kv(0, 1, tmp.data()); }));
+      eng.set_timeouts_ms(30000, 120000);
+      if (two) {   // its state was not the failed call's: it goes on, the crossings restarted under it
+        eng.select_slot(1);
+        CHECK_EQ(eng.step(p[i1 + 1], i1), ref1[i1]);
+        ++i1;
+        eng.select_slot(0);
+      }
+      if (n_fail++ % 2 == 0) {   // a restore, with no reset between
+        eng.load_state(st.data(), P0);
+        eng.load_kv(0, P0, kv.data());
+      } else {
+        eng.reset();
+        CHECK_EQ(eng.prefill(p), h0);
+      }
+      CHECK(run4() == good);
+      std::printf("      %s: refused, then the unfailed run's ids\n", what);
+    };
+    failed("a step without card 1's list", [&] {
+      eng.drop_next(1);
+      (void)eng.step(good[3], eng.position());
+    });
+    failed("a verify without card 1's list", [&] {
+      eng.drop_next(1);
+      (void)eng.verify_spec_greedy({good[3], good[2], good[1]});
+    });
+    if (eng.has_drafter()) {
+      failed("a draft without card 0's list", [&] {
+        eng.drop_next(0);
+        (void)eng.propose(good[3], 4, 0.f, 0);
+      });
+      failed("a commit without card 1's list", [&] {
+        (void)eng.verify_spec_greedy({good[3], good[2]});
+        eng.drop_next(1);
+        eng.commit_spec(1);
+      });
+    }
+    for (uint32_t r = 0; r < 2; ++r)
+      failed(r == 0 ? "card 0's submit refused" : "card 1's submit refused", [&] {
+        eng.refuse_next(r);
+        (void)eng.step(good[3], eng.position());
+      });
+    failed("a step whose wait ran out, its list still running", [&] {
+      eng.set_timeouts_ms(1, 120000);
+      eng.drop_next(1);
+      (void)eng.step(good[3], eng.position());
+    });
+    failed("a prompt pass whose wait ran out", [&] {
+      eng.reset();
+      eng.set_timeouts_ms(30000, 1);
+      (void)eng.prefill(p_long, nullptr, nullptr, 1024);
+    });
+    // two chunks in flight: between two units (an odd count), after card 0's part of a unit (an even one), and inside
+    // a part, where a kernel binary missing at its first use throws
+    for (const auto& [parts, in_part] : {std::pair<uint32_t, bool>{121, false}, {240, false}, {181, true}}) {
+      failed("a throw inside the prompt walk", [&] {
+        eng.reset();
+        eng.throw_in_walk(parts, in_part);
+        try {
+          (void)eng.prefill(p_long, nullptr, nullptr, 1024);
+        } catch (...) {
+          CHECK(eng.prompt_lists_idle());   // both cards came to rest before the error went on
+          throw;
+        }
+      });
+    }
+    if (two) {
+      // A row step refused before it runs (the failed step before it still running) names no request afterwards: the
+      // next failed step of request 0 takes request 0's state alone, and request 1 goes on.
+      eng.reset();
+      CHECK_EQ(eng.prefill(p), h0);
+      eng.set_timeouts_ms(1, 120000);
+      eng.drop_next(1);
+      CHECK(throws([&] { (void)eng.step(h0, eng.position()); }));
+      const std::vector<runtime::muse::MuseTpEngine::RowRun> rows{{1, {p[i1 + 1]}}};
+      const bool held = throws([&] { (void)eng.verify_rows(rows); });
+      eng.set_timeouts_ms(30000, 120000);
+      if (!held) {   // the row step ran: request 1 back where it stood
+        eng.select_slot(1);
+        eng.reset();
+        for (uint32_t i = 0; i < i1; ++i) CHECK_EQ(eng.step(p[i + 1], i), ref1[i]);
+        eng.select_slot(0);
+      }
+      eng.reset();
+      CHECK_EQ(eng.prefill(p), h0);
+      eng.drop_next(1);
+      CHECK(throws([&] { (void)eng.step(h0, eng.position()); }));
+      CHECK(throws([&] { (void)eng.step(h0, eng.position()); }));   // refused: the failed step was its own
+      eng.select_slot(1);
+      CHECK_EQ(eng.step(p[i1 + 1], i1), ref1[i1]);
+      ++i1;
+      eng.select_slot(0);
+      eng.reset();
+      CHECK_EQ(eng.prefill(p), h0);
+      CHECK(run4() == good);
+      std::printf("      a row step refused before it ran%s: the next failed step took its own request\n",
+                  held ? "" : " (the failed step had ended, the row step ran)");
+      eng.select_slot(1);
+      eng.reset();
+      eng.select_slot(0);
+    }
+    std::printf("  [5] %u failed calls: the request refused until its reset or restore, the other one going on OK\n",
+                n_fail);
+  }
+
+  // 6. A prompt pass stopped by its hook at a snapshot point (a cancelled request), the chunk behind it in flight: the
+  //    other request's ids stay its own, the stopped one is refused until its restore, which needs no reset and then
+  //    gives the uncancelled run's logits and ids. Twice, so a second cancel meets the first's state. With room for
+  //    it the snapshot point is 8192, where the sliding layers' rings wrap.
+  {
+    const uint32_t stop = kMaxLen >= 12288 ? 8192 : 2048;
+    const std::vector<uint32_t> p = make_prompt(bos, stop + 1024);
+    const std::vector<uint32_t> p1 = {bos, 777, 888, 999, 111};
+    std::vector<uint32_t> ref1;
+    if (two) {
+      eng.select_slot(1);
+      eng.reset();
+      for (uint32_t i = 0; i < p1.size(); ++i) ref1.push_back(eng.step(p1[i], i));
+      eng.reset();
+      for (uint32_t i = 0; i < 3; ++i) (void)eng.step(p1[i], i);
+    }
+
+    eng.select_slot(0);
+    eng.reset();
+    const uint32_t id_cold = eng.prefill(p, nullptr, nullptr, /*chunk_rows=*/1024);
+    const std::vector<float> log_cold = eng.logits();
+    const std::vector<uint32_t> gen_cold = eng.generate(4);
+
+    std::vector<uint8_t> snap_state(eng.state_bytes()), snap_kv(eng.kv_bytes(stop));
+    struct Stop {};
+    const std::vector<uint32_t> tail(p.begin() + stop, p.end());
+    for (uint32_t round = 0; round < 2; ++round) {
+      bool stopped = false;
+      try {
+        if (round == 0) {
+          eng.reset();
+          eng.set_block_hook([&](uint32_t end_pos, bool) {
+            if (end_pos != stop) return;
+            eng.save_state(snap_state.data());
+            eng.save_kv(0, stop, snap_kv.data());
+            throw Stop{};
+          });
+          (void)eng.prefill(p, nullptr, nullptr, 1024);
+        } else {   // the restored request's own tail, cancelled at its first snapshot point
+          eng.set_block_hook([&](uint32_t, bool) { throw Stop{}; });
+          (void)eng.prefill(tail, nullptr, nullptr, 512);
+        }
+      } catch (const Stop&) {
+        stopped = true;
+      }
+      CHECK(stopped);
+      eng.set_block_hook(nullptr);
+      CHECK(throws([&] { (void)eng.step(bos, eng.position()); }));
+      if (two && round == 0) {
+        eng.select_slot(1);   // the other request goes on beside the stopped one
+        CHECK_EQ(eng.step(p1[3], 3), ref1[3]);
+        eng.select_slot(0);
+      }
+      eng.load_state(snap_state.data(), stop);
+      eng.load_kv(0, stop, snap_kv.data());
+    }
+    CHECK_EQ(eng.prefill(tail, nullptr, nullptr, 1024), id_cold);
+    CHECK(eng.logits() == log_cold);
+    CHECK(eng.generate(4) == gen_cold);
+    if (two) {
+      eng.select_slot(1);
+      CHECK_EQ(eng.step(p1[4], 4), ref1[4]);
+      eng.reset();
+      eng.select_slot(0);
+    }
+    std::printf("  [6] a prompt pass stopped at %u: restore without a reset == the uncancelled run OK\n", stop);
+  }
+
+  // What each card's engine allocated against the plan: the planner counts every buffer but this engine's residual
+  // taps and the l0 pass's weight copies, which take what the plan leaves.
+  {
+    namespace rm = runtime::muse;
+    // One request without a drafter never verifies in a server, so the plan has no verify scratch; part 2 above does.
+    const size_t plan = rm::sizes(eng.desc(), kMaxLen, pf_w4a8, kSeqs, 2).total() +
+                        (eng.has_drafter() ? rm::muse_dflash_bytes(eng.desc(), kSeqs, 2)
+                         : kSeqs == 1      ? rm::verify_scratch_bytes(eng.desc(), 2)
+                                           : 0);
+    const size_t taps = size_t(eng.desc().layers + 1) * eng.desc().hidden * 2;
+    for (uint32_t r = 0; r < 2; ++r) {
+      const size_t used = eng.device_bytes(r) - eng.weight_copy_bytes(r);
+      std::printf("  card %u: %.1f MB allocated beside %.1f MB of weight copies, %.1f MB planned\n", r,
+                  double(used) / 1e6, double(eng.weight_copy_bytes(r)) / 1e6, double(plan + taps) / 1e6);
+      CHECK(used <= plan + taps + (size_t(1) << 20));
+    }
   }
 
   std::printf("muse_tp_test OK\n");

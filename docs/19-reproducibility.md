@@ -49,14 +49,20 @@ Follow-up turns over an earlier answer hold on every model with `--deterministic
   the int8 linears at every pass width. On the default `--prefill-backend l0` the guarantee holds without the flag.
 - **Inkling 2 Mini deep verify.** Past 16,384 positions, verify rows by default take a faster split attention. The
   flag keeps the row attention there.
-- **Muse Glimmer 1.5 prefix cache hits on `--prefill-backend l0-int8` and answer recomputation.** By default a short
-  chunk (`C <= 320`) runs direct `fractional_q4` bf16 GEMM; `--deterministic` keeps W4A8 at every chunk size so a
-  prefix-cache tail matches a cold run bit for bit (46-52 ms on 19-70 id tails, faster than `l0`'s 73-100 ms).
-  Recomputing a 256-id answer from the prompt's 64-grid snapshot adds ~170 ms on `l0` (~0.61 ms/id) and ~40 ms on
-  `l0-int8` (~0.39 ms/id). On the default `--prefill-backend l0`, prompt hits hold without the flag.
+- **Muse Glimmer 1.5 prefix cache hits on `--prefill-backend l0-int8` and answer recomputation.** By default a
+  chunk of up to 192 rows (384 on two cards) past 4,096 positions reads the global layers' keys in spans cut from
+  the chunk's own length and depth, and a hit restores wherever a snapshot sits, so a hit's tail rounds differently
+  from the same rows of a cold run. The flag keeps the one-pass attention at every chunk and restores on the
+  64-position grid. Recomputing a 256-id answer from the prompt's 64-grid snapshot adds ~170 ms on `l0`
+  (~0.61 ms/id) and ~40 ms on `l0-int8` (~0.39 ms/id). On the default `--prefill-backend l0`, prompt hits hold
+  without the flag: every chunk takes the one-pass attention, whose rows depend on their position alone.
+
+Muse Glimmer 1.5 on two cards is not one card's bits: each card takes the per-token int8 scale of the `o_proj` and
+`down_proj` inputs from its own half of the row. Each mode repeats its own ids.
 
 Everything else in the table holds by default. Qwen3.8-27B under `tp` always takes one kernel form at every row
-count, which costs about 2 % of decode speed.
+count, which costs about 2 % of decode speed. Muse Glimmer 1.5's verify rows compute the one-row step's bits at every list
+size.
 
 ## What changes the ids
 

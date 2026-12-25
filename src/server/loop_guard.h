@@ -45,11 +45,13 @@ struct GuardTags {
   bool starts_thinking = false;
   // The text that ends the reasoning when the server writes it for the model (tokenised with the model's own tokenizer).
   std::string close_text;
+  // The text of every later close in the same request, where it differs (empty: close_text again).
+  std::string close_again;
 };
 
 // The format's markers; `prompt` is the rendered prompt (its ending says whether the output opens in the reasoning,
-// as make_output_parser reads it).
-GuardTags guard_tags(const ChatFormat& format, const std::string& prompt);
+// as make_output_parser reads it). `calls`: the request may call a tool (Muse's close texts depend on it).
+GuardTags guard_tags(const ChatFormat& format, const std::string& prompt, bool calls = false);
 
 // The shortest cycle worth a verdict (an id sequence this long repeated verbatim three times is not chance: a table
 // row or a list marker is shorter) and the longest one looked for. Each pushed id updates one counter per period:

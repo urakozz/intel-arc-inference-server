@@ -17,6 +17,7 @@ import sys
 
 import pytest
 import torch
+import torch.nn.functional as F
 from safetensors.torch import load_file
 
 from tools.oracle import dequant as DQ
@@ -279,3 +280,60 @@ def test_et_dequant(tiny):
     same(w._rows(slice(None)), M.dequant_fq4(*t, 256), "rows")
     x = torch.randn(3, 256).bfloat16()
     same(torch.nn.functional.linear(x, w), M.Ops("qat").linear(x, M.dequant_fq4(*t, 256)), "linear")
+
+
+def test_split_scale_is_a_scale_per_column_range():
+    """split_scale 2: each half of an o_proj / down_proj input row is quantised by its own largest value."""
+    torch.manual_seed(3)
+    x = torch.randn(5, 64) * torch.tensor([1.0] * 32 + [0.01] * 32)
+    w = torch.randn(8, 64).to(torch.bfloat16)
+    whole, halves = M.Ops("qat", "f32"), M.Ops("qat", "f32", split_scale=2)
+    same(halves.linear(x, w), whole.linear(x, w), "an input no card splits")
+    want = torch.cat([c * s for c, s in (M.quant_act_int8(x[:, :32], False), M.quant_act_int8(x[:, 32:], False))], -1)
+    same(halves.linear(x, w, split=True), F.linear(want, w.float()), "two scales a row")
+    assert not torch.equal(halves.linear(x, w, split=True), whole.linear(x, w, split=True))
+
+
+# --------------------------------------------------------------------------------------------
+# the `run` command's file
+
+def test_run_writes_the_golden_layout(tiny, tmp_path, monkeypatch):
+    """`run` on two prompts at once: each file holds what generate() computes for its prompt alone. The bf16 twin,
+    forced with the judge's tokens in passes of 5 rows, keeps only the taps asked for, its rows in the judge's
+    context."""
+    path, _ = tiny
+    prompts = {"a": PROMPT, "b": PROMPT[3:] + [8, 2, 250]}
+    args = ["muse_ref.py", "run", str(path), "--gen", "4", "--mode", "f32"]
+    for k, ids in prompts.items():
+        (tmp_path / f"{k}.ids").write_text(" ".join(map(str, ids)))
+        args += ["--prompt", str(tmp_path / f"{k}.ids"), "--out", str(tmp_path / f"{k}.safetensors")]
+    twin = ["muse_ref.py", "run", str(path), "--gen", "4", "--mode", "bf16", "--taps", "resid", "--chunk", "5",
+            "--prompt", str(tmp_path / "a.ids"), "--out", str(tmp_path / "a16.safetensors"),
+            "--force", str(tmp_path / "a.safetensors")]
+    try:
+        monkeypatch.setattr(sys, "argv", args)
+        M.main()
+        monkeypatch.setattr(sys, "argv", twin)
+        M.main()
+        for k, ids in prompts.items():
+            got = load_file(str(tmp_path / f"{k}.safetensors"))
+            ref = ref_of(path, "qat", "f32")
+            rec = M.Recorder(len(ids))
+            logits, toks = ref.generate(ids, 4, rec)
+            assert got["tokens"].tolist() == toks
+            same(got["logits"], logits, f"{k}: logits")
+            same(got["nll"], M.nll(logits[: len(ids)], ids), f"{k}: nll")
+            assert len(got) == 3 + 1 + 3 * ref.c.num_hidden_layers
+            for name in ("embed", "mixer.L3", "mlp.L4", "resid.L7"):
+                same(got[name], torch.cat(rec.t[name])[: len(ids)], f"{k}: {name}")
+        got = load_file(str(tmp_path / "a16.safetensors"))
+        judge = load_file(str(tmp_path / "a.safetensors"))
+        ref = ref_of(path, "qat", "bf16")
+        rec = M.Recorder(len(PROMPT))
+        logits, _ = ref.generate(PROMPT, 4, rec, force=judge["tokens"].tolist())
+        assert sorted(got) == sorted(["logits", "tokens", "nll"] + [f"resid.L{i}" for i in range(ref.c.num_hidden_layers)])
+        assert torch.equal(got["tokens"], judge["tokens"])
+        same(got["logits"], logits, "the forced twin's logits")
+        same(got["resid.L7"], torch.cat(rec.t["resid.L7"])[: len(PROMPT)], "the forced twin's last residual")
+    finally:
+        M.cpu_bf16.uninstall()

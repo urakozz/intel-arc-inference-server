@@ -1,10 +1,17 @@
 #pragma once
 #include <array>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "l0/context.h"
 #include "l0/memory.h"
+#include "l0/sync_event.h"
 #include "loader/qwen4exp_ple_reader.h"
 #include "model/qwen4exp.h"
 
@@ -44,7 +51,8 @@ class Q4PleStage {
   void begin(uint32_t pos, const uint32_t* toks, uint32_t n);
   void finish();
   // A prompt chunk: positions [pos, pos + C) of the prompt `ids` (ids[0] at position `base`) into `dst`
-  // ([C][16][160]); returns the reader's ticket (collect() it before the chunk's list runs).
+  // ([C][16][160]); returns the reader's ticket. A row the reader's cache holds is copied here, on the calling thread
+  // (about 90 ns a row, 16 rows a position): a prompt's chunks go through Q4PleChunks instead. Reads the history only.
   uint64_t chunk(uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst);
   void collect(uint64_t ticket) { rd_.collect(ticket); }
   // After a prompt of n ids from `base`: the history takes them. load_state / reset: the device's ring as it now holds
@@ -80,6 +88,46 @@ class Q4PleStage {
   std::vector<uint32_t> miss_rows_;
   std::vector<uint8_t> tmp_;
   uint64_t miss_ticket_ = 0;
+};
+
+// A prompt's chunks' PLE rows on two threads of their own, so the cards start on the prompt while its rows are looked up
+// and read: one looks the chunks up in the order they were started (Q4PleStage::chunk), the other waits for each one's
+// reads in that order and signals its event, which the chunk's gather waits for on the device (Q4PleRows::ready). The
+// event is signalled when a read failed too, so no list waits forever: the chunk then runs over what its slot holds, and
+// wait() throws the read's error. Lives inside one prefill call; the destructor waits for everything started.
+class Q4PleChunks {
+ public:
+  Q4PleChunks() = default;
+  ~Q4PleChunks();
+  Q4PleChunks(const Q4PleChunks&) = delete("runs its own threads; pass it by reference");
+  Q4PleChunks& operator=(const Q4PleChunks&) = delete("runs its own threads; pass it by reference");
+  // Q4PleStage::chunk's arguments (`ids` outlives this object), then the event: number `at` of `ev`, reset here - no
+  // list still waits for it. Returns the chunk's number for wait().
+  size_t start(Q4PleStage& stage, uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst,
+               l0::SyncEventPool& ev, uint32_t at);
+  // Until chunk `k`'s event is signalled; throws the error its reads ended with.
+  void wait(size_t k);
+
+ private:
+  struct Job {
+    Q4PleStage* stage;
+    uint32_t base;
+    const uint32_t* ids;
+    uint32_t pos, C;
+    uint8_t* dst;
+    l0::SyncEventPool* ev;
+    uint32_t at;
+    uint64_t ticket = 0;
+    bool looked_up = false, landed = false;
+    std::exception_ptr err{};
+  };
+  void look_up();
+  void land();
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<Job> jobs_;   // a job stays where it is while others are added
+  bool stop_ = false;
+  std::thread look_up_, land_;
 };
 
 }  // namespace runtime::qwen4exp

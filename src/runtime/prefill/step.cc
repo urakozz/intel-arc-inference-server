@@ -209,15 +209,19 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
     const uint32_t w = gdn_call_rows(d, one_card);
     const bool had = backend == PrefillBackend::L0Int8 && gdn_head_had(d);
     const float* sgn = had ? q->signs_f32(uint32_t(yrow)).as<float>() : nullptr;
-    for (const WalkRun& r : runs)
+    std::vector<GdnCall> calls;
+    for (const WalkRun& r : runs) {
+      calls.clear();
       for (uint32_t p = 0; p < r.rows; p += w)
-        gdn_chunk(cx, kc, s, r.pos + p, std::min(w, r.rows - p),
-                  static_cast<const uint8_t*>(s.partials.ptr()) + (r.row0 + p) * zrow, ab + (r.row0 + p) * ab_pitch,
-                  reinterpret_cast<float*>(r.gdn_base + size_t(gdn) * gdn_state_stride),
-                  reinterpret_cast<uint16_t*>(r.ring_base + size_t(gdn) * conv_ring_stride), small.gdn.ptr(),
-                  s.mixer_out.as<uint16_t>() + (r.row0 + p) * yrow, zb, one_card, sgn,
-                  had ? at(q->xq(), (r.row0 + p) * yrow) : nullptr,
-                  had ? q->xs().as<float>() + r.row0 + p : nullptr);
+        calls.push_back({r.pos + p, std::min(w, r.rows - p),
+                         static_cast<const uint8_t*>(s.partials.ptr()) + (r.row0 + p) * zrow,
+                         ab + (r.row0 + p) * ab_pitch, s.mixer_out.as<uint16_t>() + (r.row0 + p) * yrow,
+                         had ? at(q->xq(), (r.row0 + p) * yrow) : nullptr,
+                         had ? q->xs().as<float>() + r.row0 + p : nullptr});
+      gdn_calls(cx, kc, s, calls, reinterpret_cast<float*>(r.gdn_base + size_t(gdn) * gdn_state_stride),
+                reinterpret_cast<uint16_t*>(r.ring_base + size_t(gdn) * conv_ring_stride), small.gdn.ptr(), zb, one_card,
+                sgn);
+    }
     ++gdn;
     pf_linear(cx, kc, s, m, l, LinearId::OutProj, s.mixer_out.as<uint16_t>(), C, backend, q, out, out_bf16, resid, had);
     return;
@@ -847,38 +851,38 @@ size_t l0_gdn_layer_launches(const model::ModelDesc& d, PrefillBackend b, uint32
          gate_up_quant_saved(b) - mixer_quant_saved(b);
 }
 // l0-int8: o_proj without its quantiser where the gate writes its int8 rows (gate_had).
-size_t l0_fa_layer_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C, uint32_t pos, KvCache kv) {
-  return kResNormLaunches + kAttnPrepLaunches + attn_chunk_launches(d, C, PrefillBackend::L0, pos, kv) +
+size_t l0_fa_layer_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C, uint32_t pos, KvCache kv, bool paged) {
+  return kResNormLaunches + kAttnPrepLaunches + attn_chunk_launches(d, C, b, pos, kv, paged) +
          kAttnGateLaunches + kResNormLaunches + slab_launches(d, model::LayerKind::FA, b, C) - (gate_had(d, b) ? 1 : 0) -
          gate_up_quant_saved(b) - mixer_quant_saved(b);
 }
 }  // namespace
 size_t step_chunk_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C, KvCache kv, uint32_t pos,
-                           bool one_card) {
+                           bool one_card, bool paged) {
   // An int8 split read in place widens nothing.
   const size_t widen = kv == KvCache::Int8 && !kv8_split_in_place(d, pos, C) ? d.fa_layers : 0;
   b = dense_mlp_backend(b, C);   // walk_layers' binding (step_tp_unit is not counted here)
   return 1 + d.gdn_layers * l0_gdn_layer_launches(d, b, C, one_card) +
-         d.fa_layers * l0_fa_layer_launches(d, b, C, pos, kv) + widen;
+         d.fa_layers * l0_fa_layer_launches(d, b, C, pos, kv, paged) + widen;
 }
 namespace {
 // the launches a run of a pass appends on its own on one card: every GDN layer's gdn_chunk, every FA layer's prep,
 // attention, gate and (int8) widening - the part of step_chunk_launches at (pos, C) a further run repeats.
-size_t run_launches(const model::ModelDesc& d, PrefillBackend, uint32_t pos, uint32_t C, KvCache kv) {
+size_t run_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t pos, uint32_t C, KvCache kv, bool paged) {
   const size_t widen = kv == KvCache::Int8 && !kv8_split_in_place(d, pos, C) ? 1 : 0;
   const size_t attn =
-      kAttnPrepLaunches + attn_chunk_launches(d, C, PrefillBackend::L0, pos, kv) + kAttnGateLaunches + widen;
+      kAttnPrepLaunches + attn_chunk_launches(d, C, b, pos, kv, paged) + kAttnGateLaunches + widen;
   return d.gdn_layers * gdn_rows_launches(d, true, C) + d.fa_layers * attn;
 }
 }  // namespace
 
 size_t step_pass_launches(const model::ModelDesc& d, PrefillBackend b,
-                          std::span<const std::pair<uint32_t, uint32_t>> runs, KvCache kv) {
+                          std::span<const std::pair<uint32_t, uint32_t>> runs, KvCache kv, bool paged) {
   uint32_t C = 0;
   for (const auto& r : runs) C += r.second;
-  size_t n = step_chunk_launches(d, b, C, kv, runs.front().first) -
-             run_launches(d, b, runs.front().first, C, kv);
-  for (const auto& [pos, rows] : runs) n += run_launches(d, b, pos, rows, kv);
+  size_t n = step_chunk_launches(d, b, C, kv, runs.front().first, true, paged) -
+             run_launches(d, b, runs.front().first, C, kv, paged);
+  for (const auto& [pos, rows] : runs) n += run_launches(d, b, pos, rows, kv, paged);
   return n;
 }
 

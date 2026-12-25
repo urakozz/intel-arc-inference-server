@@ -85,8 +85,11 @@ void set_tool_choice(Request& r, Request::ToolChoice choice, const std::string& 
 Request parse_request(const std::string& body, bool chat);
 // with the model's sampling defaults - what a request that names no temperature / top_p /
 // top_k samples with (b70-serve sets them for every model from its generation_config.json). The two-argument form
-// is this one with Sampling{}.
-Request parse_request(const std::string& body, bool chat, const Sampling& defaults);
+// is this one with Sampling{}. `developer_role`: the model's chat template has a developer role of its own (Muse
+// Glimmer 1.5), so a `developer` message keeps its role; otherwise it becomes a `system` message, the role every
+// other template reads instructions from. That template also has a place for a content's reasoning parts, which
+// reach it as {"type": "reasoning", "text": ...}; for the others a reasoning part without a `text` is left out.
+Request parse_request(const std::string& body, bool chat, const Sampling& defaults, bool developer_role = false);
 // generation_config.json's sampling fields as defaults: do_sample true -> sampled (greedy when it is
 // false or absent, or temperature is 0), temperature / top_p / top_k / repetition_penalty where present, and for a field
 // the file does not name Hugging Face's GenerationConfig default (temperature 1.0, top_k 50, top_p 1.0, penalty 1.0;

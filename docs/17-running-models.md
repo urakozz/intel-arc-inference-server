@@ -23,7 +23,7 @@ variables in [environment-variables.md](environment-variables.md).
 |---|---|---|
 | `<snapshot-or-repo>` | required | a Hugging Face repo id in the local cache, or a snapshot directory; never downloads |
 | `--max-num-seqs N` | `1` | how many requests run at once. They share one KV cache per model copy, and any one may use all of it. The most per model and mode: [Several requests at once](#several-requests-at-once). d1-2B and d1-Omni-2B do not take it: up to 8 waiting sequences share one pass on their own |
-| `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context |
+| `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context; Qwen4-35B-A3B and Muse Glimmer 1.5 pick a shorter one for speed (their sections) |
 | `--parallel auto\|1\|tp\|replica\|replica-tp` | `auto` | `1`: one card. `tp`: every layer split over two cards (needs peer-to-peer between them). `replica`: a model copy per card. `replica-tp` (four cards): two pairs of cards behind one server, each pair `tp`. What `auto` picks per model: [Two and four cards](#two-cards) |
 | `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a drafter guesses tokens and the model checks them all in one pass. `mtp` is the model's own head (Inkling 2 Mini: its DSpark drafter), `dflash` a separate draft model, `auto` the DFlash 2 drafter when it is in the Hugging Face cache and the model's own otherwise; the `spec:` startup line names the one in use. See [Speculative decoding](#speculative-decoding) |
 | `--spec-max K` | the most | the drafter's cap on guesses per step: 1 to 3 with `mtp` (Inkling 2 Mini: 1 to 7); with `dflash` 1 to 7 for DFlash 2 and 1 to 15 for DSpine |
@@ -35,7 +35,7 @@ variables in [environment-variables.md](environment-variables.md).
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
 | `--thinking-key-file F` | off | sign `/v1/messages` thinking blocks with the key in `F` (32 bytes or more), shared by several servers behind one load balancer so a block one signed verifies on another; refused at start when `F` cannot be read. Off, each server makes and keeps its own key; see [Claude Code and other Anthropic API clients](#claude-code-and-other-anthropic-api-clients) |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
-| `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
+| `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers. `-1`: no cap, `0`: no reasoning. A request's own `reasoning_budget_tokens`, `thinking_budget_tokens` or `thinking_token_budget` (vLLM's field) wins; `-1` there means the flag's value |
 | `--override-generation-config JSON` | none | vLLM's flag: sampling defaults over the model's `generation_config.json`, e.g. `'{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'`; also `min_p`, `repetition_penalty`, `frequency_penalty`, each checked as a request's field. A temperature above 0 samples, `0` is greedy. A request's own fields win. A `top_k` above 64, or a penalty that raises scores, reads each token's whole vocabulary row back, which slows decode. Its `presence_penalty` replaces the built-in one; `0` turns it off ([sampling defaults](#connecting-a-client)) |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--served-model-name NAME` | none | the name `/v1/models` lists the model under (vLLM's flag); without it the model's own - the repo id, or the snapshot directory's name |
@@ -47,12 +47,12 @@ variables in [environment-variables.md](environment-variables.md).
 | `--api-key KEY` | off | every request must send this key: `Authorization: Bearer KEY`, or on `/v1/messages` also `x-api-key: KEY`. A request with a wrong key or none is refused with 401. `GET /health`, `/ready` and `/metrics` are never checked. Without the flag, `B70_API_KEY` from the environment when it is set; see [API key](#api-key) |
 | `--api-keys FILE` | off | named keys, one a line with its sha256 and optional `max_concurrent=N` and `tokens_per_minute=N`, read again when the file changes. Every request must send one of them, `/metrics` too; a key past a limit gets 429. The name shows on the request log, the metrics and the traces. Not with `--api-key`. Without the flag, `B70_API_KEYS_FILE`; see [Per-user API keys](#per-user-api-keys) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
-| `--session-lookup` | off | draft repeats from earlier recordings (`--session-record`) and from tracked files, wherever the drafter supports prompt lookup. `b70-lookup <model> add-tree DIR` names a directory of files; it is built from source with the engine. The server builds and refreshes the store while idle |
+| `--session-lookup` | off | draft repeats from earlier recordings (`--session-record`) and from tracked files, wherever the drafter supports prompt lookup. The server builds and refreshes the store while idle. `b70-lookup <model> add-tree DIR` names a directory of files and `drop-tree DIR` drops it, `status` (the default) shows the store, `rebuild` builds it at once and `forget` deletes the recordings, the named directories and the store (with the server stopped); the tool is built from source with the engine |
 | `--layers N` | - | development mode, Qwen3.8-Flash-Next on `tp`: load its first N layers only |
-| `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
+| `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
 | `--weights-cache DIR` | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B: keep the repacked weights in `DIR`, so a later load of the same checkpoint and layout reads them instead of repacking every layer. Qwen3.8-Flash-Next takes 52.5 GB there, and its load on a PCIe 3.0 NVMe 42 s instead of 70 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes 400 MB/s). Each checkpoint has its own entry, and an engine version with another layout replaces it |
 | `--vision off\|on\|P` | `off` | image input: the model's vision tower on card 0 (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini has its own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
-| `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). The tower's scratch on card 0 grows with it |
+| `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). Muse Glimmer 1.5 scales to at most 4,096 tokens of 28 x 28 pixels, fewer under a smaller value (N / 784). The tower's scratch on card 0 grows with it |
 | `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `min_pixels`; a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`. Inkling 2 Mini's processor never rescales, so it refuses the flag |
 | `--limit-mm-per-prompt JSON` | `{"image": 64}` | vLLM's flag: the most images one request may hold, `'{"image": N}'` (images are the only kind this server reads; another kind is taken at 0, e.g. `'{"image": 4, "video": 0}'`, and refused above it). A request of more is refused (400) before any of its images is read. A request's images are also limited to 400 MP together and 30 s of decoding. See [images](#images) |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram` and decode past 32k about 5 % slower). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
@@ -181,13 +181,30 @@ token.
 **Tools.** A chat request without tools gets any tool-call text the model writes back as content, with `finish_reason`
 `stop`, as in vLLM. Every chat model's tool calls come back as OpenAI tool calls, and reasoning as `reasoning_content`.
 Complete calls that end a reasoning the model never closed are tool calls too, and the server's log names the request.
+The models that write a call's values as bare text (Qwen3.8, Qwen3.8-Flash-Next, Qwen4, Muse Glimmer 1.5) get them typed
+by the tool's schema: its `type`, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, a `$ref` into the schema and `nullable`;
+where these contradict each other, `type` decides. Where the schema allows a string only, the value is the text as
+written, so a file body that happens to be JSON stays text. Where it allows a string or null, as an `Optional[str]`
+parameter does, `null` is null and everything else is the text. Where it allows a string beside other types, or does not
+type the parameter, the value is read as JSON when the text is one whole JSON value of an allowed type, and is the text
+otherwise. Where it allows no string, the value is read as JSON, with `True` and `False` accepted for a boolean.
+Python's `None` is null wherever the schema allows null and does not list that text. Beside `integer` without `number`,
+a text with a fraction or an exponent stays the text, so a version such as `1.10` keeps its zero. A strict tool's
+grammar follows the same reading: a parameter that is text is written as raw text, any other as a JSON literal. The raw
+text holds the values the schema lists (`enum`, `const`), or is bounded by the string's `minLength` and `maxLength`,
+counted in characters, up to 1,024 of them. A larger limit is not enforced on raw text, nor is one that would take the
+request's grammar past 100,000 rules (a limit of 1,024 takes about 14,500, once for all of a tool's parameters with the
+same limits); the server's log names such a parameter. `null` can be written wherever the schema allows it. A parameter
+written twice holds its last value. The models whose calls are JSON (Inkling 2 Mini, Kolibri-1) return the values they
+wrote; one that is no string where the schema allows a string only is returned as its JSON text, and a null stays null
+where the schema allows null.
 
 **Startup and status.** The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model
 loads and 200 `{"status":"ok","model":"<id>"}` once requests are served; until then every other route but `GET /version`
-answers 503. `GET /v1/status` gives the requests running and waiting and the KV page pool (`kv_pool`: its `pages`, those
-`free`, those `borrowed` from the experts' memory, the `ceiling` it may grow to and the `page_positions` a page holds;
-zeros without a pool). Once the server listens it asks GitHub for the latest release in the background and prints one
-line when a newer one is out; offline it prints nothing.
+answers 503. `GET /version` answers `{"version": "<version>"}`. `GET /v1/status` gives the requests running and waiting
+and the KV page pool (`kv_pool`: its `pages`, those `free`, those `borrowed` from the experts' memory, the `ceiling` it
+may grow to and the `page_positions` a page holds; zeros without a pool). Once the server listens it asks GitHub for the
+latest release in the background and prints one line when a newer one is out; offline it prints nothing.
 
 **Stopping.** A request stops when its client hangs up, at its next decode step or at the next chunk end of its prompt
 pass; the chunk is stored in the prefix cache, so a retry of the same prompt resumes there. Ctrl-C or `SIGTERM` stops
@@ -305,6 +322,18 @@ one from another server, another model or a hosted Claude session, is left out o
 `"thinking": {"display": "omitted"}` the reply carries the signature without the text, and the server restores the
 text itself. Whether earlier turns keep their reasoning is the chat template's choice, as for OpenAI clients.
 
+A reply's content blocks come in the order the model wrote them, streamed or not. A model that reasons again after
+its first text (Muse Glimmer 1.5 between its messages, Inkling 2 Mini between its blocks) returns one thinking block
+for each stretch of reasoning, each signed over its own tokens, so each comes back as itself.
+
+An assistant turn sent back becomes what the model's chat template can write. Muse Glimmer 1.5's template writes a
+turn as a row of messages, so every block stays where the model wrote it: reasoning, text, a call, more text, the
+next call. The other templates hold one reasoning, one text and one list of calls a turn, so there the turn's
+thinking blocks are joined, its text blocks are joined, and the text is read before the calls. A `tool_result` with
+`is_error` has `Error: ` written before its text, since no template has a flag for it. An empty text block adds
+nothing. A block type the server cannot render (`document`, `server_tool_use`, `search_result` and the like) and a
+last message from the assistant are refused with a 400 that names them.
+
 The key and the token ids of the signed blocks live in the server's state: `thinking` in the `--prefix-cache-disk`
 directory when there is one, else `${XDG_STATE_HOME:-~/.local/state}/b70/thinking` (at most 256 MiB of ids, the
 oldest dropped first). After the ids of a block are dropped, the block still comes back from its text as long as the
@@ -341,7 +370,13 @@ its properties. A strict schema that uses anything else that constrains a value 
 `maximum`, `multipleOf`, `oneOf`, `not`, `uniqueItems`, ...) is refused with a 400 that names the keyword and where it
 is; a schema that is not strict is enforced without it. Whitespace between JSON tokens is a space or a newline with
 up to 40 characters of indent, and numbers have at most 20 digits before and after the point, so a model cannot loop
-inside the JSON on blanks or digits. A reply cut by `max_tokens` or a stop string is cut JSON. On Inkling 2 Mini a
+inside the JSON on blanks or digits. A schema that refers to itself needs a way out: one for which no value can ever
+be finished (a `$ref` to itself, references that only lead back to each other, an array or object that must hold
+itself) is refused with a 400, strict or not, and so is a schema nested more than 512 schemas deep (what a
+`$ref` points at counts as inside the schema that names it), one with more than 64,512 entries in an `enum`, an
+`anyOf` or `properties`, and one whose grammar would pass 250,000 rules or 2,000,000 elements (a bounded string or
+array takes one for each character or item of its bounds; the strings of a schema with the same bounds share theirs).
+A request body, and a tool call's arguments in it, may nest JSON 256 levels deep. A reply cut by `max_tokens` or a stop string is cut JSON. On Inkling 2 Mini a
 `response_format` is refused and a strict tool's arguments are not checked: its answers and calls are blocks the
 grammar does not cover.
 
@@ -458,8 +493,8 @@ sessions and leave it off for benchmarks.
 
 ### Images
 
-Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and [Inkling 2 Mini](#images-inkling-2-mini) read images in chat requests
-with their own vision tower. Image input is off by default, so a plain start keeps its whole context. `--vision on` loads
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, [Inkling 2 Mini](#images-inkling-2-mini) and
+[Muse Glimmer 1.5](#muse-glimmer-15) read images in chat requests with their own vision tower. Image input is off by default, so a plain start keeps its whole context. `--vision on` loads
 the checkpoint's tower on card 0; `--vision P` loads the tower of another checkpoint, for one that ships without its own:
 `--vision Qwen/Qwen3.8-27B`
 
@@ -479,7 +514,9 @@ decode. Animated WebP, TIFF, AVIF, video and audio are refused by name. WebP nee
 - **What the model sees.** The image is preprocessed as the model's transformers image processor does. Its size is
   rounded to multiples of 32 between 65,536 pixels and `--vision-max-pixels`, and each 32 x 32 square is one token of the
   prompt: a 1,920 x 1,080 page is about 2,000 tokens. `--vision-min-pixels N` scales a smaller picture up to N pixels,
-  which helps with small text.
+  which helps with small text. Muse Glimmer 1.5's processor has its own rule: a token is 28 x 28 pixels, the picture
+  is scaled to the grid of tokens nearest its shape with no smallest size and at most 4,096 tokens, and a
+  1,920 x 1,080 page is 2,691 tokens. A picture too long and thin for any such grid (200,000 x 1) is refused with a 400.
 - **Limits.** A request is refused with a 400, before any of its images is decoded, when it holds more than
   `--limit-mm-per-prompt` images (64 by default), more than 400 megapixels together, an image of more than 100 megapixels,
   a JPEG of more than 100 scans, or more image tokens than the context has room for. A request may spend 30 s decoding
@@ -490,7 +527,8 @@ decode. Animated WebP, TIFF, AVIF, video and audio are refused by name. WebP nee
   smaller `--vision-max-pixels` shrinks it. The plan sets it aside before the context is sized, so `--max-len auto` gives
   a shorter context on Qwen3.8-27B. An explicit `--max-len` that does not fit beside it is refused with the tower's share named.
 - **Repeats.** A chat client sends the whole history every turn. The server keeps the features of the images it has seen
-  (512 MB), so an earlier image is neither decoded nor encoded again. The prefix cache restores past an image only when
+  (512 MB; 60 pages of 1,920 x 1,080, 2.1 GB of host memory, on Muse Glimmer 1.5, whose rows are wider), so an
+  earlier image is neither decoded nor encoded again. The prefix cache restores past an image only when
   the image is the same one, keyed by its sha256.
 - **Checking a server.** `tools/bench/vision_check.py --url http://localhost:8000` draws its own images, sends them and
   checks the answers and each request's image token count.
@@ -983,34 +1021,69 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
 ```
 
 - **Context and memory:** 14.36 GB of text weights, 327.2 MB of fixed sliding-window rings, and 4,160 B/pos of 4-bit
-  global K/V fit the full trained 1,048,576-token context (`--max-len auto`) on a single 32 GB card (~21.1 GB total
-  including scratch; ~23.1 GB with the DFlash 2 drafter attached).
+  global K/V fit the full trained 1,048,576-token context on a single 32 GB card (~21.1 GB total including scratch;
+  ~23.1 GB with the DFlash 2 drafter attached). With `--prefill-backend l0` every further position takes room from the
+  bf16 weight copies the prompt pass keeps in each card's spare VRAM. `--max-len auto` takes the longest of 65,536,
+  131,072 and 262,144 that fits and keeps the prompt pass within 1 % of its speed at 65,536: 262,144 for one request;
+  with `--max-num-seqs 8`, for each request, 131,072 on one card and 65,536 on two. `--prefill-backend l0-int8` keeps no
+  copies: there it is the longest that fits, up to the trained 1,048,576. A longer context is an explicit `--max-len`
 - **Speculative decoding (DFlash 2):** `--spec auto` (default in `b70-serve`) attaches
-  `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (~1.96 GB on card 0, `K <= 15`) when cached, or pass
-  `--spec dflash` (with optional `--draft-model` and `--spec-max 1..15`) or `--spec off` to decode plain. Because
-  `muse_sm_fq4` is bitwise row-independent across `M = 1, 2, 4, 8, 16`, `--spec dflash` matches `--spec off` bit for
-  bit on both greedy and seeded sampled requests, and greedy verify runs argmax on the GPU (reading back only the 256 B
-  control block). Plain single-card decode runs at 37.65 t/s (depth 64, 87.2% MBU) / 36.56 t/s (depth 4096); with
-  DFlash 2 (`AdaptiveK`, verify 27.4 / 28.4 / 31.9 ms at `M = 4 / 8 / 16`, draft 5.4-5.5 ms), single-card throughput
-  reaches ~56 t/s on prose (1.5x) and ~195 t/s on code completions (5.2x).
-- **Prefill backends:** `--prefill-backend l0` (default) uses `muse_pf_gemm_fq4` for short chunks (`C <= 320`) and
-  exact `muse_dequant + pf_gemm_T0_B16_RG8` (with bf16 weight caching in spare VRAM) for longer chunks (~1,954 t/s at
-  4k, ~1,720 t/s at 32k). `--prefill-backend l0-int8` uses native group-256 W4A8 XMX DPAS (`muse_pf_gemm_w4a8`) with
-  fused int8 activation prep (~3,858 t/s at 4k, ~3,309 t/s at 32k). Add `--deterministic` with `l0-int8` to keep W4A8
-  at short chunks (`C <= 320`) so prefix-cache tail chunks match cold runs bit for bit.
-- **Prefix cache:** enabled by default (`--prefix-cache-gb auto`): snapshots hold the 39 sliding layers' last 2,047
-  rows (81.75 MB), the DFlash 2 drafter's 2,048-slot ring when attached (10.5 MB, keyed separately by `drafter_key()`),
-  and 4,160 B/pos of global 4-bit K/V on the 64-position restore grid and 2,048-position block grid.
-- **Chat, reasoning and tool calls:** `server::ChatFormat::muse()` renders `chat_template.jinja` (with
-  `reasoning_effort` in `{low, medium, high, xhigh}`), parses `to=self` reasoning channels and `<atem:function_calls>`
-  tool calls, and stops on EOS ids `200001` (`<|end_of_text|>`) and `200008` (`<|eot|>`).
-- **Vision:** `--vision on` loads the 50-layer quantized vision tower (~2.12 GB on card 0) and accepts image parts on
-  the `/v1/chat/completions` route. Without `--vision on`, image parts are refused with a clear message; video parts
-  are always refused.
+  `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (~1.96 GB on one card; on two cards each holds its half of the drafter's layers; `K <= 15`) when cached, or pass
+  `--spec dflash` (with optional `--draft-model` and `--spec-max 1..15`) or `--spec off` to decode plain. The answers
+  carry the same ids with and without drafts, greedy and seeded. With more than 6 requests writing at once on one card,
+  or 5 on two, the answers are written without drafts, which is faster there. Without the drafter one card writes
+  36.1 t/s at 4k and 35.5 t/s at 32k, two cards 61.9 and 60.6 t/s.
+- **Prompt pass:** `--prefill-backend l0` (default) reads a prompt at 1,893 t/s (4k) and 1,802 t/s (32k), two cards at
+  3,491 and 3,562 t/s. `--prefill-backend l0-int8` reads it at 3,558 and 2,911 t/s, two cards at 5,705 and 5,095 t/s.
+  Add `--deterministic` with `l0-int8` so that a prefix cache hit gives a cold run's ids
+  ([19-reproducibility.md](19-reproducibility.md)).
+- **Prefix cache:** enabled by default (`--prefix-cache-gb auto`): a snapshot takes 81.75 MB (92 MB
+  with the drafter), and the cached context 4,160 bytes a position.
+- **Chat and reasoning:** the server writes the prompt as the checkpoint's `chat_template.jinja` does and stops at
+  `<|eot|>` or `<|end_of_text|>`. `reasoning_effort` is `low`, `medium`, `high` or `xhigh` (the default), in the
+  request or in `chat_template_kwargs`. The model answers in messages, each to a recipient: its reasoning (returned as
+  `reasoning_content`), a commentary and the answer (both `content`), or a tool. The template has no switch that turns
+  the reasoning off. `enable_thinking` false does two things: the prompt states the effort `low` unless the request
+  names one, and without tools the server opens the answer's message itself and the prompt does not offer the model
+  its private reasoning channel. With tools it leaves the recipient to the model, so that a call can come first, and
+  a message's header may then name only a tool of the request, a commentary or the answer; nothing is refused
+  anywhere else. A reasoning budget (`reasoning_budget_tokens`, or `thinking.budget_tokens` on the Messages API) ends
+  the reasoning the same way: a call or the answer follows. A greedy request (`temperature` 0) that carries such a
+  rule takes its tokens on the host
+- **Tool calls:** on `/v1/chat/completions` and `/v1/messages`, streamed or not. The model writes one call a message,
+  and several messages for several calls; each comes back as a call of its own with its own id. A call's values are
+  typed by the tool's JSON schema: a string is passed as written, anything else is read as JSON. The format's markers
+  are read as tokens, never as text, so a value may spell out `<|eot|>` or a whole rendered turn, and it may quote
+  call markup whose tags are balanced (a parameter, a whole call): it stays that value. A parameter the tool's
+  schema does not name comes back as a parameter of the call, and of one written twice the last value. A call's
+  message that the token limit cuts returns no call and no text (`finish_reason` `length`); a message to a tool that
+  does not read as calls to its end is returned as content, never as a call. `strict` on a tool is accepted and not
+  enforced. The server's default presence penalty does not act inside a call
+- **Sessions and the prefix cache:** a follow-up request's prompt begins with the tokens of the turn before it, so the
+  prefix cache continues from there, when the client sends that turn back whole: its `reasoning_content`, its content
+  and its calls. It parts earlier in these cases: the client leaves the reasoning out (at the turn's start); a turn
+  held two content messages, such as a commentary and the answer with no call between them (they come back as one
+  content, parted by an empty line); an object or array argument was written with other spacing than `{"a": 1, "b":
+  [1, 2]}` (inside that value); two calls were written in one message (the template writes one a message); a text
+  contains `<|`, `<image>` or `<video>` (the template writes `< |`, `< image>`, `< video>`). The system turn holds the
+  current date, so every prefix parts at local midnight: on `/v1/chat/completions` `chat_template_kwargs.current_date`
+  (`YYYY-MM-DD`) pins it; `/v1/messages` takes no `chat_template_kwargs`
+- **Vision:** `--vision on` loads the 50-layer quantized vision tower (2.08 GB on card 0) and accepts image parts on
+  the `/v1/chat/completions` and `/v1/messages` routes, as [Images](#images) describes: 28 x 28 pixels a token, at
+  most 4,096 tokens an image, 2,691 for a 1,920 x 1,080 page. Without `--vision on`, image parts are refused with a
+  clear message; video parts are always refused.
 - **Two cards and several requests:** `--parallel tp` splits every layer over two cards, and `--parallel auto` takes
   it when the asked context does not fit one card. `--max-num-seqs` serves up to 8 requests at once, on one card or
-  on two.
-- **Tool choice and structured output:** `tool_choice` `none`, `required` and a named tool are served; `required`
-  opens a message and the model names its recipient. `response_format` is refused with a 400.
+  on two. On two cards the inputs of `o_proj` and `down_proj` take their per-token int8 scale from each card's half of
+  the row (16 of the 32 heads, 9,984 of the 19,968 SwiGLU values), where one card takes it from the whole row, so `tp`
+  answers are not one card's bit for bit.
+- **Tool choice and structured output:** `tool_choice` `auto`, `none`, `required` and a named tool are served. For a
+  named tool the server writes the call's header and the model its parameters; `required` with one tool is that tool
+  named. Under `required` with several tools the model, until it has sent a message to a tool, can neither end its
+  turn nor address the user: a message's header names a tool of the request, the reasoning or a commentary, written
+  as the template writes it, and nothing else. That does not make a call certain: a message to a tool that does not
+  read as a call is returned as content, and the token limit can end the turn first. Under `none` the answer's
+  message is opened with `enable_thinking` false, and a message the model still sends to a tool is returned as
+  content. `response_format` is refused with a 400.
 - **Refused flags:** `--parallel replica` / `replica-tp`, `--max-num-seqs` above 8, `--spec mtp` / `lookup`,
   `--kv-cache`, `--layers`, `--host-experts`, `--vision-min-pixels` and `--vision-sidecar` are refused by name.

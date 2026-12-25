@@ -15,14 +15,14 @@ Each release has three tarballs, one per GPU type the kernels are compiled for:
 A card refuses the other type's kernels at start, and the message names the right tarball.
 
 ```sh
-tar -xzf intel-inference-server-1.13.0-linux-x86_64.tar.gz
-cd intel-inference-server-1.13.0
+tar -xzf intel-inference-server-1.14.0-linux-x86_64.tar.gz
+cd intel-inference-server-1.14.0
 ```
 
 ## What is inside
 
 ```
-intel-inference-server-1.13.0/
+intel-inference-server-1.14.0/
 ├── bin/
 │   ├── b70-serve     # the server, port 8000 by default
 │   ├── b70-decode    # greedy decoding from token ids, benchmarks and profiles
@@ -42,7 +42,7 @@ intel-inference-server-1.13.0/
 
 | Component | Version |
 |---|---|
-| Linux kernel with the `xe` driver | 7.4 or newer for two or more cards |
+| Linux kernel with the `xe` driver | 7.4 or newer for two or more cards, 7.5 or newer for the D270 |
 | Intel compute runtime (`libze-intel-gpu1`) | 26.44.40734 or newer; tested with 26.44.40734.11, IGC 2.43.10 and gmmlib 22.10.2 |
 | Level Zero loader (`libze1`) | tested with 1.34.0 |
 | glibc | 2.43 or newer |
@@ -67,7 +67,7 @@ requirements are in `docs/01-hardware.md` and `docs/guc-firmware.md` of the
 The engine never downloads a model. Put it in the Hugging Face cache first, then start the server:
 
 ```sh
-hf download urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
+hf download urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --exclude "*-of-00004.safetensors"
 ./bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
 ```
 

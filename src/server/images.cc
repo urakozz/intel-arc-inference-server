@@ -135,7 +135,7 @@ VisionIface::Image VisionIface::encode(const std::string& url, const Probe& prob
   if (!held) {
     kept_.emplace_front(probe.key, im);
     bytes_ += im.features->size() * 2;
-    while (bytes_ > kKeptBytes && kept_.size() > 1) {
+    while (bytes_ > kept_limit_ && kept_.size() > 1) {
       bytes_ -= kept_.back().second.features->size() * 2;
       kept_.pop_back();
     }

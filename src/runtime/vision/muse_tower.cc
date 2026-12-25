@@ -181,8 +181,24 @@ MuseDesc muse_vision_desc(const std::string& snapshot_dir) {
   if (const auto* tc = cfg.find("text_config"); tc && tc->is_object()) {
     expect_num(*tc, "hidden_size", built.text_hidden);
   }
+  // What the kernels hold as constants: the layer norm's eps (vis_ln_1536 is built with it), the exact GELU of the
+  // blocks and of the adapter, and the rotary form.
+  if (const auto* eps = vc->find("layer_norm_eps"); eps && (!eps->is_number() || float(eps->num()) != built.eps))
+    throw std::runtime_error(path + ": vision_config.layer_norm_eps is " +
+                             (eps->is_number() ? std::to_string(eps->num()) : "not a number") +
+                             ", the Muse vision kernels are built for 1e-5");
+  auto expect_str = [&](const common::json::Value& obj, const char* key, const char* name, const char* want) {
+    const auto* v = obj.find(key);
+    if (!v) return;
+    if (!v->is_string() || v->str() != want)
+      throw std::runtime_error(path + ": " + name + " is " + (v->is_string() ? "\"" + v->str() + "\"" : "not a string") +
+                               ", the Muse vision kernels are built for \"" + want + "\"");
+  };
+  expect_str(*vc, "hidden_act", "vision_config.hidden_act", "gelu");
+  expect_str(cfg, "projector_hidden_act", "projector_hidden_act", "gelu");
+  if (const auto* rp = vc->find("rope_parameters"); rp && rp->is_object())
+    expect_str(*rp, "rope_type", "vision_config.rope_parameters.rope_type", "default");
   MuseDesc d = built;
-  if (const auto* eps = vc->find("layer_norm_eps"); eps && eps->is_number()) d.eps = float(eps->num());
   if (const auto* tc = cfg.find("text_config"); tc && tc->is_object()) {
     if (const auto* r = tc->find("rms_norm_eps"); r && r->is_number()) d.text_rms_eps = float(r->num());
   }
@@ -220,6 +236,26 @@ bool has_muse_vision(const std::string& snapshot_dir) {
   return set.tensors().count("model.vision_tower.patch_embedder.patch_embedding.weight") != 0;
 }
 
+void check_muse_vision_layout(const std::string& snapshot_dir) {
+  const std::string dir = with_slash(snapshot_dir);
+  const std::function<bool(const std::string&)> skip = [](const std::string& n) { return !is_muse_vision_tensor(n); };
+  const loader::SafetensorsSet set(dir, skip);
+  const MuseDesc d;
+  const std::string block = "model.vision_tower.layers.0.";
+  const auto expect = [&](const std::string& name, const char* dtype, std::vector<uint64_t> shape) {
+    const auto it = set.tensors().find(block + name);
+    if (it == set.tensors().end() || it->second.dtype != dtype || it->second.shape != shape)
+      throw std::runtime_error(dir + ": " + block + name + " is " +
+                               (it == set.tensors().end() ? "missing" : "stored as " + it->second.dtype) +
+                               "; the vision tower loads the INT4 release's packed linears (4-bit affine and int8 "
+                               "symmetric in groups of 32)");
+  };
+  expect("attn.q_proj.weight_packed", "U8", {d.hidden, d.hidden / 2});
+  expect("attn.v_proj.weight", "I8", {d.hidden, d.hidden});
+  expect("mlp.fc1.weight_packed", "U8", {d.mlp, d.hidden / 2});
+  expect("mlp.fc2.weight", "I8", {d.hidden, d.mlp});
+}
+
 size_t weight_bytes(const MuseDesc& d) { return weight_layout(d).total; }
 size_t scratch_bytes(const MuseDesc& d, uint32_t max_patches) { return scratch_layout(d, max_patches).total; }
 
@@ -239,6 +275,7 @@ struct MuseTower::Device {
   l0::Mem w, sc;
   l0::CmdList io;
   std::vector<uint16_t> stage;
+  MuseTower::Stages* stages = nullptr;
 
   uint8_t* wb(size_t off) const { return static_cast<uint8_t*>(w.ptr()) + off; }
   uint16_t* wt(size_t off) const { return reinterpret_cast<uint16_t*>(wb(off)); }
@@ -422,6 +459,19 @@ struct MuseTower::Device {
       pos_wh[size_t(p) * 2 + 1] = (orig / grid_w) + 1;
     }
 
+    // a stage's rows off the card; `window`: they are in window order, kept in raster order
+    const auto keep = [&](std::vector<uint16_t>& to, const uint16_t* from, size_t rows, size_t width, bool window) {
+      std::vector<uint16_t> v(rows * width);
+      cx.wait();
+      io.copy(v.data(), from, v.size() * 2);
+      if (!window) {
+        to = std::move(v);
+        return;
+      }
+      to.resize(v.size());
+      for (size_t p = 0; p < rows; ++p) std::memcpy(&to[size_t(win_idx[p]) * width], &v[p * width], width * 2);
+    };
+
     cx.wait();
     io.copy(sb(sl.interp_idx), interp_idx.data(), interp_idx.size() * 4);
     io.copy(sb(sl.interp_wt), interp_wt.data(), interp_wt.size() * 4);
@@ -448,6 +498,7 @@ struct MuseTower::Device {
 
     // 3. ln_pre (x -> xn) then gather into window order (xn -> x).
     norm(x, xn, wl.ln_pre_w, wl.ln_pre_b, n);
+    if (stages) keep(stages->embed, xn, n, H, false);
     cx.launch(kc("vis_muse", "muse_vis_gather"), n, 1, 1, {PtrArg(xn), PtrArg(sb(sl.win_idx)), PtrArg(x)});
 
     // 4. 50 Vision Encoder layers in window order.
@@ -513,6 +564,10 @@ struct MuseTower::Device {
           epi(kv::Epi::Resid, r, H, wt(b.fc2b), x + size_t(r0) * H, H, H);
         }
       }
+      if (stages && l == 0) keep(stages->block0, x, n, H, true);
+      for (uint32_t i = 0; stages && i < 4; ++i)
+        if (l == MuseTower::Stages::kMid[i]) keep(stages->mid[i], x, n, H, true);
+      if (stages && l + 1 == d.depth) keep(stages->last, x, n, H, true);
     }
 
     // 5. Reverse window gather (x -> xn), ln_post (xn -> qkv), pixel_shuffle (qkv -> x, which is sized for
@@ -521,6 +576,7 @@ struct MuseTower::Device {
     norm(xn, qkv, wl.ln_post_w, wl.ln_post_b, n);
     const uint32_t tokens = n / (d.merge * d.merge);
     cx.launch(kc("vis_muse", "muse_vis_pixel_shuffle"), tokens, 1, 1, {PtrArg(qkv), PtrArg(x), arg_val(grid_w)});
+    if (stages) keep(stages->tower, x, tokens, s.mw, false);
 
     // 6. vision_adapter (fc1 + GELU -> fc2 + GELU) -> vision_projection -> perception_emb_norm (RMSNorm eps 1e-5).
     for (uint32_t m0 = 0; m0 < tokens; m0 += ch) {
@@ -548,6 +604,8 @@ MuseTower::MuseTower(l0::Context& ctx, const std::string& snapshot_dir, const Mu
 }
 
 MuseTower::~MuseTower() = default;
+
+void MuseTower::capture(Stages* stages) { dev_->stages = stages; }
 
 void MuseTower::encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w,
                              uint16_t* out) {

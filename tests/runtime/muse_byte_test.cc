@@ -1,5 +1,6 @@
 // Byte-exact engine tests for Muse Glimmer 1.5 (runtime::muse::MuseEngine):
 //   muse_byte_test <snapshot> [load|replay|prefill|consistency|snapshot|all] [--w4a8]
+//   muse_byte_test <snapshot> hits [--w4a8] [--tp] [--seqs N]
 //
 // Compares internal engine paths that must give identical bytes (zero tolerances):
 //   load         reads repacked codes, scales and offsets back off GPU VRAM for layers 0 and L-1, lm_head and
@@ -13,6 +14,14 @@
 //                logits row byte for byte;
 //   snapshot     snapshots sliding rings + global KV at pos 2,112 (past the 2,048 window), resets + poisons scratch,
 //                restores, prefills the remaining 288 ids and generates 8 ids: byte for byte equal to a straight run.
+//   hits         a prefix cache hit against a cold run, as a server with the prefix cache reads prompts (chunks cut at
+//                the blocks and the restore grid): an earlier prompt's snapshot at its grid point or block end is
+//                restored and the rest of a longer prompt read, at cut points around 4,096 and 8,192 positions whose
+//                tails start with chunks of 64 to 320 rows that a cold run reads inside longer ones. The first id,
+//                the logits, every persistent buffer and 8 more ids byte for byte. Its own engine (max_len 12,288):
+//                `l0`, or with --w4a8 `l0-int8` under --deterministic (what the pass promises hits for); --tp both
+//                cards (exit 77 without two). --seqs 2 (`--max-num-seqs`): the hit is restored into the second
+//                request's place while the first holds the cold run. The model has one KV form.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +41,7 @@
 #include "loader/safetensors.h"
 #include "model/muse15.h"
 #include "runtime/muse/muse_engine.h"
+#include "runtime/muse/muse_tp_engine.h"
 
 namespace {
 
@@ -275,11 +285,119 @@ void test_snapshot_restore(runtime::muse::MuseEngine& eng) {
               restored_st.size());
 }
 
+// A prefix cache hit at `cut` against a cold run of the same prompt, both read as a server with the prefix cache
+// reads them (a hook set: chunks end at blocks and at the prompt's grid point).
+// The request's state as a snapshot holds it, and `n` more ids by the plain step (both work in any request's place).
+template <class Engine>
+std::vector<uint8_t> request_state(Engine& eng) {
+  std::vector<uint8_t> st(eng.state_bytes() + eng.kv_bytes(eng.position()));
+  eng.save_state(st.data());
+  eng.save_kv(0, eng.position(), st.data() + eng.state_bytes());
+  return st;
+}
+template <class Engine>
+std::vector<uint32_t> more_ids(Engine& eng, uint32_t first, uint32_t n) {
+  std::vector<uint32_t> out;
+  for (uint32_t id = first; out.size() < n;) out.push_back(id = eng.step(id, eng.position()));
+  return out;
+}
+
+// `hit_slot`: the request's place the hit is restored into (the cold run and the earlier prompt use place 0).
+template <class Engine>
+void test_cache_hits(Engine& eng, uint32_t hit_slot) {
+  struct Case {
+    uint32_t cut, end;
+  };
+  // cut: a multiple of the 64-position restore grid. The hit's first chunk against the cold run's chunk over the
+  // same rows: 64 against 2,048 rows (4032, 8128), 64 against 128 (4160 -> 4244, 8256 -> 8340), 320 against 384 (the
+  // two forms of the bf16 GEMM, 4160 -> 4500 and 8256 -> 8600), and a block end, where both read the same chunks.
+  const Case cases[] = {{4032, 4200}, {4096, 4300}, {4160, 4244}, {4160, 4500},
+                        {8128, 8300}, {8192, 8400}, {8256, 8340}, {8256, 8600}};
+  const auto prompt = make_prompt(eng.desc().bos, eng.desc().vocab, 8600);
+  size_t bad = 0;
+  for (const Case& c : cases) {
+    CHECK_EQ(c.cut % 64u, 0u);
+    // the earlier prompt: its grid point is `cut`, where the hook stores the snapshot a longer prompt restores
+    std::vector<uint8_t> snap_state(eng.state_bytes()), snap_kv(eng.kv_bytes(c.cut));
+    bool stored = false;
+    eng.select_slot(0);
+    eng.reset();
+    eng.set_block_hook([&](uint32_t at, bool) {
+      if (at == c.cut) {
+        eng.save_state(snap_state.data());
+        eng.save_kv(0, c.cut, snap_kv.data());
+        stored = true;
+      }
+    });
+    (void)eng.prefill(std::vector<uint32_t>(prompt.begin(), prompt.begin() + c.cut + 10));
+    CHECK(stored);
+    eng.set_block_hook([](uint32_t, bool) {});
+
+    const std::vector<uint32_t> whole(prompt.begin(), prompt.begin() + c.end);
+    eng.reset();
+    const uint32_t cold_id = eng.prefill(whole);
+    const std::vector<float> cold_lg = eng.logits();
+    const std::vector<uint8_t> cold_st = request_state(eng);
+    const std::vector<uint32_t> cold_gen = more_ids(eng, cold_id, 8);
+
+    eng.poison_scratch();
+    eng.select_slot(hit_slot);
+    eng.reset();
+    eng.load_state(snap_state.data(), c.cut);
+    eng.load_kv(0, c.cut, snap_kv.data());
+    const uint32_t hit_id = eng.prefill(std::vector<uint32_t>(whole.begin() + c.cut, whole.end()));
+    const std::vector<float> hit_lg = eng.logits();
+    const std::vector<uint8_t> hit_st = request_state(eng);
+    const std::vector<uint32_t> hit_gen = more_ids(eng, hit_id, 8);
+    eng.set_block_hook(nullptr);
+
+    size_t lg_diff = 0;
+    for (size_t i = 0; i < cold_lg.size(); ++i) lg_diff += std::memcmp(&cold_lg[i], &hit_lg[i], 4) != 0;
+    size_t first_st = 0;
+    while (first_st < cold_st.size() && cold_st[first_st] == hit_st[first_st]) ++first_st;
+    const bool ok = cold_id == hit_id && lg_diff == 0 && cold_st == hit_st && cold_gen == hit_gen;
+    std::printf("  [%s] hit at %u of %u ids: first id %s, %zu of %zu logits differ, state %s, 8 more ids %s\n",
+                ok ? "PASS" : "FAIL", c.cut, c.end, cold_id == hit_id ? "equal" : "differs", lg_diff, cold_lg.size(),
+                cold_st == hit_st ? "equal" : ("differs from byte " + std::to_string(first_st)).c_str(),
+                cold_gen == hit_gen ? "equal" : "differ");
+    bad += !ok;
+  }
+  CHECK_EQ(bad, size_t(0));
+}
+
+int run_cache_hits(const std::string& snap, bool w4a8, bool tp, uint32_t seqs) {
+  constexpr uint32_t kMaxLen = 12288;
+  // l0 promises a cold run's bits on every hit; l0-int8 promises them under --deterministic
+  const bool deterministic = w4a8;
+  std::printf("muse_byte_test (%s, mode=hits, %s%s, %s, %u request%s):\n", snap.c_str(), w4a8 ? "l0-int8" : "l0",
+              deterministic ? " --deterministic" : "", tp ? "two cards" : "one card", seqs, seqs == 1 ? "" : "s");
+  l0::Context d0(0);
+  if (tp) {
+    if (l0::Context::gpu_count() < 2) {
+      std::printf("muse_byte_test: SKIP (--tp needs two cards)\n");
+      return 77;
+    }
+    l0::Context d1(d0, 1);
+    if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)) {
+      std::printf("muse_byte_test: SKIP (--tp: the cards cannot reach each other's memory)\n");
+      return 77;
+    }
+    runtime::muse::MuseTpEngine eng(d0, d1, snap, kMaxLen, /*taps=*/false, w4a8, deterministic, seqs);
+    test_cache_hits(eng, seqs - 1);
+  } else {
+    runtime::muse::MuseEngine eng(d0, snap, kMaxLen, /*taps=*/false, w4a8, deterministic, seqs);
+    test_cache_hits(eng, seqs - 1);
+  }
+  std::printf("muse_byte_test OK\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: muse_byte_test <snapshot> [load|replay|prefill|consistency|snapshot|all] [--w4a8]\n");
+    std::fprintf(stderr, "usage: muse_byte_test <snapshot> [load|replay|prefill|consistency|snapshot|hits|all] [--w4a8]"
+                         " [--tp] [--seqs N]\n");
     return 2;
   }
   const std::string snap = argv[1];
@@ -288,12 +406,16 @@ int main(int argc, char** argv) {
     return 77;
   }
   std::string mode = "all";
-  bool w4a8 = false;
+  bool w4a8 = false, tp = false;
+  uint32_t seqs = 1;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--w4a8") w4a8 = true;
+    else if (arg == "--tp") tp = true;
+    else if (arg == "--seqs" && i + 1 < argc) seqs = std::max(1u, uint32_t(std::stoul(argv[++i])));
     else mode = arg;
   }
+  if (mode == "hits") return run_cache_hits(snap, w4a8, tp, seqs);
   l0::Context ctx(0);
   const bool deterministic = w4a8;
   runtime::muse::MuseEngine eng(ctx, snap, /*max_len=*/4096, /*taps=*/true, /*pf_w4a8=*/w4a8, deterministic);

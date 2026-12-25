@@ -23,6 +23,7 @@
 #include "loader/snapshot.h"
 #include "model/dflash.h"
 #include "runtime/control.h"
+#include "runtime/memory_plan.h"
 #include "runtime/prefill_chunks.h"
 
 namespace runtime::muse {
@@ -579,7 +580,7 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
   record_rows(L, 1, b, prof);
 }
 
-void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, uint32_t shared_rg) {
+void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, bool shared) {
   auto launch = [&](l0::Kernel& k, const char* fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
@@ -588,7 +589,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
   const std::string prep_s = "muse_prep_M" + ms + "_W2048_R8192" + tp_sfx;
   const std::string prep_g = "muse_prep_M" + ms + "_W0" + tp_sfx;
   const std::string qkv_tag = is_tp() ? "Q16KV1" : "Q32KV2";
-  const uint32_t ftgt = full_tgt(M);
+  const uint32_t ftgt = full_tgt();
   const std::string attn_s = "muse_attn_M" + ms + "_T34_" + qkv_tag + "_W2048_R8192";
   const std::string attn_g = "muse_attn_M" + ms + "_T" + std::to_string(ftgt) + "_" + qkv_tag + "_F";
   const size_t H = d_.hidden;
@@ -624,41 +625,28 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
       ka.arg_ptr(3, b.post_ssa);
       launch(ka, "post-add + norm", pg, M);
     }
-    if (M >= 8u && shared_rg > 1u) {
-      l0::Kernel& khn = kernel(prep_s, "muse_post_h_norm_q");
-      khn.group_size(512);
-      khn.arg_ptr(0, b.post_a);
-      khn.arg_ptr(1, b.post_ssa);
-      khn.arg(2, pg);
-      khn.arg_ptr(3, post_w);
-      khn.arg_ptr(4, b.h);
-      khn.arg_ptr(5, next_w);
-      khn.arg_ptr(6, b.xq);
-      launch(khn, "post-add + norm", 1, M);
-    } else {
-      l0::Kernel& kh = kernel(prep_s, "muse_post_h");
-      kh.group_size(256);
-      kh.arg_ptr(0, b.post_a);
-      kh.arg_ptr(1, b.post_ssa);
-      kh.arg(2, pg);
-      kh.arg_ptr(3, post_w);
-      kh.arg_ptr(4, b.h);
-      kh.arg_ptr(5, next_w);
-      kh.arg_ptr(6, b.post_ssh);
-      kh.arg_ptr(7, b.post_mh);
-      kh.arg_ptr(8, b.post_mn);
-      launch(kh, "post-add + norm", pg, M);
-      l0::Kernel& kn = kernel(prep_s, "muse_post_norm_q");
-      kn.group_size(256);
-      kn.arg_ptr(0, b.h);
-      kn.arg_ptr(1, next_w);
-      kn.arg_ptr(2, b.post_ssh);
-      kn.arg_ptr(3, b.post_mh);
-      kn.arg_ptr(4, b.post_mn);
-      kn.arg(5, pg);
-      kn.arg_ptr(6, b.xq);
-      launch(kn, "post-add + norm", pg, M);
-    }
+    l0::Kernel& kh = kernel(prep_s, "muse_post_h");
+    kh.group_size(256);
+    kh.arg_ptr(0, b.post_a);
+    kh.arg_ptr(1, b.post_ssa);
+    kh.arg(2, pg);
+    kh.arg_ptr(3, post_w);
+    kh.arg_ptr(4, b.h);
+    kh.arg_ptr(5, next_w);
+    kh.arg_ptr(6, b.post_ssh);
+    kh.arg_ptr(7, b.post_mh);
+    kh.arg_ptr(8, b.post_mn);
+    launch(kh, "post-add + norm", pg, M);
+    l0::Kernel& kn = kernel(prep_s, "muse_post_norm_q");
+    kn.group_size(256);
+    kn.arg_ptr(0, b.h);
+    kn.arg_ptr(1, next_w);
+    kn.arg_ptr(2, b.post_ssh);
+    kn.arg_ptr(3, b.post_mh);
+    kn.arg_ptr(4, b.post_mn);
+    kn.arg(5, pg);
+    kn.arg_ptr(6, b.xq);
+    launch(kn, "post-add + norm", pg, M);
   };
 
   if (is_tp()) L.copy(ctrl_->ptr(), ctrl_in_host_->ptr(), sizeof(Control));
@@ -694,9 +682,10 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, b.g);
     launch(ap, "attn prep", 2 * q_heads_loc() + 2 * kv_heads_loc(), M);
-    const bool use_shared = !sl && shared_rg > 1u;
+    // shared: a global layer's K/V unpacked once a work-group for all M rows (shares_blocks()).
+    const bool use_shared = !sl && shared;
     l0::Kernel& dec = kernel(sl ? attn_s : attn_g, use_shared ? "muse_attn_decode_shared" : "muse_attn_decode");
-    dec.group_size(use_shared ? 32u * shared_rg : 32u);
+    dec.group_size(use_shared ? 32u * M : 32u);
     dec.arg_ptr(0, ctrl_->ptr());
     dec.arg_ptr(1, b.qv);
     dec.arg_ptr(2, ly.k->ptr());
@@ -709,8 +698,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof*
       dec.arg_ptr(5, b.attn_acc);
       dec.arg_ptr(6, b.attn_ms);
     }
-    launch(dec, sl ? "attn sliding" : "attn global", kv_heads_loc(), sl ? kSlidingTgt : ftgt,
-           use_shared ? M / shared_rg : M);
+    launch(dec, sl ? "attn sliding" : "attn global", kv_heads_loc(), sl ? kSlidingTgt : ftgt, use_shared ? 1u : M);
     if (sl) {
       l0::Kernel& red = kernel(attn_s, "muse_attn_reduce_gate_q");
       red.group_size(q_heads_loc() * 32u);
@@ -815,9 +803,8 @@ void MuseEngine::ensure_verify_scratch() {
   vb->part = up(nullptr, part * kMaxM * 4);
   vb->qv = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
   vb->g = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
-  // M=2 uses TGT=512 (TP) / 256 (1-card) and M in {4, 8, 16} uses TGT=(512/M)/kv_heads_loc -> max M*TGT <= kMaxM*kFullTgt.
-  vb->attn_acc = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * d_.head_dim * 4);
-  vb->attn_ms = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kMaxM * 8);
+  vb->attn_acc = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * kMaxM * d_.head_dim * 4);
+  vb->attn_ms = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * kMaxM * 8);
   vb->attn_out = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
   vb->logits = up(nullptr, size_t(kMaxM) * vocab_loc() * 4);
   vb->argmax_part = up(nullptr, size_t(kMaxM) * argmax_groups() * 2 * 4);
@@ -879,7 +866,7 @@ void MuseEngine::attach_drafter(const std::string& draft_snapshot) {
   vram_used_ += drafter_->device_bytes();
   // Record dedicated M=1 step list with tap copies and clear cached verify lists so tap copies are included.
   verify_lists_.clear();
-  batch_verify_lists_.clear();
+  shared_verify_lists_.clear();
   tap_list_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
   record(*tap_list_, nullptr);
 }
@@ -911,8 +898,7 @@ void* MuseEngine::slot_kv_so(uint32_t l, uint32_t s) const {
 
 l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M, bool shared) {
   ensure_verify_scratch();
-  const uint32_t rg = (shared && !deterministic_) ? shared_rg_for(M) : 0u;
-  auto& cache = rg > 1u ? verify_lists_ : batch_verify_lists_;
+  auto& cache = shared ? shared_verify_lists_ : verify_lists_;
   auto it = cache.find(M);
   if (it != cache.end()) return it->second;
   l0::CmdList L = l0::CmdList::regular(ctx_);
@@ -922,7 +908,7 @@ l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M, bool shared) {
                   verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
                   verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
                   verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
-  record_rows(L, M, b, nullptr, rg);
+  record_rows(L, M, b, nullptr, shared);
   return cache.emplace(M, std::move(L)).first->second;
 }
 
@@ -956,8 +942,7 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  const uint32_t rg = deterministic_ ? 0u : shared_rg_for(M);
-  l0::CmdList& vl = ensure_verify_list(M, rg > 1u);
+  l0::CmdList& vl = ensure_verify_list(M, shares_blocks(M, cur().pos, cur().pos + n - 1));
   Control c{};
   c.pos = cur().pos;
   c.n_active = n;
@@ -975,7 +960,6 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
     }
     c.deep_cur[32] = max_len_;
   }
-  c.deep_cur[33] = rg;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   q_.execute(vl, &fence_);
   fence_.wait();
@@ -1007,8 +991,7 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  const uint32_t rg = deterministic_ ? 0u : shared_rg_for(M);
-  l0::CmdList& vl = ensure_verify_list(M, rg > 1u);
+  l0::CmdList& vl = ensure_verify_list(M, shares_blocks(M, cur().pos, cur().pos + n - 1));
   Control c{};
   c.pos = cur().pos;
   c.n_active = n;
@@ -1026,7 +1009,6 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
     }
     c.deep_cur[32] = max_len_;
   }
-  c.deep_cur[33] = rg;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   q_.execute(vl, &fence_);
   fence_.wait();
@@ -1079,15 +1061,9 @@ std::vector<uint32_t> MuseEngine::verify_rows(const std::vector<RowRun>& runs, s
     c.deep_cur[16 + i] = c.deep_cur[16];
   }
   c.deep_cur[32] = max_len_;
-  const uint32_t cand_rg = deterministic_ ? 0u : shared_rg_for(M);
-  bool can_share = cand_rg > 1u;
-  for (uint32_t g0 = 0; can_share && g0 < total; g0 += cand_rg) {
-    const uint32_t gend = std::min(g0 + cand_rg, total);
-    for (uint32_t r = g0 + 1; r < gend; ++r)
-      if (c.deep_cur[16 + r] != c.deep_cur[16 + g0]) can_share = false;
-  }
-  c.deep_cur[33] = can_share ? cand_rg : 0u;
-  l0::CmdList& vl = ensure_verify_list(M, can_share);
+  // one request's rows, a run of positions
+  const bool shared = runs.size() == 1 && shares_blocks(M, c.deep_cur[0], c.deep_cur[total - 1]);
+  l0::CmdList& vl = ensure_verify_list(M, shared);
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   q_.execute(vl, &fence_);
   fence_.wait();
@@ -1272,9 +1248,11 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       wd.arg(5, depth);
       launch(wd, "kv widen", (depth + 15) / 16, d_.kv_heads, 1);
     }
-    // Global short chunks at deep context split the key range across grid.z into dead pf_part_ scratch (zero extra
-    // VRAM); --deterministic stays on the single-pass walk for bit-identical chunk-width invariance.
-    if (!sl && !deterministic_ && C <= 192u && depth >= 4096u) {
+    // l0-int8's global short chunks at deep context split the key range across grid.z into dead pf_part_ scratch
+    // (zero extra VRAM). The split's spans follow the chunk's length and depth, so its rows round as no other chunk's
+    // do: l0, and l0-int8 under --deterministic, keep the single-pass walk, whose rows are a function of their
+    // position alone, and a prefix cache hit's tail is then a cold run's bit for bit.
+    if (!sl && pf_w4a8_ && !deterministic_ && C <= 192u && depth >= 4096u) {
       const uint32_t nsp_tgt = std::clamp(256u / std::max(C, 1u), 2u, 16u);
       const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
       const uint32_t nsp = (depth + span - 1u) / span;
@@ -1408,12 +1386,8 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
   const uint32_t start = cur().pos;
   const uint32_t end = start + P;
   if (P == 0 || end > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
-  const uint32_t chunk_limit = std::clamp(chunk_rows ? chunk_rows : kPfC, 1u, kPfC);
+  const uint32_t chunk_limit = prefill_chunk_limit(P, chunk_rows, bool(block_hook_), deterministic_, 1);
   if (!pf_ids_) {
-    if (!pf_w4a8_) {
-      const char* w4a8_env = std::getenv("MUSE_W4A8");
-      pf_w4a8_ = w4a8_env && w4a8_env[0] != '0';
-    }
     pf_ids_ = up(nullptr, size_t(kPfC) * 4);
     pf_h_ = up(nullptr, size_t(kPfC) * d_.hidden * 2);
     pf_xq_ = up(nullptr, size_t(kPfC) * d_.inter * 2);
@@ -1453,11 +1427,13 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
     size_t wmax = 0;
     for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
     pf_w_ = up(nullptr, wmax * 2);
-    // Cache unpacked bf16 prefill weights in spare VRAM (leaving >= 2.5 GiB headroom) to skip muse_dequant on
-    // subsequent chunks and requests.
-    constexpr size_t kReserve = size_t(2560) << 20;
+    // Unpacked bf16 copies of the linears in spare VRAM: a linear with one skips muse_dequant on every chunk.
+    // With the planner's bound (set_weight_cache_budget) the card keeps the reserve every model keeps; without one,
+    // 2.5 GiB for what is allocated later (a drafter, the verify scratch).
+    const size_t keep = weight_cache_budget_ != SIZE_MAX ? size_t(kDefaultReserveGb * 1e9) : size_t(2560) << 20;
     const size_t total_mem = ctx_.memory_bytes();
-    size_t budget = total_mem > vram_used_ + kReserve ? total_mem - vram_used_ - kReserve : 0;
+    size_t budget = total_mem > vram_used_ + keep ? total_mem - vram_used_ - keep : 0;
+    budget = std::min(budget, weight_cache_budget_);
     for (Layer& ly : layers_) {
       for (Linear& w : ly.lin) {
         const size_t bytes = size_t(w.K) * w.N * 2;
@@ -1472,8 +1448,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
   uint32_t C = 0;
   for (uint32_t off = 0; off < P; off += C) {
     const uint32_t c0 = start + off;
-    C = block_hook_ ? runtime::prefill_chunk_rows(c0, P - off, chunk_limit, true, kBlock, false, 0, grid_on)
-                    : std::min(chunk_limit, P - off);
+    C = prefill_rows(c0, P - off, chunk_limit, bool(block_hook_), grid_on);
     imm_.copy(pf_ids_->ptr(), ids.data() + off, size_t(C) * 4);
     Control c{};
     c.pos = c0;
@@ -1511,24 +1486,9 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
         }
       }
     }
-    // Determine which rows of this chunk must be projected into the DFlash 2 drafter's 2048-slot ring.
-    // With a PrefixCache block_hook_, keep the ring current at every chunk boundary; otherwise only rows inside
-    // the last 2048 positions of the prompt reach the ring.
-    uint32_t tap_row0 = 0, tap_rows = 0;
-    if (drafter_) {
-      if (block_hook_) {
-        tap_rows = std::min(C, kDflashRing);
-        tap_row0 = C - tap_rows;
-      } else {
-        const uint32_t win_start = end > kDflashRing ? end - kDflashRing : 0u;
-        const uint32_t a = std::max(c0, win_start);
-        const uint32_t b = c0 + C;
-        if (a < b) {
-          tap_row0 = a - c0;
-          tap_rows = b - a;
-        }
-      }
-    }
+    // The rows of this chunk projected into the DFlash 2 drafter's 2048-slot ring (prefill_tap_rows).
+    const TapRows tap = drafter_ ? prefill_tap_rows(c0, C, end, bool(block_hook_)) : TapRows{};
+    const uint32_t tap_row0 = tap.row0, tap_rows = tap.rows;
     l0::CmdList L = l0::CmdList::regular(ctx_);
     std::unique_ptr<Prof> prof = profile ? std::make_unique<Prof>(ctx_, 8192) : nullptr;
     record_chunk(L, c0, C, prof.get(), media_slices, tap_row0, tap_rows);
@@ -1579,59 +1539,68 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
 }
 
 void MuseEngine::ensure_tp_prefill_scratch() {
-  if (!pf_w4a8_) {
-    const char* w4a8_env = std::getenv("MUSE_W4A8");
-    pf_w4a8_ = w4a8_env && w4a8_env[0] != '0';
-  }
   if (!pf_lanes_[0].ids) {
-    for (uint32_t li = 0; li < 2; ++li) {
-      PfLane& ln = pf_lanes_[li];
-      ln.ctrl = up(nullptr, sizeof(Control));
-      ln.ids = up(nullptr, size_t(kPfC) * 4);
-      ln.h = up(nullptr, size_t(kPfC) * d_.hidden * 2);
-      ln.xq = up(nullptr, size_t(kPfC) * inter_loc() * 2);
-      imm_.fill(ln.xq->ptr(), 0u, ln.xq->size());
-      ln.part = up(nullptr, size_t(kPfC) * 2 * inter_loc() * 2);
-      ln.q = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
-      ln.g = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
-      ln.attn = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
-      ln.peer = up(nullptr, size_t(2) * kPfC * d_.hidden * 2);
+    try {
+      for (uint32_t li = 0; li < 2; ++li) {
+        PfLane& ln = pf_lanes_[li];
+        ln.ctrl = up(nullptr, sizeof(Control));
+        ln.ids = up(nullptr, size_t(kPfC) * 4);
+        ln.h = up(nullptr, size_t(kPfC) * d_.hidden * 2);
+        ln.xq = up(nullptr, size_t(kPfC) * inter_loc() * 2);
+        imm_.fill(ln.xq->ptr(), 0u, ln.xq->size());
+        ln.part = up(nullptr, size_t(kPfC) * 2 * inter_loc() * 2);
+        ln.q = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
+        ln.g = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
+        ln.attn = up(nullptr, size_t(kPfC) * q_n_loc() * 2);
+        ln.peer = up(nullptr, size_t(2) * kPfC * d_.hidden * 2);
+      }
+      pf_wk_ = up(nullptr, size_t(max_len_) * kv_n_loc() * 2);
+      pf_wv_ = up(nullptr, size_t(max_len_) * kv_n_loc() * 2);
+      pf_silu_tab_ = up(nullptr, 65536 * 4);
+      pf_sig_tab_ = up(nullptr, 65536 * 2);
+      l0::CmdList tab_l = l0::CmdList::regular(ctx_);
+      l0::Kernel& st = kernel("muse_prep_M4096_W2048_R8192_TP", "muse_silu_table");
+      st.group_size(256);
+      st.arg_ptr(0, pf_silu_tab_->ptr());
+      tab_l.launch(st, 256, 1);
+      l0::Kernel& gt = kernel("muse_prep_M4096_W2048_R8192_TP", "muse_sig_table");
+      gt.group_size(256);
+      gt.arg_ptr(0, pf_sig_tab_->ptr());
+      tab_l.launch(gt, 256, 1);
+      tab_l.close();
+      q_.execute(tab_l, &fence_);
+      fence_.wait();
+    } catch (...) {   // allocated in part: the next call allocates the whole group again
+      pf_lanes_[0].ids.reset();
+      throw;
     }
-    pf_wk_ = up(nullptr, size_t(max_len_) * kv_n_loc() * 2);
-    pf_wv_ = up(nullptr, size_t(max_len_) * kv_n_loc() * 2);
-    pf_silu_tab_ = up(nullptr, 65536 * 4);
-    pf_sig_tab_ = up(nullptr, 65536 * 2);
-    l0::CmdList tab_l = l0::CmdList::regular(ctx_);
-    l0::Kernel& st = kernel("muse_prep_M4096_W2048_R8192_TP", "muse_silu_table");
-    st.group_size(256);
-    st.arg_ptr(0, pf_silu_tab_->ptr());
-    tab_l.launch(st, 256, 1);
-    l0::Kernel& gt = kernel("muse_prep_M4096_W2048_R8192_TP", "muse_sig_table");
-    gt.group_size(256);
-    gt.arg_ptr(0, pf_sig_tab_->ptr());
-    tab_l.launch(gt, 256, 1);
-    tab_l.close();
-    q_.execute(tab_l, &fence_);
-    fence_.wait();
   }
   if (pf_w4a8_ && !pf_lanes_[0].xq_i8) {
-    for (uint32_t li = 0; li < 2; ++li) {
-      PfLane& ln = pf_lanes_[li];
-      ln.xq_i8 = up(nullptr, size_t(kPfC) * inter_loc());
-      imm_.fill(ln.xq_i8->ptr(), 0u, ln.xq_i8->size());
-      ln.xs = up(nullptr, size_t(kPfC) * 4);
-      imm_.fill(ln.xs->ptr(), 0u, ln.xs->size());
-      ln.xsum = up(nullptr, size_t(kPfC) * (inter_loc() / 256) * 4);
-      imm_.fill(ln.xsum->ptr(), 0u, ln.xsum->size());
+    try {
+      for (uint32_t li = 0; li < 2; ++li) {
+        PfLane& ln = pf_lanes_[li];
+        ln.xq_i8 = up(nullptr, size_t(kPfC) * inter_loc());
+        imm_.fill(ln.xq_i8->ptr(), 0u, ln.xq_i8->size());
+        ln.xs = up(nullptr, size_t(kPfC) * 4);
+        imm_.fill(ln.xs->ptr(), 0u, ln.xs->size());
+        ln.xsum = up(nullptr, size_t(kPfC) * (inter_loc() / 256) * 4);
+        imm_.fill(ln.xsum->ptr(), 0u, ln.xsum->size());
+      }
+    } catch (...) {   // allocated in part: the next call allocates the whole group again
+      pf_lanes_[0].xq_i8.reset();
+      throw;
     }
   }
   if (!pf_w4a8_ && !pf_w_) {
     size_t wmax = 0;
     for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
     pf_w_ = up(nullptr, wmax * 2);
-    constexpr size_t kReserve = size_t(2560) << 20;
+    // With the planner's bound (set_weight_cache_budget) the card keeps the reserve every model keeps; without one,
+    // 2.5 GiB for what is allocated later (a drafter, the verify scratch).
+    const size_t keep = weight_cache_budget_ != SIZE_MAX ? size_t(kDefaultReserveGb * 1e9) : size_t(2560) << 20;
     const size_t total_mem = ctx_.memory_bytes();
-    size_t budget = total_mem > vram_used_ + kReserve ? total_mem - vram_used_ - kReserve : 0;
+    size_t budget = total_mem > vram_used_ + keep ? total_mem - vram_used_ - keep : 0;
+    budget = std::min(budget, weight_cache_budget_);
     for (Layer& ly : layers_) {
       for (Linear& w : ly.lin) {
         const size_t bytes = size_t(w.K) * w.N * 2;
@@ -1790,7 +1759,8 @@ void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint
       wd.arg(5, depth);
       launch(wd, "kv widen", (depth + 15) / 16, kv_heads_loc(), 1);
     }
-    if (!sl && !deterministic_ && C <= 384u && depth >= 4096u) {
+    // The split global attention as record_chunk's: l0-int8 without --deterministic only.
+    if (!sl && pf_w4a8_ && !deterministic_ && C <= 384u && depth >= 4096u) {
       const uint32_t nsp_tgt = std::clamp((512u / kv_heads_loc()) / std::max(C, 1u), 2u, 16u);
       const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
       const uint32_t nsp = (depth + span - 1u) / span;

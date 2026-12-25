@@ -866,6 +866,19 @@ int main(int argc, char** argv) {
     CHECK_EQ(rq::pf_batch_blocks_gu(ours), 81u);
     CHECK_EQ(rq::pf_batch_blocks_dn(ours), 163u);
     CHECK_EQ(rq::pf_tiles(ours, rq::kPfC), 1200u);
+    // the tap staging of several prompts in one call: every run its drafter's window before its grid point and the rows
+    // from there to its end, at every place of the end on the grid
+    for (const uint32_t seqs : {2u, 4u, 8u, 16u})
+      for (uint32_t end = 40000; end < 40000 + runtime::kRestoreGrid; ++end) {
+        const uint32_t run = uint32_t(end - (runtime::prefill_grid_point(end) - 2048));
+        CHECK(rq::df_staging_rows(2048, seqs, 65536) >= seqs * run);
+      }
+    CHECK_EQ(rq::df_staging_rows(2048, 1, 65536), 2048u);
+    CHECK_EQ(rq::df_staging_rows(2048, 16, 16384), 16384u);   // never more than the call's rows
+    // the sets that take the second binaries: short first chunks and deep ones of the kPfC walk, no wider walk
+    CHECK(!rq::tp_short_set(2048, 0, 2048) && !rq::tp_short_set(2048, 7168, 1024));
+    CHECK(rq::tp_short_set(2048, 3328, 768) && rq::tp_short_set(2048, 0, 1023) && rq::tp_short_set(2048, 16384, 2048));
+    CHECK(!rq::tp_short_set(4096, 16384, 512) && !rq::tp_short_set(16384, 65536, 16384));
     CHECK_EQ(rq::pf_dense_rows(0, 2048), 2048u);
     CHECK_EQ(rq::pf_dense_rows(1000, 2048), 1051u);
     CHECK_EQ(rq::pf_dense_rows(2000, 2048), 51u);
@@ -1091,6 +1104,32 @@ int main(int argc, char** argv) {
         }
       }
     }
+  }
+  // A chunk whose selection the two cards split: the rows a card selected and the rows its peer did are the chunk's, each
+  // once, and the attention's launches over their sparse rows are the ones tp_packed_launches plans (q4_qsa_pack,
+  // q4_qsa_unpack and every attention launch past the first), the same on both cards.
+  {
+    uint32_t qsa = 0, split = 0;
+    for (uint32_t l = 0; l < ours.layers; ++l) qsa += ours.is_qsa(l) ? 1 : 0;
+    for (const uint32_t pos : {0u, 1024u, 2048u, 4096u, rq::kTpSplitFrom, 131072u, 262144u - rq::kPfCMax})
+      for (uint32_t C = 1; C <= rq::kPfCMax; C += C < 4200 ? 1 : 509) {
+        if (!rq::tp_split_rows(pos, C)) {
+          CHECK_EQ(rq::tp_packed_launches(ours, pos, C), size_t(0));
+          continue;
+        }
+        ++split;
+        const uint32_t dense = rq::pf_dense_rows(pos, C);
+        for (uint32_t r = 0; r < 2; ++r) {
+          const auto mine = rq::tp_selected_rows(C, r), peer = rq::tp_selected_rows(C, 1 - r);
+          CHECK((r == 0 ? mine : peer).first == 0 && (r == 0 ? mine : peer).second == (r == 0 ? peer : mine).first &&
+                (r == 0 ? peer : mine).second == C);
+          const size_t launches = (std::max(mine.first, dense) < mine.second ? 1 : 0) +
+                                  (std::max(peer.first, dense) < peer.second ? 1 : 0);
+          CHECK(launches >= 1);
+          CHECK_EQ(rq::tp_packed_launches(ours, pos, C), qsa * (1 + launches));
+        }
+      }
+    CHECK(split > 0);
   }
   // --- 9. The prompt pass's chunk rows (pf_chunk_choice) ----------------------------------------------------
   // The 4096-row scratch against the 2048-row one at the default settings (the int8 head, the MTP head, the default
@@ -1406,6 +1445,33 @@ int main(int argc, char** argv) {
                  rq::prefill_device_launches(c4, Q4Placement::one(c4), 0, 0, C, false, false, false) +
                      12 * (pf_int8 ? (rq::pf_fp32(c3, runtime::prefill::kQ4Int3) ? 2 : 4) : 2));
     }
+  }
+
+  // --- 12c. The int3 layers' MoE block in two parts on a tp card -----------------------------------------------
+  {
+    // the rows kept between them lie past what the other chunks' gated residuals write in xg ([rows][hc_n] fp32), apart
+    // from each other and inside xg, on both passes and caches
+    for (const bool partial : {false, true})
+      for (const bool pf_int8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const uint32_t rows : {rq::kPfC, rq::kPfCWide, 8192u}) {
+            Qwen4ExpDesc d = ours;
+            d.forms.routed_bits.assign(d.layers, 3);
+            if (partial) std::fill(d.forms.routed_bits.begin() + d.layers / 2, d.forms.routed_bits.end(), 4);
+            d.pf_int8 = pf_int8;
+            d.kv8 = kv8;
+            const Qwen4ExpDesc c = model::q4_tp_card(d, 1);
+            const rq::PfRotKeep k = rq::pf_rot_keep(c, rows);
+            const size_t T = size_t(rq::pf_tiles(c, rows)) * rq::kPfTm;
+            CHECK(rq::pf_rot_two_parts(c, rows));
+            CHECK(k.h >= size_t(rows) * c.hc_n() * 4 && k.h % 64 == 0 && k.hq % 64 == 0 && k.send % 64 == 0);
+            CHECK(k.hq - k.h == T * c.moe_inter * (rq::pf_fp32(c, runtime::prefill::kQ4Int3) ? 4 : 2));
+            CHECK(k.send - k.hq == (pf_int8 ? T * (c.moe_inter + c.moe_inter / 64 * 4) : 0));
+            CHECK(k.end == k.send + T * 64 * 4 && k.end <= rq::prefill_sizes(c, 262144, rows).xg);
+            CHECK(rq::pf_routed_rows(c, rows) >= rows * c.top_k && rq::pf_routed_rows(c, rows) + rows <= T);
+            CHECK(rq::tp_pf_dev_sizes(d, rows, false).rot_box / rq::kTpPfChunks >=
+                  size_t(rq::pf_routed_rows(c, rows)) * 64 * 4);
+          }
   }
 
   // --- 13. The prompt pass's widths a shape set is built at (pf_widest_built, pf_asked_rows) ----------------------------

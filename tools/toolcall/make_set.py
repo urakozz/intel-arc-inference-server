@@ -25,6 +25,12 @@ Models whose server render is of KEY-SORTED messages and tools (b70-serve holds 
 nlohmann::json, whose objects are sorted) render from key-sorted objects, so the server's
 render of the same request is these ids.
 
+Muse Glimmer 1.5 (--from): its template writes the day's date into the system turn, so pass
+`--kwargs '{"current_date": "YYYY-MM-DD"}'` - the set then holds the same ids on any day and the
+server renders the same prompt from the recorded kwargs. The template has no thinking switch:
+every prompt ends in "<|start|>assistant" and the model names its recipient; `reasoning_effort`
+(low | medium | high | xhigh) in the kwargs sets how much it reasons first.
+
 --lang de (Kolibri-1's German A4-style set): the same six templates over the same
 six files with the system prompt and the user turns in German (the DE table below); the tool
 results stay what the tools print. Kolibri-1 (model_type kolibri1) renders from KEY-SORTED
@@ -327,7 +333,7 @@ def load_tokenizer(snap: str):
 
 
 # Models whose server render is of key-sorted objects (their template tests are recorded that way).
-SORTED_MODELS = ("kolibri1", "muse_glimmer")
+SORTED_MODELS = ("kolibri1",)
 def model_type(snap: str) -> str:
     with open(os.path.join(snap, "config.json"), encoding="utf-8") as f:
         return json.load(f).get("model_type", "")

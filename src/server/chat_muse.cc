@@ -1,6 +1,7 @@
 #include "server/chat_muse.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +10,8 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+
+#include "server/json_exact.h"
 
 namespace server {
 namespace {
@@ -42,47 +45,6 @@ bool is_sameas_false(const ojson& obj, const char* key) {
   return it != obj.end() && it->is_boolean() && !it->get<bool>();
 }
 
-// Python float repr (shortest round-trip decimal, matching Jinja's tojson and string conversion).
-std::string python_float_repr(double v) {
-  if (std::isnan(v)) return "nan";
-  if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
-  char buf[40];
-  for (int digits = 1; digits <= 17; ++digits) {
-    std::snprintf(buf, sizeof(buf), "%.*e", digits - 1, v);
-    if (std::strtod(buf, nullptr) == v) break;
-  }
-  std::string s(buf);
-  const bool neg = s[0] == '-';
-  if (neg) s.erase(0, 1);
-  const size_t e = s.find('e');
-  const int exp10 = std::atoi(s.c_str() + e + 1);
-  std::string ds;
-  ds.reserve(e);
-  for (size_t i = 0; i < e; ++i)
-    if (s[i] != '.') ds.push_back(s[i]);
-  while (ds.size() > 1 && ds.back() == '0') ds.pop_back();
-  const int n = static_cast<int>(ds.size());
-  std::string out;
-  if (ds == "0") {
-    out = "0.0";
-  } else if (exp10 < -4 || exp10 >= 16) {
-    out = ds.substr(0, 1);
-    if (n > 1) out += "." + ds.substr(1);
-    char eb[16];
-    std::snprintf(eb, sizeof(eb), "e%c%02d", exp10 < 0 ? '-' : '+', exp10 < 0 ? -exp10 : exp10);
-    out += eb;
-  } else {
-    const int decpt = exp10 + 1;
-    if (decpt <= 0)
-      out = "0." + std::string(static_cast<size_t>(-decpt), '0') + ds;
-    else if (decpt >= n)
-      out = ds + std::string(static_cast<size_t>(decpt - n), '0') + ".0";
-    else
-      out = ds.substr(0, static_cast<size_t>(decpt)) + "." + ds.substr(static_cast<size_t>(decpt));
-  }
-  return neg ? "-" + out : out;
-}
-
 // Python/Jinja tojson: ", " and ": " separators, non-ASCII UTF-8 preserved, ordered keys, Python float repr.
 void append_py_json(std::string& out, const ojson& v) {
   if (v.is_object()) {
@@ -105,6 +67,8 @@ void append_py_json(std::string& out, const ojson& v) {
     out.push_back(']');
   } else if (v.is_number_float() && std::isfinite(v.get<double>())) {
     out.append(python_float_repr(v.get<double>()));
+  } else if (is_big_integer(v)) {   // an integer of more than 64 bits: its digits, as Python prints the int
+    out.append(big_integer_digits(v));
   } else {
     out.append(v.dump(-1, ' ', false));
   }
@@ -118,8 +82,10 @@ std::string py_json(const ojson& v) {
 
 std::string jinja_str(const ojson& v) {
   if (v.is_string()) return v.get<std::string>();
-  if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
+  // (is_number_integer() holds for an unsigned value too: one above 2^63 - 1 must not be read as signed)
   if (v.is_number_unsigned()) return std::to_string(v.get<uint64_t>());
+  if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
+  if (is_big_integer(v)) return big_integer_digits(v);
   if (v.is_number_float()) return python_float_repr(v.get<double>());
   if (v.is_boolean()) return v.get<bool>() ? "True" : "False";
   if (v.is_null()) return "None";
@@ -217,7 +183,12 @@ std::string local_date_ymd() {
   return std::string(buf, n);
 }
 
-void append_content(std::string& out, const ojson& content, std::vector<std::string>* images) {
+// A message's content as the template's render_content writes it. Beyond the template: a part of another type that
+// holds a text is that text (an untyped part, a refusal), where the template would write nothing; a reasoning part
+// goes to `reasoning` (an assistant message's, written as its message to self) or, with none, is counted in
+// `dropped`.
+void append_content(std::string& out, const ojson& content, std::vector<std::string>* images, size_t& dropped,
+                    std::string* reasoning = nullptr) {
   if (content.is_string()) {
     append_esc(out, content.get_ref<const std::string&>());
     return;
@@ -226,8 +197,8 @@ void append_content(std::string& out, const ojson& content, std::vector<std::str
   for (const ojson& part : content) {
     if (!part.is_object()) continue;
     const auto pt_it = part.find("type");
-    if (pt_it == part.end() || !pt_it->is_string()) continue;
-    const std::string_view pt = pt_it->get_ref<const std::string&>();
+    const std::string_view pt =
+        pt_it != part.end() && pt_it->is_string() ? std::string_view(pt_it->get_ref<const std::string&>()) : "";
     if (pt == "image" || pt == "input_image" || pt == "image_url") {
       out.append("<|patch|>");
       if (images && pt == "image_url") {
@@ -247,6 +218,17 @@ void append_content(std::string& out, const ojson& content, std::vector<std::str
         else
           append_esc(out, jinja_str(*t));
       }
+    } else if (const auto t = part.find("text"); t != part.end() && t->is_string()) {
+      if (pt != "reasoning" && pt != "thinking" && pt != "reasoning_text" && pt != "summary_text")
+        append_esc(out, t->get_ref<const std::string&>());
+      else if (reasoning)
+        reasoning->append(t->get_ref<const std::string&>());
+      else
+        ++dropped;
+    } else {
+      // the template writes nothing for such a part: what it holds would be missing from the prompt
+      throw std::invalid_argument("content part of type '" + std::string(pt) +
+                                  "' holds no text: Muse Glimmer 1.5's template writes text and image parts");
     }
   }
 }
@@ -255,14 +237,17 @@ void append_atem(std::string& out, const ojson& tc) {
   if (!tc.is_object() || !tc.contains("function") || !tc.at("function").is_object())
     throw std::invalid_argument("tool call is missing function object");
   const ojson& fn = tc.at("function");
-  if (!fn.contains("arguments") || !fn.at("arguments").is_object())
+  // a call without parameters may come with no arguments at all (absent or null): an invoke with none
+  static const ojson kNone = ojson::object();
+  const bool none = !fn.contains("arguments") || fn.at("arguments").is_null();
+  if (!none && !fn.at("arguments").is_object())
     throw std::invalid_argument(
         "This chat template requires tool_call.function.arguments to be a dict (mapping).");
   const std::string fname = fn.contains("name") ? jinja_str(fn.at("name")) : "";
   out.append("<atem:function_calls>\n<atem:invoke name=\"");
   append_esc_attr(out, fname);
   out.append("\">\n");
-  for (const auto& [k, v] : fn.at("arguments").items()) {
+  for (const auto& [k, v] : (none ? kNone : fn.at("arguments")).items()) {
     out.append("<atem:parameter name=\"");
     append_esc_attr(out, k);
     out.append("\">");
@@ -418,13 +403,15 @@ std::string render_tool_defs(const ojson& tools, std::string_view deferred_mode)
   return out;
 }
 
-std::string render_valid_recipients(const ojson& tools) {
-  std::vector<std::string> recipients = {"\"self\"", "\"commentary\""};
-  std::string out =
-      "Use the appropriate recipient for each message:\n\n"
-      "- \"self\": private reasoning and tool planning.\n"
+// `self`: the reasoning's recipient is listed and explained (the template always does).
+std::string render_valid_recipients(const ojson& tools, bool self) {
+  std::vector<std::string> recipients = {"\"commentary\""};
+  if (self) recipients.insert(recipients.begin(), "\"self\"");
+  std::string out = "Use the appropriate recipient for each message:\n\n";
+  if (self) out.append("- \"self\": private reasoning and tool planning.\n");
+  out.append(
       "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including "
-      "messages sent to the user before or between tool calls.\n";
+      "messages sent to the user before or between tool calls.\n");
   if (tools.is_array() && !tools.empty()) {
     bool has_first = false;
     std::vector<std::string> names;
@@ -492,6 +479,8 @@ MuseControls muse_controls(const json& kwargs, const json& reasoning_effort, boo
       throw std::invalid_argument(std::string("reasoning_effort ") + kMuseEfforts + " (Muse Glimmer 1.5)");
     }
     c.effort = eff.get<std::string>();
+  } else if (!c.enable_thinking) {
+    c.effort = kMuseThinkingOffEffort;   // thinking off and no effort named
   }
 
   if (const json* cd = kw("cutoff_date"); cd && cd->is_string() && !cd->get_ref<const std::string&>().empty())
@@ -530,6 +519,8 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
     est += 128;
   }
 
+  size_t dropped = 0;   // reasoning parts with no place in the prompt
+
   // O(M) index of tool_call_id -> function.name across all messages (last match wins, matching the Jinja loop).
   std::unordered_map<std::string, std::string> id_to_name;
   for (const ojson& m : messages) {
@@ -558,7 +549,7 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
     const std::string r0 = messages[0].value("role", std::string());
     if (r0 == "system" || r0 == "developer") {
       std::string raw;
-      if (const auto cit = messages[0].find("content"); cit != messages[0].end()) append_content(raw, *cit, images);
+      if (const auto cit = messages[0].find("content"); cit != messages[0].end()) append_content(raw, *cit, images, dropped);
       raw = replace_all(raw, "Reasoning effort", "Reasoning strength");
       raw = replace_all(raw, "Reasoning Effort", "Reasoning Strength");
       raw = replace_all(raw, "reasoning effort", "reasoning strength");
@@ -586,7 +577,8 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
   }
   if (!contains_ci_reasoning_strength(instructions))
     sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
-  sys_parts.push_back(render_valid_recipients(tools));
+  // thinking off and no tools: the answer's message is opened for the model, which is not offered the reasoning's
+  sys_parts.push_back(render_valid_recipients(tools, controls.enable_thinking || (tools.is_array() && !tools.empty())));
 
   out.append("<|start|>system<|message|>");
   for (size_t i = 0; i < sys_parts.size(); ++i) {
@@ -609,7 +601,7 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
       out.append("<|start|>");
       out.append(role);
       out.append("<|message|>");
-      if (const auto cit = m.find("content"); cit != m.end()) append_content(out, *cit, images);
+      if (const auto cit = m.find("content"); cit != m.end()) append_content(out, *cit, images, dropped);
       out.append("<|eot|>");
     } else if (role == "user") {
       out.append("<|start|>user<|message|>");
@@ -620,7 +612,7 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
         append_esc_header(out, ts->get_ref<const std::string&>());
         out.append("] ");
       }
-      if (const auto cit = m.find("content"); cit != m.end()) append_content(out, *cit, images);
+      if (const auto cit = m.find("content"); cit != m.end()) append_content(out, *cit, images, dropped);
       out.append("<|eot|>");
     } else if (role == "tool") {
       std::string tname;
@@ -639,7 +631,7 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
       out.append("<|message|><tool_output name=\"");
       append_esc_attr(out, tname);
       out.append("\">\n");
-      if (const auto cit = m.find("content"); cit != m.end()) append_content(out, *cit, images);
+      if (const auto cit = m.find("content"); cit != m.end()) append_content(out, *cit, images, dropped);
       out.append("\n</tool_output><|eot|>");
     } else if (role == "assistant") {
       std::string reasoning;
@@ -647,14 +639,16 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
         reasoning = jinja_str(*rit);
       else if (const auto rit2 = m.find("reasoning"); rit2 != m.end() && truthy(*rit2))
         reasoning = jinja_str(*rit2);
+      // the content's reasoning parts are the message's reasoning where it names none
+      std::string body, parts_reasoning;
+      if (const auto cit = m.find("content"); cit != m.end())
+        append_content(body, *cit, images, dropped, reasoning.empty() ? &parts_reasoning : nullptr);
+      if (reasoning.empty()) reasoning = std::move(parts_reasoning);
       if (!reasoning.empty()) {
         out.append("<|start|>assistant to=self<|message|>");
         append_esc(out, reasoning);
         out.append("<|eom|>");
       }
-
-      std::string body;
-      if (const auto cit = m.find("content"); cit != m.end()) append_content(body, *cit, images);
 
       const auto tcs = m.find("tool_calls");
       if (tcs != m.end() && tcs->is_array() && !tcs->empty()) {
@@ -694,11 +688,24 @@ std::string muse_prompt(const ojson& messages, const ojson& tools, const MuseCon
         out.append(body);
         out.append(end_turn ? "<|eot|>" : "<|eom|>");
       }
+    } else {
+      // the template writes nothing for any other role: the message would be missing from the prompt
+      throw std::invalid_argument("messages[" + std::to_string(i) + "]: a message of role '" + role +
+                                  "' is not one Muse Glimmer 1.5's template writes: system, developer, user, "
+                                  "assistant or tool");
     }
   }
 
+  static std::atomic<bool> said{false};
+  if (dropped != 0 && !said.exchange(true)) {
+    std::fprintf(stderr, "muse: a reasoning part is left out of the prompt (outside an assistant message, or beside "
+                         "its reasoning_content); said once\n");
+    std::fflush(stderr);
+  }
   out.append("<|start|>assistant");
-  if (!controls.enable_thinking) out.append(" to=user<|message|>");
+  // thinking off: the answer's message is open, unless the request may call a tool - the model names its receiver
+  const bool may_call = controls.calls && tools.is_array() && !tools.empty();
+  if (!controls.enable_thinking && !may_call) out.append(" to=user<|message|>");
   return out;
 }
 

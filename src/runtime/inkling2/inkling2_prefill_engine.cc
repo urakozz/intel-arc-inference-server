@@ -695,7 +695,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       prefill_linear(list, a + "wr_du.weight", m, activ(0), relative);   // the int8 pass: q's rows, before k / v's
       const bool small_here = !half || !int8_pass_ || l == 0;   // (else each card ran them before the crossing)
       if (small_here) prefill_linear(list, a + small[0].name, m, activ(0), small[0].out);
-      if (w.late) list.wait_event(std::exchange(w.late, nullptr));   // k's and v's rows crossed behind q's
+      if (w.late_rows) l0::wait_rows(list, *std::exchange(w.late_rows, nullptr), w.card, w.late);   // k's and v's rows crossed behind q's
       prefill_linear(list, a + "wk_dv.weight", m, ak, raw_k);
       prefill_linear(list, a + "wv_dv.weight", m, av, raw_v);
       if (small_here && !v.window) {

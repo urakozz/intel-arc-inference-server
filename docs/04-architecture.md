@@ -33,7 +33,7 @@ src/
   server/      HTTP, the API schemas, the scheduler, the prefix cache
   tokenizer/   BPE encoding and decoding, chat templates
   cli/         b70-serve and b70-decode: flags, the hardware check, the memory plan
-third_party/   minja and nlohmann/json, header-only and pinned
+third_party/   cpp-httplib, nlohmann/json, minja, stb_image and dr_libs: header-only and pinned
 tools/         checkpoint tools, the CPU reference, benchmarks and probes
 ```
 
@@ -70,16 +70,16 @@ replayed twice from the same state gives the same bits. `tests/runtime/replay_de
 ### Speculative decoding
 
 A drafter proposes the next tokens and the model verifies them in one step of several rows. Rows are checked in order, and
-the first wrong draft ends the run. Every kernel role runs one form at every row count, so a verified row has the bits of
-the plain step at that position and greedy output does not depend on the drafter. The drafters per model and their limits
-are in [17-running-models.md](17-running-models.md#speculative-decoding).
+the first wrong draft ends the run. Every kernel role computes the same bits at every row count, whichever binary runs, so
+a verified row has the bits of the plain step at that position and greedy output does not depend on the drafter. The
+drafters per model and their limits are in [17-running-models.md](17-running-models.md#speculative-decoding).
 
 ### The prompt pass
 
-A prompt is read in chunks of up to 4,096 tokens by default (`--prefill-chunk`), on one in-order asynchronous command list
-with no host waits inside a chunk. The int4 weights are converted to bf16 and multiplied on the matrix engine;
-`--prefill-backend l0-int8` multiplies in int8 instead ([16-int8-prefill.md](16-int8-prefill.md)). Short chunks read the
-int4 weights directly.
+A prompt is read in chunks of up to 4,096 tokens by default (`--prefill-chunk`), on one asynchronous command list with
+no host waits inside a chunk; a barrier keeps two launches in order. The int4 weights are converted to bf16 and
+multiplied on the matrix engine; `--prefill-backend l0-int8` multiplies in int8 instead
+([16-int8-prefill.md](16-int8-prefill.md)). Short chunks read the int4 weights directly.
 
 ## Several cards
 
@@ -105,10 +105,11 @@ its own recurrent state, control block and drafter state. Any request may grow t
   not reserved.
 - **Idle conversations** keep their pages until a new request needs them. The one idle longest leaves the card first, and
   its next turn is restored from the prefix cache.
-- **A full pool.** A running request that finds no page left ends with `finish_reason` `length`. A running request is
-  never preempted.
+- **A full pool.** A running request that needs a page takes it from an idle conversation first. With none idle, the
+  newest running request pauses: its state goes to the prefix cache and it resumes when pages free. Without the prefix
+  cache, or when it is the only request, it ends with `finish_reason` `length`.
 - **Shared starts.** Requests that begin with the same text share those pages, read-only.
-- **Scheduling.** Each tick runs at most one prompt chunk, then one decode step over every decoding request, so a long
+- **Scheduling.** Each tick runs at most one prompt call, then one decode step over every decoding request, so a long
   prompt does not stop the others. Drafts share the step's rows, which go first to the requests whose drafts are most
   likely to be kept.
 
@@ -161,7 +162,7 @@ and drawn on the host, in this order:
 4. `min_p` (in [0, 1]; 0 is off)
 5. `top_k`, then `top_p`
 
-An absent `temperature` means greedy, and a value out of range is refused with a 400. A request's penalties apply to every
-generated id. Defaults come from the model's `generation_config.json`, then the server's built-in presence penalty for
-sampled chat requests, then `--override-generation-config`, then the request. The server's own penalties do not count or
-penalise the ids inside a tool call.
+A request without `temperature` takes the default, `temperature` 0 is greedy, and a value out of range is refused with
+a 400. A request's penalties apply to every generated id. Defaults come from the model's `generation_config.json`, then
+the server's built-in presence penalty for sampled chat requests, then `--override-generation-config`, then the request.
+The server's own penalties do not count or penalise the ids inside a tool call.

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
@@ -56,5 +57,13 @@ struct GdnChunkBuffers {
 
 // gdn_chunk_q4_launches() (6) launches on cx, in order; C in (0, kPfCMax]; throws otherwise or on a missing buffer.
 void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunkBuffers& b, uint32_t pos, uint32_t C);
+
+// gdn_chunk_q4 over consecutive rows of one layer, call after call with one scratch, state and ring (each call its own
+// rows of qkvz, ab and y or xq / xs): the same launches and bits, those that do not depend on each other side by side.
+struct GdnCall {
+  GdnChunkBuffers b;
+  uint32_t pos = 0, C = 0;
+};
+void gdn_calls_q4(prefill::Context& cx, prefill::KernelCache& kc, std::span<const GdnCall> calls);
 
 }  // namespace runtime::qwen4exp

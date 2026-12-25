@@ -365,12 +365,37 @@ MuseTpEngine::~MuseTpEngine() {
     if (l) l->host_synchronize();
 }
 
-void MuseTpEngine::fail(const std::string& what) {
+void MuseTpEngine::call_failed() {
   broken_ = true;
-  if (slots() == 1)
-    throw std::runtime_error("muse tp: " + what + ". The session's state is not valid; reset first.");
-  lost_.assign(slots(), true);
-  throw std::runtime_error("muse tp: " + what + ". No request's state is valid; reset every request.");
+  if (call_slots_.empty()) lost_[active_slot()] = true;
+  for (uint32_t s : call_slots_) lost_[s] = true;
+  call_slots_.clear();
+}
+
+void MuseTpEngine::fail(const std::string& what) {
+  call_failed();
+  throw std::runtime_error("muse tp: " + what + ". The call's requests have no valid state; reset or restore each.");
+}
+
+void MuseTpEngine::need_state(uint32_t slot) const {
+  if (lost_.at(slot))
+    throw std::runtime_error("muse tp: the request's state is not valid (an all-reduce failed or its prompt pass was "
+                             "stopped); reset or restore it first");
+}
+
+void MuseTpEngine::restart_crossings() {
+  for (uint32_t r = 0; r < 2; ++r) {
+    for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), kv_copy_[r].get()})
+      if (l && !l->host_synchronize(prefill_timeout_ns_))
+        throw std::runtime_error("muse tp: card " + std::to_string(r) + "'s failed prompt pass is still running");
+    if (pending_[r]) {   // a step's waits for the other card are bounded
+      if (!cards_[r]->fence_.wait_for(timeout_ns_))
+        throw std::runtime_error("muse tp: card " + std::to_string(r) + "'s failed step is still running");
+      pending_[r] = false;
+    }
+  }
+  for (auto& e : cards_) e->reset_tp_crossings();
+  broken_ = false;
 }
 
 void MuseTpEngine::check_crossings(const char* what) {
@@ -384,25 +409,52 @@ void MuseTpEngine::check_crossings(const char* what) {
 }
 
 void MuseTpEngine::run_lists(std::array<l0::CmdList*, 2> lists, const char* what, bool do_check) {
-  if (broken_) throw std::runtime_error("muse tp: an all-reduce failed earlier in this session; reset first");
+  // A call that failed left the crossings out of step: they start from zero once its lists have ended. The requests
+  // that were not in it kept their state and go on here.
+  if (broken_) restart_crossings();
   const int drop = std::exchange(drop_, -1);
+  const int refuse = std::exchange(refuse_, -1);
   auto submit = [&](uint32_t r) {
-    if (int(r) != drop) cards_[r]->q_.execute(*lists[r], &cards_[r]->fence_);
+    if (int(r) == drop) return;
+    if (int(r) == refuse)
+      throw std::runtime_error("muse tp: card " + std::to_string(r) + "'s list refused (refuse_next)");
+    cards_[r]->q_.execute(*lists[r], &cards_[r]->fence_);
+    pending_[r] = true;
   };
   side_.start([&] { submit(1); });
+  std::exception_ptr err;
   try {
     submit(0);
   } catch (...) {
-    side_.join();
-    throw;
+    err = std::current_exception();
   }
-  side_.join();
+  try {
+    side_.join();
+  } catch (...) {
+    if (!err) err = std::current_exception();
+  }
+  if (err) {   // one card's list without the other's: the crossings are out of step
+    call_failed();
+    std::rethrow_exception(err);
+  }
   for (uint32_t r = 0; r < 2; ++r) {
-    if (int(r) != drop && !cards_[r]->fence_.wait_for(timeout_ns_))
+    if (!pending_[r]) continue;
+    bool ended = false;
+    try {
+      ended = cards_[r]->fence_.wait_for(timeout_ns_);
+    } catch (...) {   // the wait itself failed: the list's end is unknown, as after a wait that ran out
+      call_failed();
+      throw;
+    }
+    if (!ended)
       fail(std::string(what) + " on card " + std::to_string(r) + " did not finish within " +
            std::to_string(timeout_ns_ / 1000000ull) + " ms");
+    pending_[r] = false;
   }
+  if (drop >= 0 && !do_check)   // a list without crossings: nothing else notices the card that did not run
+    fail(std::string(what) + ": card " + std::to_string(drop) + "'s list was not submitted (drop_next)");
   if (do_check) check_crossings(what);
+  call_slots_.clear();
 }
 
 void MuseTpEngine::select_slot(uint32_t slot) {
@@ -418,18 +470,19 @@ void MuseTpEngine::set_deterministic(bool on) {
 }
 
 void MuseTpEngine::reset() {
-  for (auto& e : cards_) e->reset();
-  if (slots() > 1 && broken_) {
-    lost_[active_slot()] = false;
-    if (std::find(lost_.begin(), lost_.end(), true) != lost_.end()) return;
-  }
-  if (slots() == 1 || broken_) {
+  // After a failed call its lists end before any buffer is written, and the crossings start from zero on both cards.
+  if (broken_) {
+    restart_crossings();
+  } else if (slots() == 1) {
     for (auto& e : cards_) e->reset_tp_crossings();
   }
-  broken_ = false;
+  for (auto& e : cards_) e->reset();
+  lost_[active_slot()] = false;
+  call_slots_.clear();
 }
 
 uint32_t MuseTpEngine::step(uint32_t id, uint32_t pos) {
+  need_state(active_slot());
   if (pos >= max_len()) throw std::out_of_range("muse tp: position " + std::to_string(pos) + " past max_len");
   Control c{};
   c.pos = pos;
@@ -440,7 +493,10 @@ uint32_t MuseTpEngine::step(uint32_t id, uint32_t pos) {
     c.deep_cur[16] = active_slot();
     c.deep_cur[32] = max_len();
   }
-  for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
+  for (auto& e : cards_) {
+    std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
+    e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, pos + 1);   // before the list: it may fail part way
+  }
   run_lists({cards_[0]->tap_list_ ? cards_[0]->tap_list_.get() : &cards_[0]->list_,
              cards_[1]->tap_list_ ? cards_[1]->tap_list_.get() : &cards_[1]->list_},
             "a decode step");
@@ -462,11 +518,13 @@ uint32_t MuseTpEngine::step(uint32_t id, uint32_t pos) {
 }
 
 std::vector<uint32_t> MuseTpEngine::generate(uint32_t n, double* seconds) {
+  need_state(active_slot());
   uint32_t pos = position();
   if (pos + n > max_len()) throw std::out_of_range("muse tp: generating past max_len");
   uint32_t cur_tok = head_id();
   std::vector<uint32_t> out;
   out.reserve(n);
+  for (auto& e : cards_) e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, pos + n);
   const auto t0 = std::chrono::steady_clock::now();
   for (uint32_t i = 0; i < n; ++i) {
     Control c{};
@@ -496,6 +554,7 @@ std::vector<uint32_t> MuseTpEngine::generate(uint32_t n, double* seconds) {
 }
 
 void MuseTpEngine::profile_step(std::map<std::string, double>& profile) {
+  need_state(active_slot());
   Control c{};
   c.pos = position();
   c.n_active = 1;
@@ -533,10 +592,14 @@ void MuseTpEngine::verify(const std::vector<uint32_t>& ids, std::vector<float>& 
 }
 
 void MuseTpEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float>& logits_out) {
+  need_state(active_slot());
   const uint32_t n = uint32_t(ids.size());
   if (n == 0 || n > 16) throw std::invalid_argument("muse tp: verify expects 1..16 ids");
   if (position() + n > max_len()) throw std::out_of_range("muse tp: verify past max_len");
-  for (auto& e : cards_) e->cur().spec_verified_n = n;
+  for (auto& e : cards_) {
+    e->cur().spec_verified_n = n;
+    e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, position() + n);   // before the list: it may fail part way
+  }
   if (n == 1) {
     Control c{};
     c.pos = position();
@@ -558,9 +621,9 @@ void MuseTpEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<flo
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  const uint32_t rg = deterministic() ? 0u : MuseEngine::shared_rg_for(M);
-  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, rg > 1u),
-                                    &cards_[1]->ensure_verify_list(M, rg > 1u)};
+  const bool shared = lead().shares_blocks(M, position(), position() + n - 1);
+  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, shared),
+                                    &cards_[1]->ensure_verify_list(M, shared)};
   Control c{};
   c.pos = position();
   c.n_active = n;
@@ -578,7 +641,6 @@ void MuseTpEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<flo
     }
     c.deep_cur[32] = max_len();
   }
-  c.deep_cur[33] = rg;
   for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
   run_lists(lists, "a verify step");
   read_verify_logits_merged(n, logits_out);
@@ -586,10 +648,14 @@ void MuseTpEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<flo
 }
 
 std::vector<uint32_t> MuseTpEngine::verify_spec_greedy(const std::vector<uint32_t>& ids) {
+  need_state(active_slot());
   const uint32_t n = uint32_t(ids.size());
   if (n == 0 || n > 16) throw std::invalid_argument("muse tp: verify expects 1..16 ids");
   if (position() + n > max_len()) throw std::out_of_range("muse tp: verify past max_len");
-  for (auto& e : cards_) e->cur().spec_verified_n = n;
+  for (auto& e : cards_) {
+    e->cur().spec_verified_n = n;
+    e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, position() + n);   // before the list: it may fail part way
+  }
   if (n == 1) {
     Control c{};
     c.pos = position();
@@ -612,9 +678,9 @@ std::vector<uint32_t> MuseTpEngine::verify_spec_greedy(const std::vector<uint32_
   }
   uint32_t M = 2;
   while (M < n) M <<= 1;
-  const uint32_t rg = deterministic() ? 0u : MuseEngine::shared_rg_for(M);
-  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, rg > 1u),
-                                    &cards_[1]->ensure_verify_list(M, rg > 1u)};
+  const bool shared = lead().shares_blocks(M, position(), position() + n - 1);
+  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, shared),
+                                    &cards_[1]->ensure_verify_list(M, shared)};
   Control c{};
   c.pos = position();
   c.n_active = n;
@@ -632,7 +698,6 @@ std::vector<uint32_t> MuseTpEngine::verify_spec_greedy(const std::vector<uint32_
     }
     c.deep_cur[32] = max_len();
   }
-  c.deep_cur[33] = rg;
   for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
   run_lists(lists, "a verify step");
   const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
@@ -667,12 +732,15 @@ std::vector<uint32_t> MuseTpEngine::verify_rows(const std::vector<RowRun>& runs,
   uint32_t total = 0;
   for (const RowRun& r : runs) {
     if (r.slot >= slots()) throw std::out_of_range("muse tp: verify_rows slot out of range");
+    need_state(r.slot);
     if (r.ids.empty()) throw std::invalid_argument("muse tp: verify_rows empty run");
     if (position_of(r.slot) + uint32_t(r.ids.size()) > max_len())
       throw std::out_of_range("muse tp: verify_rows past max_len");
     total += uint32_t(r.ids.size());
   }
   if (total == 0 || total > 16) throw std::invalid_argument("muse tp: verify_rows expects 1..16 total rows");
+  // before any request's rows are counted: a failed call that still runs refuses this one whole, with no request named
+  if (broken_) restart_crossings();
   uint32_t M = 2;
   while (M < total) M <<= 1;
   Control c{};
@@ -698,17 +766,13 @@ std::vector<uint32_t> MuseTpEngine::verify_rows(const std::vector<RowRun>& runs,
     c.deep_cur[16 + i] = c.deep_cur[16];
   }
   c.deep_cur[32] = max_len();
-  const uint32_t cand_rg = deterministic() ? 0u : MuseEngine::shared_rg_for(M);
-  bool can_share = cand_rg > 1u;
-  for (uint32_t g0 = 0; can_share && g0 < total; g0 += cand_rg) {
-    const uint32_t gend = std::min(g0 + cand_rg, total);
-    for (uint32_t r = g0 + 1; r < gend; ++r)
-      if (c.deep_cur[16 + r] != c.deep_cur[16 + g0]) can_share = false;
-  }
-  c.deep_cur[33] = can_share ? cand_rg : 0u;
-  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, can_share),
-                                    &cards_[1]->ensure_verify_list(M, can_share)};
+  // one request's rows, a run of positions
+  const bool shared = runs.size() == 1 && lead().shares_blocks(M, c.deep_cur[0], c.deep_cur[total - 1]);
+  std::array<l0::CmdList*, 2> lists{&cards_[0]->ensure_verify_list(M, shared),
+                                    &cards_[1]->ensure_verify_list(M, shared)};
   for (auto& e : cards_) std::memcpy(e->ctrl_in_host_->ptr(), &c, sizeof(Control));
+  call_slots_.clear();   // a failure of this step takes these requests' state, no other's
+  for (const RowRun& r : runs) call_slots_.push_back(r.slot);
   run_lists(lists, "a batched verify step");
   const auto* out0 = cards_[0]->ctrl_out_host_->as<Control>();
   const auto* out1 = cards_[1]->ctrl_out_host_->as<Control>();
@@ -732,6 +796,8 @@ void MuseTpEngine::commit_slot(uint32_t slot, uint32_t keep_n, uint32_t row_off)
     for (auto& e : cards_) e->drafter_->select_slot(slot);
     std::array<l0::CmdList*, 2> proj{&cards_[0]->drafter_->prepare_project_commit(p, keep_n, row_off),
                                      &cards_[1]->drafter_->prepare_project_commit(p, keep_n, row_off)};
+    if (broken_) restart_crossings();
+    call_slots_.assign(1, slot);   // a failure of this commit takes this request's state
     run_lists(proj, "dflash project_commit", /*check_crossings=*/false);
     for (auto& e : cards_) e->drafter_->select_slot(keep_slot);
   }
@@ -766,6 +832,7 @@ void MuseTpEngine::attach_drafter(const std::string& draft_snapshot) {
 
 const dflash::DFlashDraftOut& MuseTpEngine::propose(uint32_t anchor, uint32_t k, float temperature, uint64_t seed) {
   if (!has_drafter()) throw std::runtime_error("muse tp: propose called without attached drafter");
+  need_state(active_slot());
   const uint32_t pos = position();
   std::array<l0::CmdList*, 2> lists{&cards_[0]->drafter_->prepare_draft(anchor, pos, k, temperature, seed),
                                     &cards_[1]->drafter_->prepare_draft(anchor, pos, k, temperature, seed)};
@@ -806,20 +873,14 @@ void MuseTpEngine::invoke_mid_hook(uint32_t hook_pos) {
 
 uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
                                std::map<std::string, double>* profile, uint32_t chunk_rows) {
-  if (broken_) throw std::runtime_error("muse tp: an all-reduce failed earlier in this session; reset first");
+  need_state(active_slot());
+  if (broken_) restart_crossings();   // another request's failed call: its lists end before this pass starts
   const uint32_t P = uint32_t(ids.size());
   const uint32_t start = position();
   const uint32_t end = start + P;
   if (P == 0 || end > max_len()) throw std::out_of_range("muse tp: a prompt of " + std::to_string(P) + " ids");
 
   for (auto& e : cards_) e->ensure_tp_prefill_scratch();
-
-  // Default chunk sizing: split 1k..4k prompts into 2 chunks so 2-chunk-in-flight hides all 104 P2P DMAs;
-  // prompts > 4k naturally produce >= 2 chunks at 4096 rows. Respect explicit chunk_rows, --deterministic, and hooks.
-  const uint32_t chunk_limit =
-      (chunk_rows == 0 && !deterministic() && !block_hook_ && P >= 1024u && P <= kPfC)
-          ? ((P / 2u + 255u) & ~255u)
-          : std::clamp(chunk_rows ? chunk_rows : kPfC, 1u, kPfC);
 
   const bool grid_on = restore_grid_on();
   const auto t0 = std::chrono::steady_clock::now();
@@ -830,31 +891,21 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
     bool hook_after = false;
   };
   std::vector<ChunkPlan> chunks;
-  for (uint32_t off = 0; off < P;) {
-    const uint32_t c0 = start + off;
-    const uint32_t C = block_hook_
-                           ? runtime::prefill_chunk_rows(c0, P - off, chunk_limit, true, kBlock, false, 0, grid_on)
-                           : std::min(chunk_limit, P - off);
-    ChunkPlan cp{off, c0, C};
-    if (has_drafter()) {
-      if (block_hook_) {
-        cp.tap_rows = std::min(C, kDflashRing);
-        cp.tap_row0 = C - cp.tap_rows;
-      } else {
-        const uint32_t win_start = end > kDflashRing ? end - kDflashRing : 0u;
-        const uint32_t a = std::max(c0, win_start);
-        const uint32_t b = c0 + C;
-        if (a < b) {
-          cp.tap_row0 = a - c0;
-          cp.tap_rows = b - a;
-        }
-      }
-    }
-    const uint32_t c_end = c0 + C;
-    cp.hook_after = block_hook_ && c_end < end && runtime::prefill_hook_point(c_end, end, kBlock, grid_on);
-    chunks.push_back(cp);
-    off += C;
-  }
+  // A call of 1,024 to 4,096 ids is split in two so two chunks in flight hide the crossings; longer ones give two
+  // chunks at 4096 rows anyway (prefill_chunk_limit).
+  for_prefill_chunks(start, P, chunk_rows, bool(block_hook_), grid_on, deterministic(), 2,
+                     [&](uint32_t off, uint32_t c0, uint32_t C) {
+                       ChunkPlan cp{off, c0, C};
+                       if (has_drafter()) {
+                         const TapRows tap = prefill_tap_rows(c0, C, end, bool(block_hook_));
+                         cp.tap_row0 = tap.row0;
+                         cp.tap_rows = tap.rows;
+                       }
+                       const uint32_t c_end = c0 + C;
+                       cp.hook_after =
+                           block_hook_ && c_end < end && runtime::prefill_hook_point(c_end, end, kBlock, grid_on);
+                       chunks.push_back(cp);
+                     });
   const uint32_t n = uint32_t(chunks.size());
 
   // Stage all prompt ids, per-chunk Controls (+ final head Control), and any media rows into host USM once so
@@ -877,11 +928,14 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
     cs[n].n_active = 1;
   }
 
+  // A chunk's image rows are staged in host memory when its first unit is recorded, in its lane's half of each card's
+  // staging (stage_chunk below): the staging holds two chunks' rows, not the prompt's.
   std::vector<std::vector<MuseEngine::MediaSlice>> chunk_media(n);
   const auto& media = lead().cur().media;
+  size_t media_lane_bytes = 0;
   if (media && !media->rows.empty()) {
     const uint32_t H = desc().hidden;
-    size_t total_bytes = 0;
+    std::vector<size_t> chunk_bytes(n, 0);
     for (uint32_t j = 0; j < n; ++j) {
       const uint32_t c0 = chunks[j].pos, C = chunks[j].C;
       for (const PromptMedia::Rows& img : media->rows) {
@@ -892,32 +946,33 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
         const uint32_t b = std::min(c0 + C, img.at + img_rows);
         if (a < b) {
           const size_t bytes = size_t(b - a) * H * 2;
-          chunk_media[j].push_back({a - c0, total_bytes, bytes});
-          total_bytes += bytes;
+          chunk_media[j].push_back({a - c0, chunk_bytes[j], bytes});
+          chunk_bytes[j] += bytes;
         }
       }
+      media_lane_bytes = std::max(media_lane_bytes, chunk_bytes[j]);
     }
-    if (total_bytes > 0) {
-      for (uint32_t r = 0; r < 2; ++r) {
-        if (!cards_[r]->media_stage_ || cards_[r]->media_stage_->size() < total_bytes)
-          cards_[r]->media_stage_ = std::make_unique<l0::Mem>(cards_[r]->ctx_, l0::MemKind::Host, total_bytes);
-        for (uint32_t j = 0; j < n; ++j) {
-          const uint32_t c0 = chunks[j].pos, C = chunks[j].C;
-          size_t idx = 0;
-          for (const PromptMedia::Rows& img : media->rows) {
-            const uint32_t img_rows = uint32_t(img.bf16.size() / H);
-            const uint32_t a = std::max(c0, img.at);
-            const uint32_t b = std::min(c0 + C, img.at + img_rows);
-            if (a < b) {
-              const auto& ms = chunk_media[j][idx++];
-              std::memcpy(static_cast<char*>(cards_[r]->media_stage_->ptr()) + ms.stage_off,
-                          img.bf16.data() + size_t(a - img.at) * H, ms.bytes);
-            }
-          }
-        }
-      }
+    for (uint32_t j = 0; j < n; ++j)
+      for (MuseEngine::MediaSlice& ms : chunk_media[j]) ms.stage_off += size_t(j & 1u) * media_lane_bytes;
+    for (uint32_t r = 0; media_lane_bytes > 0 && r < 2; ++r) {
+      if (!cards_[r]->media_stage_ || cards_[r]->media_stage_->size() < 2 * media_lane_bytes)
+        cards_[r]->media_stage_ = std::make_unique<l0::Mem>(cards_[r]->ctx_, l0::MemKind::Host, 2 * media_lane_bytes);
     }
   }
+  const auto stage_chunk = [&](uint32_t j) {
+    const uint32_t c0 = chunks[j].pos, C = chunks[j].C, H = desc().hidden;
+    size_t idx = 0;
+    for (const PromptMedia::Rows& img : media->rows) {
+      const uint32_t img_rows = uint32_t(img.bf16.size() / H);
+      const uint32_t a = std::max(c0, img.at);
+      const uint32_t b = std::min(c0 + C, img.at + img_rows);
+      if (a >= b) continue;
+      const MuseEngine::MediaSlice& ms = chunk_media[j][idx++];
+      for (uint32_t r = 0; r < 2; ++r)
+        std::memcpy(static_cast<char*>(cards_[r]->media_stage_->ptr()) + ms.stage_off,
+                    img.bf16.data() + size_t(a - img.at) * H, ms.bytes);
+    }
+  };
 
   const uint32_t kCrossings = 2 * desc().layers;
   const uint32_t events = (4 * kCrossings + 2) * n;
@@ -935,13 +990,26 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
     if (!compute_[r]) compute_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(cards_[r]->ctx_));
     if (!copy_[r]) copy_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(cards_[r]->ctx_));
   }
+  // Releases every list that waits on an event that will not come; true once every list, the hooks' K/V stores too,
+  // has ended.
   const auto drain = [&] {
     for (uint32_t i = 0; i < events; ++i) pool.host_signal(i);
-    for (uint32_t r = 0; r < 2; ++r) {
-      compute_[r]->host_synchronize(prefill_timeout_ns_);
-      copy_[r]->host_synchronize(prefill_timeout_ns_);
-    }
+    bool idle = true;
+    for (uint32_t r = 0; r < 2; ++r)
+      for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), kv_copy_[r].get()})
+        if (l) idle = l->host_synchronize(prefill_timeout_ns_) && idle;
+    return idle;
   };
+  // Every list ended by itself: a unit in flight waits only for rows whose send is recorded too.
+  // The first list that runs out of time ends the wait: the events are released next.
+  const auto at_rest = [&] {
+    for (uint32_t r = 0; r < 2; ++r)
+      for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), kv_copy_[r].get()})
+        if (l && !l->host_synchronize(prefill_timeout_ns_)) return false;
+    return true;
+  };
+  // The chunks write K/V up to the prompt's end whether or not the pass ends: reset() clears that far.
+  for (auto& e : cards_) e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, end);
 
   std::array<std::unique_ptr<MuseEngine::Prof>, 2> profs;
   if (profile) profs[0] = std::make_unique<MuseEngine::Prof>(cards_[0]->ctx_, std::max(8192u, 2048u * n));
@@ -958,7 +1026,21 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
     const uint32_t u = st.units++;
     const uint32_t li = j & 1u;
     const ChunkPlan& cp = chunks[j];
+    if (u == 0 && !chunk_media[j].empty()) {
+      // The lane's staging was chunk j - 2's: both cards have copied its rows once that chunk's first crossing is
+      // ready.
+      for (uint32_t r = 0; j >= 2 && !chunk_media[j - 2].empty() && r < 2; ++r) {
+        if (!pool.host_wait(4 * (kCrossings * (j - 2)) + r, prefill_timeout_ns_)) {
+          drain();
+          fail("prefill chunk " + std::to_string(j - 2) + " did not start within " +
+               std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
+        }
+      }
+      stage_chunk(j);
+    }
     for (uint32_t r = 0; r < 2; ++r) {
+      if (!walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+        throw std::runtime_error("muse tp: the walk stopped (throw_in_walk)");
       MuseEngine& e = *cards_[r];
       l0::CmdList& cl = *compute_[r];
       // Wait for peer to finish using lane `li` from chunk j - 2 before overwriting peer's lane `li` landing.
@@ -968,6 +1050,8 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
         cl.wait_event(sent(j, prev, 1 - r));
         cl.wait_event(sent(j, prev, r));
       }
+      if (walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+        throw std::runtime_error("muse tp: the walk stopped (throw_in_walk)");
       void* part_out = e.record_tp_prefill_unit(
           cl, li, u, cp.pos, cp.C, pf_ids_host_[r]->as<uint32_t>() + cp.off,
           pf_ctrl_host_[r]->as<Control>() + j, chunk_media[j], cp.tap_row0, cp.tap_rows, profs[r].get());
@@ -987,59 +1071,68 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
     if (u == kCrossings) st.done = true;
   };
 
-  // Interleave two chunks in flight: lead_j runs unit u (writing layer l's KV and starting P2P DMA), then lag_j runs
-  // unit u behind it (reading layer l's KV while lead_j's DMA completes in the background).
-  uint32_t lead_j = 0, lag_j = 1;
-  while (lead_j < n) {
-    if (!lanes[lead_j].done) unit(lead_j);
-    if (lanes[lead_j].done) {
-      // Bound in-flight chunks and apply prefill_timeout_ns_ per chunk rather than cumulatively across 474k-1M prompts:
-      // chunk lead_j - 2 already had to finish before lead_j began lane (lead_j & 1), so waiting here adds zero bubble.
-      if (lead_j >= 2u) {
-        if (!pool.host_wait(done_idx(lead_j - 2u, 0), prefill_timeout_ns_) ||
-            !pool.host_wait(done_idx(lead_j - 2u, 1), prefill_timeout_ns_)) {
-          drain();
-          fail("prefill chunk " + std::to_string(lead_j - 2u) + " did not finish within " +
-               std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
-        }
-      }
-      const ChunkPlan& cp = chunks[lead_j];
-      const bool need_sync = (has_drafter() && cp.tap_rows > 0) || cp.hook_after;
-      if (need_sync) {
-        if (!pool.host_wait(done_idx(lead_j, 0), prefill_timeout_ns_) ||
-            !pool.host_wait(done_idx(lead_j, 1), prefill_timeout_ns_)) {
-          drain();
-          fail("prefill chunk " + std::to_string(lead_j) + " did not finish within " +
-               std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
-        }
-        if (has_drafter() && cp.tap_rows > 0) project_prefill_both(cp.pos + cp.tap_row0, cp.tap_rows, lead_j & 1u);
-        if (cp.hook_after) {
-          try {
-            invoke_mid_hook(cp.pos + cp.C);
-          } catch (...) {
+  // Whatever leaves the walk - the hook's stop (a cancelled request), a wait that ran out, a kernel binary that is
+  // missing at its first use, a refused append - leaves chunks in flight over the request's rings and K/V: its state
+  // is lost, and every list is waited for before the error goes on. The prompt pass's rows cross on the
+  // copy engine, not through the steps' mailboxes, so once both cards are idle no crossing is open and the other
+  // requests go on; lists that did not end are waited for again before the next call (restart_crossings).
+  try {
+    // Interleave two chunks in flight: lead_j runs unit u (writing layer l's KV and starting P2P DMA), then lag_j runs
+    // unit u behind it (reading layer l's KV while lead_j's DMA completes in the background).
+    uint32_t lead_j = 0, lag_j = 1;
+    while (lead_j < n) {
+      if (!lanes[lead_j].done) unit(lead_j);
+      if (lanes[lead_j].done) {
+        // Bound in-flight chunks and apply prefill_timeout_ns_ per chunk rather than cumulatively across 474k-1M
+        // prompts: chunk lead_j - 2 already had to finish before lead_j began lane (lead_j & 1), so waiting here adds
+        // zero bubble.
+        if (lead_j >= 2u) {
+          if (!pool.host_wait(done_idx(lead_j - 2u, 0), prefill_timeout_ns_) ||
+              !pool.host_wait(done_idx(lead_j - 2u, 1), prefill_timeout_ns_)) {
             drain();
-            broken_ = true;
-            throw;
+            fail("prefill chunk " + std::to_string(lead_j - 2u) + " did not finish within " +
+                 std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
           }
         }
+        const ChunkPlan& cp = chunks[lead_j];
+        const bool need_sync = (has_drafter() && cp.tap_rows > 0) || cp.hook_after;
+        if (need_sync) {
+          if (!pool.host_wait(done_idx(lead_j, 0), prefill_timeout_ns_) ||
+              !pool.host_wait(done_idx(lead_j, 1), prefill_timeout_ns_)) {
+            drain();
+            fail("prefill chunk " + std::to_string(lead_j) + " did not finish within " +
+                 std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
+          }
+          if (has_drafter() && cp.tap_rows > 0) project_prefill_both(cp.pos + cp.tap_row0, cp.tap_rows, lead_j & 1u);
+          if (cp.hook_after) invoke_mid_hook(cp.pos + cp.C);
+        }
+        lead_j = lag_j;
+        lag_j = lag_j + 1;
+        continue;
       }
-      lead_j = lag_j;
-      lag_j = lag_j + 1;
-      continue;
+      if (lag_j < n && !lanes[lag_j].done && lanes[lag_j].units < lanes[lead_j].units) unit(lag_j);
     }
-    if (lag_j < n && !lanes[lag_j].done && lanes[lag_j].units < lanes[lead_j].units) unit(lag_j);
-  }
 
-  // Final token's head + vocab-sharded argmax on both cards.
-  for (uint32_t r = 0; r < 2; ++r) {
-    cards_[r]->record_tp_prefill_head(*compute_[r], (n - 1) & 1u, chunks.back().C - 1,
-                                      pf_ctrl_host_[r]->as<Control>() + n);
-  }
-  for (uint32_t r = 0; r < 2; ++r) {
-    if (!compute_[r]->host_synchronize(prefill_timeout_ns_) || !copy_[r]->host_synchronize(prefill_timeout_ns_)) {
-      drain();
-      fail("the prompt pass did not finish within " + std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
+    // Final token's head + vocab-sharded argmax on both cards.
+    for (uint32_t r = 0; r < 2; ++r) {
+      cards_[r]->record_tp_prefill_head(*compute_[r], (n - 1) & 1u, chunks.back().C - 1,
+                                        pf_ctrl_host_[r]->as<Control>() + n);
     }
+    for (uint32_t r = 0; r < 2; ++r) {
+      if (!compute_[r]->host_synchronize(prefill_timeout_ns_) || !copy_[r]->host_synchronize(prefill_timeout_ns_)) {
+        drain();
+        fail("the prompt pass did not finish within " + std::to_string(prefill_timeout_ns_ / 1000000ull) + " ms");
+      }
+    }
+  } catch (...) {
+    lost_[active_slot()] = true;
+    bool idle = false;
+    try {   // the lists end by themselves; the events are released only for one that does not
+      idle = at_rest() || drain();
+    } catch (...) {
+    }
+    if (!idle) broken_ = true;
+    throw;
   }
   if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   if (profs[0]) {
@@ -1074,6 +1167,7 @@ size_t MuseTpEngine::kv_bytes(uint32_t positions) const {
 }
 
 void MuseTpEngine::save_state(void* host) {
+  need_state(active_slot());
   auto* dst = static_cast<uint8_t*>(host);
   const uint32_t pos = in_mid_hook_ ? mid_hook_pos_ : position();
   const size_t rb = cards_[0]->rings_state_bytes();
@@ -1101,6 +1195,11 @@ void MuseTpEngine::save_state(void* host) {
 
 void MuseTpEngine::load_state(const void* host, uint32_t pos) {
   if (pos > max_len()) throw std::out_of_range("muse tp: load_state pos past max_len");
+  // A restore replaces the request's state, so it ends a failure as reset() does. The K/V rows on the cards stay: the
+  // caller loads those it counts on (load_kv), and a failed call wrote only its own requests' rows.
+  if (broken_) restart_crossings();
+  lost_[active_slot()] = false;
+  call_slots_.clear();
   const auto* src = static_cast<const uint8_t*>(host);
   const size_t rb = cards_[0]->rings_state_bytes();
   cards_[0]->load_rings(src, pos);
@@ -1122,6 +1221,7 @@ void MuseTpEngine::load_state(const void* host, uint32_t pos) {
 
 void MuseTpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   if (begin > end || end > max_len()) throw std::out_of_range("muse tp: save_kv range out of bounds");
+  need_state(active_slot());
   const uint32_t count = end - begin;
   if (count == 0) return;
   auto* dst = static_cast<uint8_t*>(host);

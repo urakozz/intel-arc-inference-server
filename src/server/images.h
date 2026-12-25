@@ -1,9 +1,9 @@
 #pragma once
 
-// A request's images on the server side (the vision input of the qwen4exp models, Qwen3.8-27B and Inkling 2 Mini): the
-// vision side's answer for an image part, and the encoded prompt with each image's one pad expanded - the ids the
-// engine prefills, the ids the prefix cache matches, the M-RoPE positions and the embedding rows the image's features
-// replace (runtime::PromptMedia).
+// A request's images on the server side (the vision input of the qwen4exp models, Qwen3.8-27B, Inkling 2 Mini and Muse
+// Glimmer 1.5): the vision side's answer for an image part, and the encoded prompt with each image's one pad expanded -
+// the ids the engine prefills, the ids the prefix cache matches, the M-RoPE positions and the embedding rows the
+// image's features replace (runtime::PromptMedia).
 
 #include <array>
 #include <atomic>
@@ -41,11 +41,14 @@ class VisionIface {
     double decode_s = 0, tower_s = 0;   // encode()'s decode and tower run (0: the features were kept)
   };
   // the features kept: about 60 images of 1,920 x 1,080 on the Qwen models (2,040 tokens, 8.4 MB each at Qwen3.8-27B's
-  // width), 85 on Inkling 2 Mini (1,296 tokens, 6 MB each)
+  // width), 85 on Inkling 2 Mini (1,296 tokens, 6 MB each). A side whose rows are wider keeps as many pictures in more
+  // bytes (kept_limit_): at Muse Glimmer 1.5's width a 1,920 x 1,080 picture is 2,691 tokens, 35.8 MB, and 512 MiB
+  // would hold 14 - a chat with more screenshots would run the tower on every one of them again each turn.
   static constexpr size_t kKeptBytes = size_t(512) << 20;
   // The features alive at once: kept, and held by the requests and their slots (runtime::PromptMedia shares them, not a
   // copy). A fresh image's features past it drop the least recently used kept ones; still past it, the image is
-  // std::bad_alloc (the request's 503). 4 GiB: 8 requests of 64 screenshots of 1,920 x 1,080 at Qwen3.8-27B's width.
+  // std::bad_alloc (the request's 503). 4 GiB: 8 requests of 64 screenshots of 1,920 x 1,080 at Qwen3.8-27B's width; a
+  // side whose rows are wider sets live_limit_ to as many pictures.
   static constexpr uint64_t kLiveBytes = uint64_t(4) << 30;
   // The host memory the decodes in flight hold (each one's decode and preprocess at their peak, from its header): a
   // decode waits while the ones running and it would pass this, and the decodes waiting go in the order they came. A
@@ -102,6 +105,7 @@ class VisionIface {
   virtual Decoded decode(const std::string& url) = 0;
   virtual std::vector<uint16_t> run(Decoded& d) = 0;
   uint64_t live_limit_ = kLiveBytes;   // (a test sets it lower)
+  uint64_t kept_limit_ = kKeptBytes;
 
  private:
   std::optional<Image> kept(const std::array<uint8_t, 32>& key);   // the features kept for `key`, used now
@@ -139,7 +143,9 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
 // The same for Inkling 2 Mini: its chat template writes `<|content_image|><|unused_200054|><|end_message|>` an image
 // part and the processor expands the one pad to the image's token count (t * h * w / merge^2 here: the tower's grid
 // of merged tokens). The text model's positions are the token index - image tokens are ordinary positions - so the
-// media has no positions (pos empty, shift 0), only the rows; the keys are expand_images'. Throws
+// media has no positions (pos empty, shift 0), only the rows; the keys are expand_images'. Muse Glimmer 1.5 takes the
+// same form with `wrap`: its renderer writes one `<|patch|>` an image part, expanded to `<|image_start|>`, the image's
+// tokens and `<|image_end|>`; the two markers are text ids and keys, the rows start after the first. Throws
 // std::invalid_argument when the prompt's pads are not one an image.
 ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images,
                                   uint32_t pad, uint32_t merge, std::pair<uint32_t, uint32_t> wrap = {0, 0});

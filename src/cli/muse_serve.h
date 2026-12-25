@@ -59,8 +59,11 @@ struct MuseEngineAdapterT : server::EngineIface {
   }
 
   void set_live_costs(server::LiveCost* live) { live_ = live; }
-  void set_draft_stop(bool on) {
+  // `deepest`: a drafting round proposes the deepest block whatever K the policy asks - a one-request server's rule
+  // (drafts_deepest). The scheduler of several requests holds a row to the K it asked for.
+  void set_draft_stop(bool on, bool deepest = true) {
     stop_ = on;
+    deepest_ = on && deepest;
     calib_ = server::DraftCalib{server::kMuseDflash2CalibSeed, 30.0};
   }
   void set_lookup(bool on) { lookup_ = on; }
@@ -123,10 +126,9 @@ struct MuseEngineAdapterT : server::EngineIface {
 
   // --- DFlash 2 speculative decoding ---
   uint32_t mtp_k() override { return k_; }
-  // With the draft stop every drafting round proposes the deepest block (step_many), so the drafts verified may
-  // exceed the K asked.
+  // Where a round proposes the deepest block (set_draft_stop), the drafts verified may exceed the K asked.
   uint32_t drafted(uint32_t k) override { return stop_ ? verified_ : std::min(k, verified_); }
-  bool drafts_deepest() override { return k_ > 0 && stop_; }
+  bool drafts_deepest() override { return k_ > 0 && deepest_; }
   uint32_t dflash_window() override { return lookup_ && k_ > 0 ? kLookupWindow : 0; }
   uint64_t drafter_key() override { return eng.drafter_key(); }
 
@@ -154,8 +156,8 @@ struct MuseEngineAdapterT : server::EngineIface {
     const uint32_t n = eng.position();
     const uint32_t left = eng.max_len() > n ? eng.max_len() - n : 0;
     const uint32_t room = left > 1 ? std::min(kMaxK, left - 1) : 0;
-    // The draft stop cuts the block where the drafter is unsure: any K the policy asks drafts the deepest block.
-    if (stop_ && k_req > 0) k_req = k_;
+    // The draft stop cuts the block where the drafter is unsure, so a one-request server drafts the deepest block.
+    if (deepest_ && k_req > 0) k_req = k_;
     uint32_t k = std::min({k_req, k_, room});
     verified_ = k;
     if (k == 0) {
@@ -376,7 +378,7 @@ struct MuseEngineAdapterT : server::EngineIface {
   uint32_t k_ = 0;
   uint32_t verified_ = 0;
   server::LiveCost* live_ = nullptr;
-  bool stop_ = false;
+  bool stop_ = false, deepest_ = false;
   bool lookup_ = false;
   server::DraftCalib calib_;
   bool pending_ = false;
@@ -390,7 +392,7 @@ struct MuseEngineAdapterT : server::EngineIface {
 };
 
 // Single-card multi-slot batched server adapter for Muse Glimmer 1.5 (b70-serve --max-num-seqs 2..8):
-// - A lone active row delegates to its slot's MuseEngineAdapterT (bitwise identical to --max-num-seqs 1, full K <= 15).
+// - A lone active row delegates to its slot's MuseEngineAdapterT (the ids of --max-num-seqs 1, at most the K asked).
 // - Multiple active rows pack into ONE MuseEngine::verify_rows pass (M in {2, 4, 8, 16}), reading the 13.67 GB weights
 //   once across all concurrent requests (plain batched decode or batched DFlash 2 with row_budget = 16).
 template <class Engine>
@@ -410,7 +412,7 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
     for (auto& a : adapters_) a->set_live_costs(live);
   }
   void set_draft_stop(bool on) {
-    for (auto& a : adapters_) a->set_draft_stop(on);
+    for (auto& a : adapters_) a->set_draft_stop(on, /*deepest=*/false);
   }
 
   uint32_t slots() override { return eng_.slots(); }
@@ -508,7 +510,15 @@ class MuseSlotsEngineT final : public server::BatchEngineIface {
   }
 
   uint32_t spec_k() override { return spec_k_; }
-  uint32_t row_budget(uint32_t active) override { return (spec_k_ > 0 && active >= 2) ? 16u : 0u; }
+  // The drafter runs once a request, one after another, so a round's drafts cost more with each request, while plain rows
+  // of all requests share one list. Up to this many requests drafts win: served, 4 requests write 156 t/s against 111
+  // plain on one card and 215 against 178 on two, 8 requests 149 against 175 and 200 against 278; between them the
+  // lists' and the drafter's costs decide.
+  static constexpr uint32_t kDraftRequestsOne = 6, kDraftRequestsTp = 5;
+  uint32_t row_budget(uint32_t active) override {
+    if (spec_k_ == 0 || active < 2) return 0;
+    return active > (eng_.is_tp() ? kDraftRequestsTp : kDraftRequestsOne) ? active : 16u;   // active: none left to draft
+  }
 
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
     flush_all();

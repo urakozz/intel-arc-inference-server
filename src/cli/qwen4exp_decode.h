@@ -46,6 +46,7 @@
 #include <utility>
 #include <vector>
 
+#include "cli/bench_prompt.h"
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
 #include "cli/ids_before_bench.h"
@@ -78,7 +79,6 @@ inline constexpr uint32_t kQwen4ExpBenchPrompt[] = {
     760,   72103, 506,   37119, 557,  11012, 3213, 310,   6512, 279,   61789, 272,  1072, 2272,
     279,   197616, 2271, 13,    469,  68042, 29123, 7247, 383,  279,   1387,  12615, 1345, 279,
     49813, 78911, 1141,  20459, 13,   3113,  7840, 279,  2981, 1000,  381,   16850, 1495, 13};
-inline constexpr size_t kQwen4ExpBenchPromptLen = sizeof(kQwen4ExpBenchPrompt) / sizeof(kQwen4ExpBenchPrompt[0]);
 
 
 // True when `path` resolves to a snapshot whose config.json says model_type qwen4_exp (or qwen4_exp_text). A path
@@ -182,13 +182,13 @@ inline const flags::Arg<DecodeArgs::PleTable>& n_gram_location(const flags::Arg<
   return old.given && !loc.given ? old : loc;
 }
 inline std::string ple_table_refusal(const std::string& v) {
-  return "--n-gram-location " + v + " is for Qwen3.8-Flash-Next, whose per-layer n-gram table is 51.8 GB; this model has "
-         "none - drop --n-gram-location";
+  return "--n-gram-location " + v + " is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, which have a per-layer n-gram "
+         "table; this model has none - drop --n-gram-location";
 }
 // An explicit --host-experts gpu / cpu on any other model: refused before the device (auto is silent there).
 inline std::string host_experts_refusal(const std::string& v) {
-  return "--host-experts " + v + " is for Qwen3.8-Flash-Next, whose experts that do not fit the cards sit in host "
-         "memory; this model keeps every weight on the cards - drop --host-experts";
+  return "--host-experts " + v + " is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose experts that do not fit "
+         "the cards sit in host memory; this model keeps every weight on the cards - drop --host-experts";
 }
 inline void check_args(const DecodeArgs& a) {
   if (is_flash_next(a.path)) {
@@ -912,8 +912,7 @@ int run_decode(DecodeArgs a) {
   } else if (!a.bench) {
     ids = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   } else {
-    ids.resize(a.depth);
-    for (uint32_t i = 0; i < a.depth; ++i) ids[i] = kQwen4ExpBenchPrompt[i % kQwen4ExpBenchPromptLen];
+    ids = cli::bench_ids(a.depth, kQwen4ExpBenchPrompt, full.vocab);
     if (!a.ids_path.empty()) first = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   }
   const uint32_t after = a.bench ? a.tg : a.n;
@@ -1070,8 +1069,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
   if (!a.bench) {
     ids = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   } else {
-    ids.resize(a.depth);
-    for (uint32_t i = 0; i < a.depth; ++i) ids[i] = kQwen4ExpBenchPrompt[i % kQwen4ExpBenchPromptLen];
+    ids = cli::bench_ids(a.depth, kQwen4ExpBenchPrompt, full.vocab);
     if (!a.ids_path.empty()) first = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   }
   const uint32_t after = a.bench ? a.tg : a.n;

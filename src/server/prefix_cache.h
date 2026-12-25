@@ -130,6 +130,10 @@ class PrefixCache {
   // hold_writes(true) before the prefill, hold_writes(false) after it returns queues what was held. release() drops
   // what is still held (a prefill that threw).
   void hold_writes(bool hold);
+  // The entries reserved since hold_writes(true), when the engine cannot say that its copies into them ended
+  // (runtime::HookCopiesRunning): never a hit and never written to disk, and their memory stays theirs, so a late copy
+  // lands in no other entry. Before release().
+  void abandon();
 
   struct Plan {
     enum Kind { Cold, Continue, Restore } kind = Cold;
@@ -227,6 +231,7 @@ class PrefixCache {
   std::map<std::string, Entry*> by_file_;   // file name -> the entry it belongs to
   bool holding_ = false;                 // hold_writes(true): maybe_write() keeps the entry in held_
   std::vector<Entry*> held_;             // pinned (reserve() and plan() pinned them) until release()
+  std::vector<Entry*> fresh_;            // reserved while holding_ (abandon()), pinned as held_
   uint32_t promoted_ = 0;                // the current plan()'s reads from disk
   size_t promoted_bytes_ = 0;
   double promoted_ms_ = 0;

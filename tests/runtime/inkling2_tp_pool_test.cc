@@ -27,9 +27,11 @@
 //       refused, both cards' pools and tables alike and every card on the request selected before.
 //   T4  a crossing that fails (one card's list left out) with several requests: every request is refused until its own
 //       reset, and one that was reset runs the same ids as before beside those still to reset.
+//   T9  a prompt pass with one crossing's word left out: an error within the bound, then the same ids as before.
 //   T10 request 0's prompt pass stopped by its hook at the first snapshot point, stored there (a cancelled request),
 //       beside request 1: request 1's ids stay its own, request 0 is refused until the restore, which needs no reset,
-//       and then gives the cold run's ids.
+//       and then gives the cold run's ids. The same after a lost crossing, where request 1 is refused too until its own
+//       restore - of its state alone, its KV rows still on the cards.
 //   inkling2_tp_pool_test <snapshot> <golden dir> [kv8] dflash8=<DFlash 2 drafter>: eight requests, the drafter's
 //   two groups of four -
 //   T9  the batched draft of all eight (a pass a group, both cards' drafts equal) against each request's own draft:
@@ -51,6 +53,7 @@
 #include <vector>
 
 #include "check.h"
+#include "runtime/lost_word.h"
 #include "runtime/refuse_submit.h"
 #include "cli/slots_engine.h"
 #include "l0/context.h"
@@ -229,7 +232,8 @@ int main(int argc, char** argv) {
       for (uint32_t i = 0; i < 16; ++i) alone[s].push_back(next = lone_step(e, next));
     }
   }
-  Tp e(card0, card1, checkpoint, runtime::PoolShape{4, 16, kCap}, draft, chunk, kv8);
+  // a prompt pass's bound of 4 s (T9): under the 5 s after which the driver takes a waiting list for a hung one
+  Tp e(card0, card1, checkpoint, runtime::PoolShape{4, 16, kCap}, draft, chunk, kv8, false, 30000, 4000);
   CHECK(e.slots() == 4 && e.batched_draft() == draft);
   e.select(2);
   CHECK(plain(e, e.prefill(code, chunk)) == want_plain);
@@ -604,7 +608,22 @@ int main(int argc, char** argv) {
   }
   std::puts("T4: a failed crossing refuses every request until its own reset; then the same ids as before");
 
-  // T10: a prompt pass its hook stopped: a restore goes on with no reset between
+  for (int n : {13, 15}) {   // the word of the card that waits for the rows, in two crossings (the ones between are the senders')
+    for (uint32_t s = 0; s < 4; ++s) {
+      e.select(s);
+      e.reset();
+    }
+    e.select(0);
+    CHECK(word_lost(n, [&] { (void)e.prefill(code, chunk); }));
+    for (uint32_t s = 0; s < 4; ++s) {
+      e.select(s);
+      e.reset();
+    }
+    CHECK(clean_run() == clean);
+  }
+  std::puts("T9: a crossing of the prompt pass that never arrives is an error within its bound; then the same ids as before");
+
+  // T10: a prompt pass its hook stopped, then one with a lost crossing: a restore goes on with no reset between
   for (uint32_t s = 0; s < 4; ++s) {
     e.select(s);
     e.reset();
@@ -654,9 +673,21 @@ int main(int argc, char** argv) {
     e.select(1);
     CHECK(steps(x1) == want1);
     retry0();
-    same_tables(e, "the restore after a stopped prompt pass");
+    if (real_word) {
+      e.reset();
+      rewind1();
+      e.select(0);
+      CHECK(word_lost(1, [&] { (void)e.prefill(p, chunk); }));
+      CHECK(throws([&] { (void)e.append(x0); }));
+      retry0();
+      e.select(1);
+      CHECK(throws([&] { (void)e.append(x1); }));
+      rewind1();
+      CHECK(steps(x1) == want1);
+    }
+    same_tables(e, "the restores after a stopped and a failed prompt pass");
   }
-  std::puts("T10: a prompt pass its hook stopped: its restore gives the same ids, the request beside it keeps its own");
+  std::puts("T10: a prompt pass its hook stopped, one with a lost crossing: each request's restore gives its own ids");
   std::puts("inkling2_tp_pool_test OK");
   return 0;
 }

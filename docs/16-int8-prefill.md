@@ -57,7 +57,7 @@ stay bit-identical. The other models exchange bf16.
 
 - On Qwen3.8-27B and Inkling 2 Mini the option turns `--kv-cache int8` on, and an explicit `--kv-cache bf16` beside it is
   refused.
-- On one card, Qwen3.8-27B reads chunks of 640 tokens or fewer in bf16, which is faster at that size. The result of a
+- Qwen3.8-27B reads chunks of 640 tokens or fewer in bf16, which is faster at that size. The result of a
   prompt can then depend on where its chunks are cut; `--deterministic` keeps int8 at every size
   ([19-reproducibility.md](19-reproducibility.md)).
 - The pass needs memory for the rotated weights, so `--max-len auto` can give a shorter context than the bf16 pass with

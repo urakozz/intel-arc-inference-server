@@ -215,6 +215,14 @@ uint64_t disk_snapshot_hash(const std::string& snapshot) {
   return h;
 }
 
+std::string disk_flags_identity(const std::string& prefill_backend, const std::string& layers, bool deterministic) {
+  std::string id;
+  if (!prefill_backend.empty()) id += " prefill-backend " + prefill_backend;
+  if (!layers.empty()) id += " layers " + layers;
+  if (deterministic) id += " deterministic";
+  return id;
+}
+
 uint64_t auto_disk_cap(uint64_t free_bytes, uint64_t held_bytes) {
   const uint64_t half = (free_bytes + held_bytes) / 2;
   return half < (uint64_t(1) << 30) ? 0 : std::min(half, kAutoDiskCapMax);

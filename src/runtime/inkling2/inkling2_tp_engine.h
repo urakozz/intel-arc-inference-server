@@ -197,7 +197,9 @@ class TpEngine {
   void prepare(uint32_t upto, const char* what, uint32_t from);
   void prepare(uint32_t upto, const char* what) { prepare(upto, what, position()); }
   // both cards' list slots for the selected request (Engine's, swapped by select)
-  std::unique_ptr<l0::CmdList>& target(uint32_t r, uint32_t m) { return cards_[r]->target_[0][0][m - 1]; }
+  std::unique_ptr<l0::CmdList>& target(uint32_t r, uint32_t m, bool deep) {
+    return cards_[r]->target_[0][deep][m - 1];
+  }
   std::unique_ptr<l0::CmdList>& commit_list(uint32_t r, uint32_t m, uint32_t rows) {
     return cards_[r]->commits_[m - 1][rows - 1];
   }

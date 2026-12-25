@@ -24,6 +24,11 @@ const std::string& kernel_dir();
 std::string variant_path(const std::string& dir, const std::string& variant);
 // Absolute path of a compiled device binary by variant name: variant_path in kernel_dir().
 std::string path(const std::string& variant);
+// The variant to load for one use of `variant`: "<use>_<variant>" where the build holds <dir>/<use>_<variant>.bin - a
+// second binary with the same entries and arguments, the same output bytes - else `variant` itself, as with
+// B70_EXTRA_KERNELS=0.
+std::string variant_for(const std::string& dir, const std::string& use, const std::string& variant);
+std::string variant_for(const std::string& use, const std::string& variant);   // in kernel_dir()
 // gemv.cl's in-work-group K split (GEMV_KSL) of a shape, at every M. A tensor parallel card's qkv||z (Qwen3.8
 // 5120 x 8192 L1, Qwen3.8-Flash-Next 2560 x 8192 L0, both S 1 - gdn_step and the gated head read one slice) launches
 // N / 16 = 512 sub-groups, a quarter of what the card holds; four K-slice sub-groups a column tile

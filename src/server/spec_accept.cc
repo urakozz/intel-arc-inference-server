@@ -99,7 +99,15 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
   const bool penalty = s.penalised() && (s.seen || !tail.empty());
   if (penalty || s.banning()) penalised.assign(logits, logits + vocab_used);
   if (s.banning()) {
-    for (uint32_t id : *s.banned)
+    std::vector<uint32_t> banned, only;
+    if (s.banned) banned = *s.banned;
+    if (s.header_rules && s.header_rules->row(*s.seen, tail, banned, only)) {
+      std::vector<float> kept(vocab_used, -std::numeric_limits<float>::infinity());
+      for (uint32_t id : only)
+        if (id < vocab_used) kept[id] = penalised[id];
+      penalised.swap(kept);
+    }
+    for (uint32_t id : banned)
       if (id < vocab_used) penalised[id] = -std::numeric_limits<float>::infinity();
     logits = penalised.data();
   }
@@ -202,10 +210,10 @@ void additive_penalties(Sub&& sub, const SeenIds* seen, std::span<const uint32_t
   if (pe == 0.0f && fe == 0.0f) return;
   // the exempt part: the tail's ids inside a block are not counted, and a row inside one is not penalised
   Counts outside;
-  bool in_call = seen->in_call();
+  SeenIds::CallState at = seen->call_state();
   for (uint32_t id : tail)
-    if (!seen->call_step(id, in_call)) ++outside[id];
-  if (!in_call) penalise(&seen->outside_counts(), outside, pe, fe);
+    if (!seen->call_step(id, at)) ++outside[id];
+  if (!at.exempt()) penalise(&seen->outside_counts(), outside, pe, fe);
 }
 
 // One candidate row's logits with the request's penalties (filter_probs' rule: the repetition penalty over s.seen's
@@ -574,7 +582,7 @@ TreeAcceptResult accept_sampled_tree(const float* p_rows, uint32_t rows, const u
   common::round_accept();
   return sampled_tree_rule(
       [&](uint32_t r, const std::vector<uint8_t>& path) {
-        const bool tailed = s.penalised() || s.grammar;
+        const bool tailed = s.penalised() || s.grammar || s.header_rules;
         std::vector<uint32_t> tail{x};
         if (tailed)
           for (size_t d = 1; d < path.size(); ++d) tail.push_back(id[path[d]]);

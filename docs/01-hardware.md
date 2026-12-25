@@ -127,7 +127,7 @@ a tile of another and accumulates the result. K is the number of elements summed
 | int4 x int4 | 64 | 734 TOP/s | 4x |
 | int2 x int2 | 64 | 734 TOP/s | 4x |
 
-The bf16 peak is 32 Xe-cores x 2,048 operations per clock x 2.8 GHz. `tools/probe/probe_dpas_rates` measures the table.
+The bf16 peak is 32 Xe-cores x 2,048 operations per clock x 2.8 GHz. `tools/probe/probe_dpas_rate` measures the table.
 
 FP4 (`e2m1`), FP8 and the block-scaled MX forms have no matrix-engine path on these cards. The engine serves weights
 released in NVFP4 and MXFP8 by decoding them in the kernels ([02-formats.md](02-formats.md)).

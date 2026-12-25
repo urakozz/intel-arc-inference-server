@@ -1762,8 +1762,9 @@ add_ocloc_kernel(muse_argmax_stage2_W16 SOURCE ${ARGMAX_CL}
 add_ocloc_kernel(muse_attn_M1_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                  DEFINES ${CTRL_DEFINES} M=1 TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
-# Multi-row verify kernels for Muse Glimmer 1.5 (M = 2, 4, 8, 16): same split-K S and per-row arithmetic as M = 1 so
-# every verify row is bitwise the plain one-row step (verified by muse_verify_rows_bitwise_test).
+# Multi-row verify kernels for Muse Glimmer 1.5 (M = 2, 4, 8, 16): same split-K S and per-row arithmetic as M = 1, a
+# global layer's keys in the one-row step's 256 blocks, so every verify row is bitwise the plain one-row step
+# (verified by muse_verify_rows_bitwise_test).
 set(B70_MUSE_VERIFY_SHAPES 6656:8704:2 4096:6656:4 6656:39936:1 19968:6656:4 6656:202048:4)
 set(_muse_verify_kernels)
 foreach(_m 2 4 8 16)
@@ -1790,15 +1791,11 @@ foreach(_m 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  set(_vftgt 256)
-  if(_m GREATER_EQUAL 4)
-    math(EXPR _vftgt "256 / ${_m}")
-  endif()
-  add_ocloc_kernel(muse_attn_M${_m}_T${_vftgt}_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=${_vftgt} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+  add_ocloc_kernel(muse_attn_M${_m}_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                    OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND _muse_verify_kernels kernel_muse_prep_M${_m}_W2048_R8192 kernel_muse_prep_M${_m}_W0
-       kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T${_vftgt}_Q32KV2_F)
+       kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T256_Q32KV2_F)
 endforeach()
 set(B70_MUSE_VERIFY_KERNELS ${_muse_verify_kernels} CACHE INTERNAL "Muse Glimmer 1.5 M=2/4/8/16 verify device binaries")
 # Muse Glimmer 1.5 small-M XMX DPAS linear kernels and DFlash 2 drafter binaries (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant,
@@ -1846,17 +1843,12 @@ foreach(_m 1 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=16 KV_HEADS=1 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  # M <= 2 launches 1 row/TGT -> TGT=512 (100% Xe-core occupancy); M in {4, 8, 16} uses single-pass SHARED_RG=M
-  # (2*M SGs/WG -> 512/M WGs = 1 exact full wave on 32 Xe-cores: TGT=128/64/32 TP, 64/32/16 1-card).
-  set(_ftgt 512)
-  if(_m GREATER_EQUAL 4)
-    math(EXPR _ftgt "512 / ${_m}")
-  endif()
-  add_ocloc_kernel(muse_attn_M${_m}_T${_ftgt}_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=${_ftgt} Q_HEADS=16 KV_HEADS=1 WINDOW=0 RING=0
+  # A global layer's keys in 512 blocks at every row count: a row's block cut is the one-row step's.
+  add_ocloc_kernel(muse_attn_M${_m}_T512_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=512 Q_HEADS=16 KV_HEADS=1 WINDOW=0 RING=0
                    OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND _muse_tp_kernels kernel_muse_prep_M${_m}_W2048_R8192_TP kernel_muse_prep_M${_m}_W0_TP
-       kernel_muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 kernel_muse_attn_M${_m}_T${_ftgt}_Q16KV1_F)
+       kernel_muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 kernel_muse_attn_M${_m}_T512_Q16KV1_F)
 endforeach()
 add_ocloc_kernel(muse_prep_M4096_W2048_R8192_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
                  DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=9984 Q_HEADS=16 KV_HEADS=1 VOCAB=101024

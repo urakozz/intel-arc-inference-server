@@ -7,6 +7,7 @@
 // The rule splits every chunk of at most kSplitMaxRows rows from kSplitMinPos at those heads, and never at any other.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 #include "check.h"
 #include "model/model_desc.h"
@@ -19,6 +20,7 @@ using runtime::prefill::FlashSplit;
 using runtime::prefill::kFoldSpan;
 
 int main() {
+  setenv("B70_EXTRA_KERNELS", "0", 1);   // the launches of every variant's own binary, whatever the build holds beside it
   static_assert(kFoldSpan > 0 && kFoldSpan % 64 == 0);
   namespace pf = runtime::prefill;
   CHECK_EQ(pf::flash_split_count(0, 1, kFoldSpan), 1u);
@@ -76,6 +78,50 @@ int main() {
   pf::set_flash_split_for_test(FlashSplit::Off);
   CHECK_EQ(pf::flash_split_span(one, 32768, 16), 0u);
   pf::set_flash_split_for_test(FlashSplit::Auto);
+
+  // The launches of a whole chunk: {heads, pos, C, backend, cache, paged, launches}.
+  struct Launches {
+    const model::ModelDesc* d;
+    uint32_t pos, C;
+    PrefillBackend b;
+    runtime::KvCache kv;
+    bool paged;
+    size_t n;
+  };
+  using enum PrefillBackend;
+  using enum runtime::KvCache;
+  const uint32_t deep = pf::kDeepLaunchPos;
+  for (const Launches& c : {
+           Launches{&one, 0, 4096, L0, Bf16, false, 1}, {&one, deep - 4096, 4096, L0, Bf16, false, 1},
+           {&one, deep, 4096, L0, Bf16, false, 4}, {&one, deep, 4096, L0, Int8, false, 4},
+           {&one, deep, 1100, L0, Bf16, false, 2},
+           {&one, 0, 16384, L0Int8, Int8, false, 2}, {&one, 32768, 16384, L0Int8, Int8, false, 3},   // 8192, 2 x 4096
+           {&one, 65536, 16384, L0Int8, Int8, false, 4}, {&one, pf::kDeepInt8Pos, 8192, L0Int8, Int8, false, 8},
+           {&one, 65536, 4096, L0, Bf16, true, 1}, {&one, 65536, 4096, L0, Int8, true, 1},   // paged: the 8-row walk
+           {&one, 131072, 4096, L0, Bf16, true, 1}, {&one, pf::kPagedInt8Pos, 4096, L0, Int8, true, 2},
+           {&tp, 131072, 4096, L0, Int8, true, 1},
+           {&one, 0, 4096, L0Int8, Int8, true, 2}, {&one, pf::kPagedPairPos, 4096, L0Int8, Int8, true, 4},
+           {&tp, 65536, 4096, L0, Bf16, false, 1}, {&tp, 65536, 4096, L0, Int8, true, 1},
+           {&tp, 0, 16384, L0Int8, Int8, false, 8}, {&tp, 0, 4096, L0Int8, Int8, true, 2},
+           {&other, 65536, 4096, L0, Bf16, false, 1}}) {
+    const size_t n = pf::attn_chunk_launches(*c.d, c.C, c.b, pf::AttnMode::Flash, c.pos, c.kv, c.paged);
+    std::printf("%u / %u heads, pos %6u, %5u rows%s: %zu launches\n", c.d->fa_q_heads, c.d->fa_kv_heads, c.pos, c.C,
+                c.paged ? ", paged" : "", n);
+    CHECK_EQ(n, c.n);
+  }
+
+  // Launches of one wave, in a build that holds the walk's second binary for them: from their position on, a chunk's
+  // last launch its rest; none without it, and none on int8 scores.
+  const auto wave_rows = [&](uint32_t pos, uint32_t left, uint32_t C, bool built, bool int8_scores) {
+    return pf::attn_launch_rows(one, pos, left, Bf16, int8_scores, true, pf::attn_wave_from(built, C));
+  };
+  CHECK_EQ(wave_rows(pf::kWavePos, 4096, 4096, true, false), pf::kWaveRows);
+  CHECK_EQ(wave_rows(pf::kWavePos + 3840, 256, 4096, true, false), 256u);
+  CHECK_EQ(wave_rows(pf::kWavePos - 4096, 4096, 4096, true, false), 4096u);
+  CHECK_EQ(wave_rows(pf::kWavePos, 2048, 2048, true, false), 2048u);
+  CHECK_EQ(wave_rows(pf::kPagedInt8Pos, 2048, 2048, true, false), pf::kWaveRows);
+  CHECK_EQ(wave_rows(131072, 4096, 4096, false, false), 4096u);
+  CHECK_EQ(wave_rows(131072, 4096, 4096, true, true), 1024u);
 
   // The grid: l0 always, l0-int8 under --deterministic only; the flag leaves the split rule as it is.
   CHECK(pf::prefill_grid(PrefillBackend::L0) && !pf::prefill_grid(PrefillBackend::L0Int8));

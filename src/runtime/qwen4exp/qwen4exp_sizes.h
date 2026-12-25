@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/enum_reflect.h"
@@ -18,6 +19,7 @@
 #include "model/qwen4exp.h"
 #include "runtime/buffer_sizes.h"     // kKvPage, kv_pages
 #include "runtime/memory_plan.h"
+#include "runtime/prefill_chunks.h"   // kRestoreGrid, kGridMargin
 #include "runtime/gpu_state.h"
 
 // Qwen3.8-Flash-Next's device memory as device-free arithmetic - the weights (the loader's
@@ -1018,11 +1020,12 @@ inline size_t df_staging_bytes(uint32_t hidden, uint32_t taps, uint32_t window) 
   return (size_t(window) + 256) * taps * hidden * 2;
 }
 // the staging's rows (df_staging_bytes' `window`): the drafter's window; beside several requests the rows of one
-// prefill_runs call, each run's rows inside the window of its end staged run after run - at most the call's rows
-// (`call_rows`: one card a pass, tp kTpPfChunks) and a window a request
+// prefill_runs call, staged run after run: each run's rows inside the window of its snapshot point (its end without
+// one) and on to its end, which the grid point lies less than kRestoreGrid + kGridMargin rows before - at most the
+// call's rows (`call_rows`: one card a pass, tp kTpPfChunks)
 inline uint32_t df_staging_rows(uint32_t window, uint32_t seqs, uint32_t call_rows) {
-  return seqs < 2 ? window
-                  : uint32_t(std::max<uint64_t>(window, std::min<uint64_t>(uint64_t(seqs) * window, call_rows)));
+  const uint64_t run = uint64_t(window) + kRestoreGrid + kGridMargin;
+  return seqs < 2 ? window : uint32_t(std::max<uint64_t>(window, std::min<uint64_t>(seqs * run, call_rows)));
 }
 
 // --- the planner ---------------------------------------------------------------------------------------
@@ -1279,6 +1282,22 @@ inline std::vector<std::vector<TpPassPart>> tp_pass_parts(std::span<const TpPass
   return parts;
 }
 size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows = kPfC);
+// The most routed rows the sort leaves for a chunk of C rows (hdr[1]'s bound: pf_tiles less the shared expert's rows).
+inline uint32_t pf_routed_rows(const model::Qwen4ExpDesc& d, uint32_t C) {
+  return (pf_tiles(d, C) - (C + kPfTm - 1) / kPfTm) * kPfTm;
+}
+// An int3 layer's MoE block in two parts on a tp card (prefill_pair_tp): what stays between them, byte offsets into the
+// scratch's xg at a walk of `rows` rows, past the [rows][hc_n] fp32 rows the other chunks' gated residuals and the PLE
+// block write there in between (they write h too). T = pf_tiles x 32 sorted rows: `h` the SwiGLU rows [T][moe_inter]
+// (fp32 under q4_int3, else bf16); `hq` their int8 rows [T][moe_inter] then the scales [T][moe_inter / 64] (l0-int8);
+// `send` the card's words of the rotation block that lies across the cut, u32 [T][64]. `end`: at most prefill_sizes'
+// xg at the same rows.
+struct PfRotKeep {
+  size_t h = 0, hq = 0, send = 0, end = 0;
+};
+PfRotKeep pf_rot_keep(const model::Qwen4ExpDesc& card, uint32_t rows);
+// The model has int3 layers and the two parts' rows fit the walk's xg (up to 8192 rows)
+bool pf_rot_two_parts(const model::Qwen4ExpDesc& card, uint32_t rows);
 // a tp card's prefill allocations beside its scratch (qwen4exp_tp_prefill.cc's Q4TpPrefillState::Dev), one of
 // each name - in device memory both chunks' fold slots, the down GEMM's fp32 rows, the pair's second chunk's residual
 // rows, inject weights and selection rows (tp_prefill_bytes), and on the head's card its pass's R rows and own rows at
@@ -1333,17 +1352,32 @@ inline constexpr uint32_t kTpSplitMin = 64, kTpSplitFrom = 32768;
 inline bool tp_split_rows(uint32_t pos, uint32_t C) {
   return C >= kTpSplitMin && pf_dense_rows(pos, C) < C && (pos >= kTpSplitFrom || C > kPfCWide);
 }
-// a tp card's q4_qsa_pack and q4_qsa_unpack each QSA layer of a split chunk (the crossing on the copy engine)
-inline size_t tp_packed_launches(const model::Qwen4ExpDesc& d, uint32_t pos, uint32_t C) {
-  size_t n = 0;
-  for (uint32_t l = 0; tp_split_rows(pos, C) && l < d.layers; ++l) n += d.is_qsa(l) ? 2 : 0;
-  return n;
+// A set of chunks in flight (prefill_pair_tp) whose walk takes the kernels' second binaries for "short" sets
+// (kernels::variant_for): a walk of `rows` kPfC whose first chunk, C rows at position `pos`, holds fewer than
+// kPfShortSetRows or starts at kPfShortSetPos or later - the few new ids behind a cached prompt. A wider walk takes each
+// variant's own binary.
+inline constexpr uint32_t kPfShortSetRows = 1024, kPfShortSetPos = 16384;
+inline bool tp_short_set(uint32_t rows, uint32_t pos, uint32_t C) {
+  return rows <= kPfC && (C < kPfShortSetRows || pos >= kPfShortSetPos);
 }
 // The most rows a card selects of a chunk of at most `rows` (tp_rows_cut's either side): the packed rows' pitch a chunk
 inline uint32_t tp_packed_rows(uint32_t rows) { return rows / 2 + 128; }
 // Past 1024 rows the cut is the multiple of 256 nearest C / 2 (the gated residuals' row split, tp_rsplit_rows: card
 // 0's up-mix GEMM pads its M to whole 256-row tiles, so its rows must fill them; card 1's padding lands past C)
 inline uint32_t tp_rows_cut(uint32_t C) { return C < 1024 ? C / 2 : (C + 256) / 512 * 256; }
+// The rows of a split chunk whose selection card `rank` made: [first, second)
+inline std::pair<uint32_t, uint32_t> tp_selected_rows(uint32_t C, uint32_t rank) {
+  return rank == 1 ? std::pair{tp_rows_cut(C), C} : std::pair{0u, tp_rows_cut(C)};
+}
+// A tp card's launches beside the unsplit walk's each QSA layer of a split chunk (the crossing on the copy engine):
+// q4_qsa_pack, q4_qsa_unpack and, where both cards' rows hold sparse ones, the attention's second launch (its own
+// selection's rows before the wait for the peer's, the peer's after).
+inline size_t tp_packed_launches(const model::Qwen4ExpDesc& d, uint32_t pos, uint32_t C) {
+  size_t n = 0;
+  const size_t each = pf_dense_rows(pos, C) < tp_rows_cut(C) ? 3 : 2;
+  for (uint32_t l = 0; tp_split_rows(pos, C) && l < d.layers; ++l) n += d.is_qsa(l) ? each : 0;
+  return n;
+}
 // Both cards hold the whole a||b, its columns card 0's a and b then card 1's (loader::q4_tp_layer): a card's first column
 inline size_t tp_ab_col(const model::Qwen4ExpDesc& card, uint32_t rank) { return size_t(rank) * 2 * card.gdn_v_heads; }
 // Where chunk x of C rows (at `rows` rows: pf_x_rows) holds card `rank`'s a||b rows of a GDN layer under l0-int8's row

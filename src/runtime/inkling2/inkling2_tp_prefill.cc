@@ -149,14 +149,17 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   // Events: ready / sent / sent late (Engine::Crossing::late) a crossing and card, then each card's `shadowed` a hook.
   const uint32_t events = 6 * kCrossings * n + 2 * uint32_t(hooked.size());
   Engine& e0 = lead();
-  if (!chunk_events_ || chunk_events_->size() < events)
+  if (!chunk_events_ || chunk_events_->size() < events) {
     chunk_events_ = std::make_unique<l0::SyncEventPool>(
         e0.ctx_, std::vector<const l0::Context*>{&cards_[0]->ctx_, &cards_[1]->ctx_}, events);
+    chunk_events_->arrivals({&cards_[0]->ctx_, &cards_[1]->ctx_});   // the lists wait for each other's rows by these
+  }
   auto& pool = *chunk_events_;
   for (uint32_t i = 0; i < events; ++i) pool.host_reset(i);
+  pool.next_round();
   const auto ready = [&](uint32_t j, uint32_t c, uint32_t r) { return pool.handle(6 * (kCrossings * j + c) + r); };
-  const auto sent = [&](uint32_t j, uint32_t c, uint32_t r) { return pool.handle(6 * (kCrossings * j + c) + 2 + r); };
-  const auto late = [&](uint32_t j, uint32_t c, uint32_t r) { return pool.handle(6 * (kCrossings * j + c) + 4 + r); };
+  const auto sent = [&](uint32_t j, uint32_t c, uint32_t r) { return 6 * (kCrossings * j + c) + 2 + r; };
+  const auto late = [&](uint32_t j, uint32_t c, uint32_t r) { return 6 * (kCrossings * j + c) + 4 + r; };
   const auto shadowed = [&](uint32_t h, uint32_t r) { return 6 * kCrossings * n + 2 * h + r; };
   for (uint32_t r = 0; r < 2; ++r) {
     if (!compute_[r]) compute_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(cards_[r]->ctx_));
@@ -165,7 +168,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   // release every list waiting on an event that will not come; true when every list, the hooks' KV stores too, ended
   const auto drain = [&] {
     for (uint32_t i = 0; i < events; ++i) pool.host_signal(i);
-    bool idle = true;
+    bool idle = pool.release_arrivals(prefill_timeout_ns_);
     for (uint32_t r = 0; r < 2; ++r)
       for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), cards_[r]->kv_store_.get()})
         if (l) idle = l->host_synchronize(prefill_timeout_ns_) && idle;
@@ -241,16 +244,16 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       if (u) {   // crossing u - 1: both cards' rows in; an all-reduce sums them, card 0's first
         const uint32_t c = u - 1;
         const auto& x = lane.crossing[r];
-        list.wait_event(sent(j, c, 1 - r));
+        l0::wait_rows(list, pool, r, sent(j, c, 1 - r));
         // This card's own rows: on a split chunk nothing writes them again before the other card, having read them,
         // sends its next rows; without the split, and in the last visit (the next chunk takes the lane), wait for the
         // copy.
         const bool split = x.half || !x.part;
         if (!split || walk.visit + 1 >= walk.chunk.visits.size()) {
-          list.wait_event(sent(j, c, r));
-          if (x.has_late()) list.wait_event(late(j, c, r));
+          l0::wait_rows(list, pool, r, sent(j, c, r));
+          if (x.has_late()) l0::wait_rows(list, pool, r, late(j, c, r));
         }
-        if (x.has_late()) walk.late = late(j, c, 1 - r);
+        if (x.has_late()) walk.late = late(j, c, 1 - r), walk.late_rows = &pool, walk.card = r;
         if (x.part) {
           for (const auto& [first, rows] : sum_ranges(x, r)) add_parts(r, e, list, *walk.s, c % 2, x.sum, first, rows);
         }
@@ -276,7 +279,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
         } else {   // this card's rows of the glue's output (and their route rows), into the other card's same place
           const PrefillBuffers& mine = *walk.s;
           for (uint32_t i = 0; i < x.ranges; ++i) {
-            if (x.has_late() && i == x.late) copy_[r]->barrier_signal(sent(j, c, r));
+            if (x.has_late() && i == x.late) l0::rows_left(*copy_[r], pool, r, sent(j, c, r));
             const auto [from, bytes] = x.gather[i];
             const auto* p = static_cast<const std::byte*>(from);
             void* to = nullptr;
@@ -292,7 +295,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
             copy_[r]->copy(to, from, bytes);
           }
         }
-        copy_[r]->barrier_signal(x.has_late() ? late(j, c, r) : sent(j, c, r));
+        l0::rows_left(*copy_[r], pool, r, x.has_late() ? late(j, c, r) : sent(j, c, r));
         if (x.more) x = e.record_prefill_part(list, walk).value();
         if (x.part && x.half) {   // the rows only this card sums, while the others cross
           if (r == 0) pack(0, x.half - 3);
@@ -433,19 +436,23 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
   }
   const uint32_t events = 4 * kCrossings * n;
   Engine& e0 = lead();
-  if (!chunk_events_ || chunk_events_->size() < events)
+  if (!chunk_events_ || chunk_events_->size() < events) {
     chunk_events_ = std::make_unique<l0::SyncEventPool>(
         e0.ctx_, std::vector<const l0::Context*>{&cards_[0]->ctx_, &cards_[1]->ctx_}, events);
+    chunk_events_->arrivals({&cards_[0]->ctx_, &cards_[1]->ctx_});   // the lists wait for each other's rows by these
+  }
   auto& pool = *chunk_events_;
   for (uint32_t i = 0; i < events; ++i) pool.host_reset(i);
+  pool.next_round();
   const auto ready = [&](uint32_t j, uint32_t c, uint32_t r) { return pool.handle(4 * (kCrossings * j + c) + r); };
-  const auto sent = [&](uint32_t j, uint32_t c, uint32_t r) { return pool.handle(4 * (kCrossings * j + c) + 2 + r); };
+  const auto sent = [&](uint32_t j, uint32_t c, uint32_t r) { return 4 * (kCrossings * j + c) + 2 + r; };
   for (uint32_t r = 0; r < 2; ++r) {
     if (!compute_[r]) compute_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(cards_[r]->ctx_));
     if (!copy_[r]) copy_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(cards_[r]->ctx_));
   }
   const auto drain = [&] {
     for (uint32_t i = 0; i < events; ++i) pool.host_signal(i);
+    pool.release_arrivals(prefill_timeout_ns_);
     for (uint32_t r = 0; r < 2; ++r) {
       compute_[r]->host_synchronize(prefill_timeout_ns_);
       copy_[r]->host_synchronize(prefill_timeout_ns_);
@@ -481,8 +488,8 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
       if (u) {
         const uint32_t c = u - 1;
         const auto& x = lane.crossing[r];
-        list.wait_event(sent(j, c, 1 - r));
-        list.wait_event(sent(j, c, r));
+        l0::wait_rows(list, pool, r, sent(j, c, 1 - r));
+        l0::wait_rows(list, pool, r, sent(j, c, r));
         if (x.part) add_parts(r, e, list, *walk.s, c % 2, x.sum, 0, x.rows);
       }
       // a single run's chunk reads its request's buffers (the walk's view_): select it on this card
@@ -505,7 +512,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
         list.barrier_signal(ready(j, c, r));
         copy_[r]->wait_event(ready(j, c, r));
         send_part(*copy_[r], *walk.s, theirs, c % 2, 0, crossing->rows);
-        copy_[r]->barrier_signal(sent(j, c, r));
+        l0::rows_left(*copy_[r], pool, r, sent(j, c, r));
       } else {
         contract_assert(walk.done);
       }

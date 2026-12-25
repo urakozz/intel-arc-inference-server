@@ -346,7 +346,7 @@ struct Flags {
               "off for benchmarks and the golden gates).")]]
   bool prefix_split_last = false;
   [[=Help("N", "chat requests: the most tokens of reasoning before the server writes its close and the model\n"
-               "answers (llama.cpp's flag; a request's reasoning_budget_tokens, thinking_budget_tokens or\n"
+               "answers (a request's reasoning_budget_tokens, thinking_budget_tokens or\n"
                "thinking_token_budget wins). -1: no cap, 0: no reasoning at all.")]]
   std::string reasoning_budget = "-1";
   [[=Help("JSON", "vLLM's flag: sampling defaults over the model's generation_config.json, e.g.\n"
@@ -388,15 +388,16 @@ struct Flags {
                   "each turn) and the 71 a one-card Qwen3.8-27B context holds; 64 fresh images at the decoder's\n"
                   "worst (a 100 MP progressive JPEG, ~6.5 s each) are ~7 minutes of decode for that request.")]]
   Arg<std::string> limit_mm_per_prompt{R"({"image": 64})"};
-  [[=Help("", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
-              "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
-              "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
-              "output), auto: ram when host memory holds it, else ssd.")]]
+  [[=Help("", "the n-gram table of Qwen3.8-Flash-Next (51.8 GB) and Qwen4-35B-A3B: ssd reads\n"
+              "its rows from the model's ple-int8/ folder on its drive as each step needs\n"
+              "them (wants a fast NVMe), ram pins it in host memory (the same output),\n"
+              "auto: ram when host memory holds it, else ssd.")]]
   Arg<cli::qwen4exp::DecodeArgs::PleTable> n_gram_location{cli::qwen4exp::DecodeArgs::PleTable::Ssd};
-  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
-  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (53 GB int3, 68 GB int4). The\n"
-                 "first load writes them; a later load of the same checkpoint and layout reads\n"
-                 "them instead of repacking. Off without it; other models load without it.")]]
+  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's other spelling
+  [[=Help("DIR", "Qwen3.8-Flash-Next and Qwen4-35B-A3B: keep the repacked weights in DIR (Flash-Next:\n"
+                 "53 GB int3, 68 GB int4). The first load writes them; a later load of the same\n"
+                 "checkpoint and layout reads them instead of repacking. Off without it; other models\n"
+                 "load without it.")]]
   std::string weights_cache;
   [[=Help("on|PATH", "the vision encoder in a process of its own (b70-visiond): on starts it beside\n"
                 "this binary on a socket of this server's own and greets it; PATH connects to a daemon\n"
@@ -457,12 +458,13 @@ void usage() {
              "                 [--served-model-name NAME]\n"
              "\n"
              "  The model is chosen from the checkpoint's config.json (Qwen3.8, Qwen3.8-Flash-Next,\n"
-             "  Qwen4-35B-A3B, Inkling 2 Mini) and served under its name (the repo id, or the\n"
+             "  Qwen4-35B-A3B, Inkling 2 Mini, d1-Omni-2B) and served under its name (the repo id, or the\n"
              "  directory's; --served-model-name gives it another). Everything else - the device memory the plan leaves free,\n"
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
-             "  is refused at startup, naming why. Cards: Intel Arc Pro B70, B65 or B60. Two cards must be\n"
-             "  the same model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
+             "  is refused at startup, naming why. Cards: Intel Arc Pro B70, B65 or B60; the Intel D270\n"
+             "  (Crescent Island) has experimental support. Two cards must be the same model with peer\n"
+             "  access. ZE_AFFINITY_MASK picks which the driver shows.\n"
              "\n"
              "{}",
              cli::flags::help<Flags>(18));
@@ -720,6 +722,16 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
     if (!runtime::vision::has_muse_vision(vision_dir))
       throw std::runtime_error("--vision " + f.vision + ": " + vision_dir + " has no Muse Glimmer vision tower");
     cli::MuseVisionSide::check_width("--vision " + f.vision, vision_dir, desc.hidden);
+    try {
+      runtime::vision::check_muse_vision_layout(vision_dir);
+    } catch (const std::runtime_error& error) {
+      throw std::runtime_error("--vision " + f.vision + ": " + error.what());
+    }
+    // an image's cached tokens are keyed by its patches' digest, not by the tower that encoded them: the tower is named
+    // by its path and its files
+    if (!options.prefix_disk.dir.empty())
+      options.prefix_disk.model += " vision " + std::filesystem::weakly_canonical(vision_dir).string() +
+                                   std::format(" files {:016x}", server::disk_snapshot_hash(vision_dir));
     const auto* itok = cfg_json.find("image_token_id");
     if (!itok || !itok->is_number())
       throw std::runtime_error(snapshot_dir + "config.json has no image_token_id");
@@ -848,11 +860,19 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
     const uint32_t max_len = runtime::muse::served_max_len(desc, capacity, reserve, length.is_auto, length.value,
                                                            pf_w4a8, vision_bytes, tp_drafter_bytes, seqs, 2);
     runtime::muse::MuseTpEngine engine(d0, d1, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic, seqs);
+    // the l0 pass's weight copies take what the plan leaves of each card: the vision tower is card 0's
+    engine.set_weight_cache_budget(
+        runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, max_len, pf_w4a8, vision_bytes,
+                                           tp_drafter_bytes, seqs, 2),
+        runtime::muse::weight_cache_budget(desc, d1.memory_bytes(), reserve, max_len, pf_w4a8, 0, tp_drafter_bytes,
+                                           seqs, 2));
     return serve_with(engine, /*is_tp=*/true, max_len);
   }
   const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
                                                          pf_w4a8, vision_bytes, drafter_bytes, seqs, 1);
   runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic, seqs);
+  engine.set_weight_cache_budget(runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, max_len, pf_w4a8,
+                                                                    vision_bytes, drafter_bytes, seqs, 1));
   return serve_with(engine, /*is_tp=*/false, max_len);
 }
 
@@ -2800,9 +2820,9 @@ int run(int argc, char** argv) {
     const std::string snapshot = loader::resolve_snapshot(path);
     options.prefix_disk.model = std::filesystem::weakly_canonical(snapshot).string();
     options.prefix_disk.model += std::format(" files {:016x}", server::disk_snapshot_hash(snapshot));
-    if (f.prefill_backend.given)
-      options.prefix_disk.model += std::string(" prefill-backend ") + common::enum_name(f.prefill_backend.value);
-    if (f.layers.given) options.prefix_disk.model += " layers " + f.layers.value;
+    options.prefix_disk.model += server::disk_flags_identity(
+        f.prefill_backend.given ? std::string(common::enum_name(f.prefill_backend.value)) : std::string(),
+        f.layers.given ? f.layers.value : std::string(), f.deterministic);
     // The build: another build may compute other numbers for the same ids, so its entries go to a namespace of their
     // own and an upgrade needs no cleanup: this build's files age out under the cap.
     options.prefix_disk.model += std::format(" build {:016x}", server::disk_build_hash(kernels::kernel_dir()));
@@ -3081,8 +3101,7 @@ int run(int argc, char** argv) {
   const auto ple_table = n_gram.value;
   if (n_gram.given && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(common::enum_name(ple_table)));
   if (!f.weights_cache.empty() && !is_q4)   // the others load in 10-20 s, little of it repack
-    std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
-               "model\n");
+    std::print(stderr, "--weights-cache is for Qwen3.8-Flash-Next and Qwen4-35B-A3B; ignored for this model\n");
   // A path that does not resolve is the Qwen family here: every flag refusal below keeps its order, and the
   // snapshot's own error comes after them.
   std::string model_type, q_snap, q_arch;
@@ -3196,8 +3215,8 @@ int run(int argc, char** argv) {
   g_in_place.spec_auto = spec_arg == "auto";
   g_in_place.spec_max = spec.max_k;
   g_in_place.host_experts = common::enum_name(f.host_experts);
-  g_in_place.host_experts_why = "it is for Qwen3.8-Flash-Next, whose experts that do not fit the cards sit in host "
-                                "memory; this model keeps every weight on the cards";
+  g_in_place.host_experts_why = "it is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose experts that do not fit "
+                                "the cards sit in host memory; this model keeps every weight on the cards";
   dflash.on = spec.kind == cli::SpecKind::DFlash;
   dflash.max_k = dflash.on ? spec.max_k : dflash.max_k;
   dflash.have_max = have_spec_max;

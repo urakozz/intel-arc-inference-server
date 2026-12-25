@@ -15,6 +15,7 @@
 #include "common/copy_chunks.h"
 #include "l0/error.h"
 #include "l0/event.h"
+#include "runtime/prefill/group_args.h"
 
 // The prefill Context: the Level Zero immediate list every prefill launch goes on.
 namespace runtime::prefill {
@@ -125,6 +126,7 @@ struct Context::Impl {
   ze_context_handle_t ctx;
   ze_device_handle_t dev;
   ze_command_list_handle_t list;
+  bool side_by_side;       // the list has no in-order flag: order() puts the barriers
   size_t launches = 0;
   std::unique_ptr<LaunchProfiler> profiler;
   bool phase_waits = true;
@@ -132,6 +134,18 @@ struct Context::Impl {
   // so every wait from then on shares one deadline, until one completes.
   bool refused = false;
   std::chrono::steady_clock::time_point deadline{};
+  bool pending = false;    // a command since the last barrier (or the last wait that saw the list empty)
+  bool in_group = false;
+  GroupArgs group{};
+  // Ahead of every command: what was appended before it completes first, except the other commands of its group
+  void order() {
+    if (side_by_side && pending && !in_group) barrier();
+    pending = true;
+  }
+  void barrier() {
+    append(zeCommandListAppendBarrier(list, nullptr, 0, nullptr), "zeCommandListAppendBarrier");
+    pending = false;
+  }
   void append(ze_result_t r, const char* what) {
     if (r != ZE_RESULT_SUCCESS && !refused) {
       refused = true;
@@ -146,7 +160,7 @@ struct Context::Impl {
     }
     const ze_result_t r =
         l0::wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeCommandListHostSynchronize(list, t); });
-    if (r == ZE_RESULT_SUCCESS) refused = false;
+    if (r == ZE_RESULT_SUCCESS) refused = pending = false;
     return r;
   }
   // timestamp()'s clock, read on first use (0 = not yet).
@@ -154,16 +168,16 @@ struct Context::Impl {
   mutable uint64_t ts_mask = 0;
 };
 
-Context::Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev) {
+Context::Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev, Groups groups) {
   ze_command_queue_desc_t qd{};
   qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
   qd.ordinal = 0;
-  qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+  if (groups == Groups::InOrder) qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
   qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
   qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
   ze_command_list_handle_t list = nullptr;
   zc(zeCommandListCreateImmediate(ze_ctx, ze_dev, &qd, &list), "zeCommandListCreateImmediate");
-  p_ = new Impl{ze_ctx, ze_dev, list, 0, nullptr};
+  p_ = new Impl{ze_ctx, ze_dev, list, groups == Groups::SideBySide, 0, nullptr};
   const char* profile = std::getenv("B70_PREFILL_PROFILE");
   if (profile && (std::strcmp(profile, "1") == 0 || std::strcmp(profile, "2") == 0 || std::strcmp(profile, "3") == 0)) {
     try {
@@ -190,6 +204,15 @@ void Context::wait() {
   if (r == ZE_RESULT_NOT_READY) l0::work_stuck("prefill::Context: zeCommandListHostSynchronize", r);   // past the deadline
   zc(r, "zeCommandListHostSynchronize");
 }
+
+void Context::group_begin(std::span<const void* const> shared) {
+  if (p_->in_group) throw std::runtime_error("prefill::Context::group: a group inside a group");
+  if (p_->side_by_side && p_->pending) p_->barrier();
+  p_->group.begin(shared);
+  p_->in_group = true;
+}
+
+void Context::group_end() { p_->in_group = false; }
 
 void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
                      l0::Event* signal) {
@@ -219,6 +242,15 @@ void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz
                              " has no reqd_work_group_size");
   zc(zeKernelSetGroupSize(k, kp.requiredGroupSizeX, kp.requiredGroupSizeY, kp.requiredGroupSizeZ),
      "zeKernelSetGroupSize");
+  if (p_->in_group) {
+    std::vector<const void*> ptrs;
+    for (const KernelArg& a : args)
+      if (a.size == sizeof(void*)) std::memcpy(&ptrs.emplace_back(), a.ptr, sizeof(void*));
+    if (p_->group.add(ptrs))
+      throw std::runtime_error("prefill::Context::group: " + kernel_name(k) +
+                               " takes a buffer another launch of its group takes and the group does not share");
+  }
+  p_->order();
   ze_group_count_t g{gx, gy, gz};
   ze_event_handle_t event = p_->profiler ? p_->profiler->next()
                                        : signal ? signal->handle() : nullptr;
@@ -239,12 +271,14 @@ void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz
 }
 
 void Context::copy(void* dst, const void* src, size_t bytes) {
+  p_->order();
   if (bytes <= common::kMaxCopyChunk) {
     p_->append(zeCommandListAppendMemoryCopy(p_->list, dst, src, bytes, nullptr, 0, nullptr),
                "zeCommandListAppendMemoryCopy");
     return;
   }
-  // Fix round A: the l0::CmdList::copy rule (common/copy_chunks.h) - in-order pieces of at most 256 MiB.
+  // the l0::CmdList::copy rule (common/copy_chunks.h) - pieces of at most 256 MiB, each its own bytes, so no barrier
+  // between them
   common::for_each_copy_chunk(bytes, common::kMaxCopyChunk, [&](size_t off, size_t n) {
     p_->append(zeCommandListAppendMemoryCopy(p_->list, static_cast<uint8_t*>(dst) + off,
                                              static_cast<const uint8_t*>(src) + off, n, nullptr, 0, nullptr),
@@ -258,21 +292,37 @@ void Context::copy_2d(void* dst, size_t dst_pitch, const void* src, size_t src_p
   if (width > dst_pitch || width > src_pitch || dst_pitch > UINT32_MAX || src_pitch > UINT32_MAX ||
       rows > UINT32_MAX)
     throw std::runtime_error("prefill copy_2d: a row is wider than its pitch, or a pitch / count exceeds 32 bits");
+  p_->order();
   const ze_copy_region_t region{0, 0, 0, uint32_t(width), uint32_t(rows), 0};   // depth 0: a 2D copy
   p_->append(zeCommandListAppendMemoryCopyRegion(p_->list, dst, &region, uint32_t(dst_pitch), 0, src, &region,
                                                  uint32_t(src_pitch), 0, nullptr, 0, nullptr),
              "zeCommandListAppendMemoryCopyRegion");
 }
 
+void Context::zero(void* dst, size_t bytes) {
+  const uint32_t word = 0;
+  p_->order();
+  p_->append(zeCommandListAppendMemoryFill(p_->list, dst, &word, sizeof word, bytes, nullptr, 0, nullptr),
+             "zeCommandListAppendMemoryFill");
+}
+
 void Context::signal(ze_event_handle_t e) {
   p_->append(zeCommandListAppendBarrier(p_->list, e, 0, nullptr), "zeCommandListAppendBarrier (signal)");
+  p_->pending = false;   // a barrier: it waits for every earlier command
 }
 
 void Context::wait_event(ze_event_handle_t e) {
   p_->append(zeCommandListAppendWaitOnEvents(p_->list, 1, &e), "zeCommandListAppendWaitOnEvents");
+  p_->pending = true;   // the next command behind a barrier: it reads what the event's signaller wrote
+}
+
+void Context::wait_arrival(const l0::SyncEventPool& pool, uint32_t card, uint32_t i) {
+  pool.await(p_->list, card, i);
+  p_->pending = true;   // as wait_event
 }
 
 void Context::timestamp(uint64_t* dst) {
+  p_->order();
   p_->append(zeCommandListAppendWriteGlobalTimestamp(p_->list, dst, nullptr, 0, nullptr),
              "zeCommandListAppendWriteGlobalTimestamp");
 }

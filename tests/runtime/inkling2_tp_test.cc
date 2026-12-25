@@ -9,8 +9,8 @@
 // history but the rings (a restore brings back their window's rows only) and the logits equal the uncached run; from
 // the prompt-end snapshot (a repeated prompt, nothing prefilled) the plain ids equal the cold run's; the prompt cut off
 // the 64-grid in two calls: the logits and first id of one call; the prompt stopped by its hook at the first stored
-// point (a cancelled request): a step is refused, and a restore of that point with no reset between prefills the rest
-// to the uncached run's bytes. Ids against one card are the f32 judge's
+// point (a cancelled request), then a pass with a crossing's word left out: a step is refused, and a restore of that
+// point with no reset between prefills the rest to the uncached run's bytes. Ids against one card are the f32 judge's
 // (inkling2_decode_test ... tp). kv8: the int8 cache; int8: the int8 prompt pass on it. Two cards; skipped (77) with
 // one.
 #include <algorithm>
@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "check.h"
+#include "runtime/lost_word.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 #include "runtime/inkling2_prefill_test_access.h"
 
@@ -146,7 +147,9 @@ int main(int argc, char** argv) {
 
   l0::Context card0(0);
   l0::Context card1(card0, 1);
-  ink::TpEngine tp(card0, card1, checkpoint, kMaxLen, true, chunk, kv8, int8_pass);
+  // a prompt pass's bound of 4 s (the lost crossing below): under the 5 s after which the driver takes a waiting list
+  // for a hung one
+  ink::TpEngine tp(card0, card1, checkpoint, kMaxLen, true, chunk, kv8, int8_pass, 30000, 4000);
   std::printf("tp: %zu prompt ids, %u-row chunks\n", prompt.size(), chunk);
 
   // Two chunks in flight against one chunk a call.
@@ -250,5 +253,10 @@ int main(int argc, char** argv) {
     same(overlapped, state(tp), top, logits(tp), what, false);
   };
   retry("restored after a prompt pass its hook stopped");
+  if (real_word) {   // the first word: card 1's, for card 0's rows
+    tp.reset();
+    CHECK(word_lost(1, [&] { (void)tp.prefill(prompt, chunk); }));
+    retry("restored after a prompt pass with a lost crossing");
+  }
   std::printf("inkling2_tp_test: PASS\n");
 }

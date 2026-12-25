@@ -30,6 +30,7 @@
 #include "runtime/lfm3/decide.h"
 #include "server/api_key.h"
 #include "server/metrics.h"
+#include "server/toolcall.h"
 
 namespace cli::d1 {
 
@@ -350,6 +351,7 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
     std::vector<runtime::lfm3::Plan> plans;
     nlohmann::ordered_json body;
     try {   // every request of a batch is checked before the card runs any
+      if (server::json_nests_past(req.body)) throw runtime::lfm3::Refused(server::body_too_deep());
       body = nlohmann::ordered_json::parse(req.body);
       if (body.is_array()) {
         for (size_t i = 0; i < body.size(); ++i) {
@@ -402,6 +404,7 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
   svr.Post("/v1/systemone", queued(decisions));
   svr.Post("/v1/d1/slots", queued([&](const httplib::Request& req, httplib::Response& r) {
     try {
+      if (server::json_nests_past(req.body)) throw runtime::lfm3::Refused(server::body_too_deep());
       const nlohmann::ordered_json j = nlohmann::ordered_json::parse(req.body);
       runtime::lfm3::Sequence s;
       s.ids = j.at("ids").get<std::vector<uint32_t>>();

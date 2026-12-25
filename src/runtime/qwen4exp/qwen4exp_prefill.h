@@ -162,7 +162,8 @@ struct Q4TpPrefill {
   // copies its selection rows into the same rows of the peer's (on `bcs` after lists_ready(rank, u), signalling
   // lists_sent(rank, u): ev[ev_off + (6 + card) x units + u] and ev[ev_off + (4 + card) x units + u]), runs
   // q||gate||k||v and the attention prep beside the copy, and - in a second part, once the peer's copy is appended
-  // (prefill_pair_tp) - waits for the peer's rows before the attention. Selection rows: the scratch's per-layer rows,
+  // (prefill_pair_tp) - the attention: with a copy-engine list its own rows' first, beside the copy still, then the
+  // wait for the peer's rows and their attention. Selection rows: the scratch's per-layer rows,
   // or (`lists`, the pair's second chunk) one layer's [kPfC][kListRow] that every QSA layer reuses: the peer copies
   // into them only after its wait for this card's crossing of a unit between, which follows this card's attention.
   // With a copy-engine list the rows cross as their blocks alone (q4_qsa_pack into `packed`, this chunk's u32
@@ -194,9 +195,12 @@ struct Q4TpPrefill {
   Control* pctl = nullptr;
   void* ple_ring = nullptr;
   void* peer_ple_ring = nullptr;
-  // An int3 layer's SwiGLU rotation (q4_exp_rot.cl ROT_TP): the block across the cut crosses through this chunk's
-  // mailbox, u32 [routed rows][64] - each card puts into the peer's and takes (and zeroes) its own; `state` the card's
-  // first-failure record, `spin_limit` a wait's flag loads (the decode crossings' own)
+  // An int3 layer's SwiGLU rotation (q4_exp_rot.cl ROT_TP): the block across the cut crosses into this chunk's words,
+  // u32 [routed rows][64]. A chunk whose MoE block runs whole uses them as a mailbox, empty from its first unit on: each
+  // card's kernel puts into the peer's and takes (and zeroes) its own, at the link's rate. With other chunks enough in
+  // flight the copy engine carries them beside the other chunks' parts (prefill_pair_tp; events 12 + card ready,
+  // 14 + card sent at the MoE's unit). `state` the card's first-failure record, `spin_limit` a wait's flag loads (the
+  // decode crossings' own)
   uint32_t* rot_box = nullptr;
   uint32_t* peer_rot_box = nullptr;
   uint32_t* state = nullptr;
@@ -439,6 +443,10 @@ bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& 
                      const model::Qwen4ExpDesc& card, uint32_t max_len, uint32_t rows, const void* taps, uint32_t pos,
                      uint32_t n);
 
+// The prompt pass's list on a card, by measurement (two cards, l0-int8, 32k): with a group's launches side by side
+// Qwen4-35B-A3B's pass gains 0.2 % (0.7 % at 4k), Flash-Next's loses 0.4 %.
+prefill::Context::Groups pf_groups(const model::Qwen4ExpDesc& d);
+
 // A chunk's images (qwen4exp_media.h; a shape set with M-RoPE bound - Flash-Next's or Qwen4-35B-A3B's loaded with the
 // vision tower - whose _MR binaries read it: every chunk carries one, a text chunk's with the index as positions; every
 // other set none): `pos3` in device memory (copied there once a chunk), `rows` in host memory.
@@ -451,6 +459,15 @@ struct Q4PfMedia {
   std::span<const std::array<uint32_t, 2>> runs;
 };
 
+// A chunk's (a run's) PLE q rows the host reads from the drive (--n-gram-location ssd): host rows [C][16][160], and the
+// event its gather waits for on the device, signalled once they are there (null: they are there already).
+struct Q4PleRows {
+  const void* rows = nullptr;
+  ze_event_handle_t ready = nullptr;
+  Q4PleRows() = default;
+  Q4PleRows(const void* r, ze_event_handle_t e = nullptr) : rows(r), ready(e) {}
+};
+
 // ONE chunk at absolute position `pos`, C rows, through every layer. The caller has written the ids into `ids` (the
 // chunk's slot of s.ids) and set `ctl` - this chunk's Control, host memory, a copy of the device's with pos = pos,
 // n_active = C (the HC, the prep, the indexer, the PLE kernels read both). The slots let the host write chunk j + 1's
@@ -458,15 +475,15 @@ struct Q4PfMedia {
 // chunk - the sparse rows read their lists there and q4_qsa_score / _select are not launched. Appends exactly
 // prefill_device_launches(...) launches; waits only when B70_PREFILL_PROFILE=1. Leaves: the KV rows [pos, pos + C),
 // compressed keys and tail rings, GDN state and conv rings, the PLE rings, H (pending the last MoE's y) and the route
-// rows / selections of this chunk. `ple_stage` (--n-gram-location ssd): the chunk's PLE q rows the host read from the
-// drive ([C][16][160]); the staged gather reads them.
+// rows / selections of this chunk. `ple_stage` (--n-gram-location ssd): the chunk's PLE q rows the host reads from the
+// drive ([C][16][160]); the staged gather reads them, after their event.
 // `rows`: the walk's rows (every [rows] pitch and the M builds; 0: the scratch's) - a narrower walk on a wider scratch
 // writes only the bytes a scratch of its rows has (Q4LendState's far tails stay lent).
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr,
-                   const void* ple_stage = nullptr, uint32_t rows = 0, const Q4PfMedia* media = nullptr);
+                   Q4PleRows ple_stage = {}, uint32_t rows = 0, const Q4PfMedia* media = nullptr);
 
 // One request's piece of a pass (prefill_pass): C rows at its position pos, rows [row0, row0 + C) of the pass.
 struct Q4PfRun {
@@ -474,7 +491,7 @@ struct Q4PfRun {
   Qwen4ExpBuffers* b = nullptr;              // the request's buffers: its KV pages, GDN state and rings, PLE rings
   const Control* ctl = nullptr;              // its Control at pos / C (host memory, its own)
   const uint32_t* ids = nullptr;             // its ids: the pass's ids from row0
-  const void* ple_stage = nullptr;           // --n-gram-location ssd: its staged PLE q rows, or null
+  Q4PleRows ple_stage = {};                  // --n-gram-location ssd: its staged PLE q rows, or null
   const Qwen4ExpMtpPrefill* mtp = nullptr;   // its MTP head's pass (every run or none), or null
   const Q4PfTaps* taps = nullptr;            // the drafter's taps of its rows (r0 from its first row), or null
   const Q4PfMedia* media = nullptr;          // its images: pos3 / rows from its own first row (every run's or none's)
@@ -519,7 +536,7 @@ struct Q4TpChunk {
   const Qwen4ExpMtpPrefill* mtp = nullptr;   // the MTP head's pass after the card's layers (card 1)
   const Q4PfRing* ring = nullptr;            // the host-memory experts read ahead, or null (read in place)
   const Q4PfTaps* taps = nullptr;            // the drafter's taps of the chunk (card 1 beside the drafter), or null
-  const void* ple_stage = nullptr;           // --n-gram-location ssd: the chunk's staged PLE rows (both cards read them)
+  Q4PleRows ple_stage = {};                  // --n-gram-location ssd: the chunk's staged PLE rows (both cards read them)
   bool rsplit = false;                       // the gated residuals split by rows (Q4TpPrefill::x; both cards')
   const Q4PfMedia* media = nullptr;          // the chunk's images (both cards read it: each gathers the embedding)
   // a pass of several requests' runs in place of one chunk (prefill_pass' rules on this card's layers; no row split):
@@ -534,8 +551,8 @@ struct Q4TpChunk {
 // wavefront: each card appends, for unit u, chunk A's unit then chunk B's, each preceded by the wait for that
 // chunk's crossing of unit u - 1; a crossing runs on the card's copy-engine list (Q4TpPrefill::bcs) after the unit's
 // ready, so A's crossing of unit u rides beside B's compute of unit u and the reverse. A QSA unit under the indexer's
-// row split is appended in two parts: both cards up to their selection rows' copy, then both from the wait for the
-// peer's (each wait after the signal it waits for). Unit u of B follows unit u of A
+// row split is appended in two parts: both cards up to their selection rows' copy, then both from the attention, which
+// waits for the peer's (each wait after the signal it waits for). Unit u of B follows unit u of A
 // on the in-order compute list, so the state (KV, GDN, rings) of a layer is A's when B reads it, as two consecutive
 // chunks on one card. Leaves each chunk as Q4TpChunk says (and the head's pass on its card, per chunk in order).
 //
@@ -546,9 +563,15 @@ struct Q4TpChunk {
 // unit whole in its block's place). A chunk's x is its own (Q4TpPrefill::x), so another chunk's gated residual does
 // not overwrite the x a block reads.
 //
+// An int3 layer's MoE block is itself appended in two parts where the other chunks (split or not, a pass too) hold at
+// least half the largest one's rows: up to the SwiGLU rows, with this card's half of the rotation block across the cut
+// sent on the copy engine; then, the other chunks' parts between, from the wait for the peer's half on. An unsplit
+// chunk's gated residual and block are then parts of their own too. The same arithmetic, so the same bits; the
+// rotation's words (256 B a routed row and layer each way: 4.0 GB at 32k ids) no longer hold the compute lists.
+//
 // `before`: called with (chunk h, card r, unit u, ple) right before card r's list takes chunk h's unit u (u < 2 x
-// layers; under the row split ple names the gated residual's part - the PLE layer's block runs there - and !ple the
-// block's; otherwise both, ple first, before the whole unit) and with (h, r, 2 x layers, false) before its tail (the
+// layers; where the unit is appended in parts ple names the gated residual's - the PLE layer's block runs there - and
+// !ple the block's; otherwise both, ple first, before the whole unit) and with (h, r, 2 x layers, false) before its tail (the
 // head's pass) - after chunk h - 1's same part on that list: a copy it appends there holds the state chunk h - 1 left
 // (the prefix cache's snapshot at a block end inside the set).
 void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array<Q4TpChunk, 2>, kTpPfChunks>& chunks,

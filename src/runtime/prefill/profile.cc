@@ -143,16 +143,19 @@ void profile_report_tp(Context& card0, Context& card1, size_t ids, double wall_m
   });
   // the gaps: a card's idle between one launch's end and the next one's start, charged to the launch that waited (the
   // expert GEMM after a host experts' copy, the kernel after the other card's rows, ...); a gap across a timer wrap or
-  // an overlap counts 0
+  // an overlap counts 0. Launches of a group run side by side: a gap starts where the last of those before it ended
   std::array<std::map<std::string, double>, 2> gap;
   std::array<double, 2> gaps{};
-  for (uint32_t r = 0; r < 2; ++r)
+  for (uint32_t r = 0; r < 2; ++r) {
+    double until = m[r].span.empty() ? 0.0 : m[r].span[0].second;
     for (size_t i = 1; i < m[r].span.size(); ++i) {
-      const double g = m[r].span[i].first - m[r].span[i - 1].second;
+      const double g = m[r].span[i].first - until;
+      until = g < -wall_ms ? m[r].span[i].second : std::max(until, m[r].span[i].second);   // the timer wrapped: from here
       if (g <= 0 || g > wall_ms) continue;
       gap[r][m[r].each[i].first] += g;
       gaps[r] += g;
     }
+  }
   std::print(stderr, "  card 0 ms  share  launches   idle before | card 1 ms  share  launches   idle before | kernel "
              "(idle between launches: card 0 {:.1f} ms, card 1 {:.1f} ms)\n", gaps[0], gaps[1]);
   for (const auto& [name, e] : rows)

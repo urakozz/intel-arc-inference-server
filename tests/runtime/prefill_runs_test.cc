@@ -196,7 +196,7 @@ std::vector<Rig::Record> pass(Rig& r, const std::vector<std::pair<uint32_t, cons
   r.e->prefill_runs(in);
   if (!r.e->mtp() && !r.d) {   // the pass's launches, and the ending runs' head norms (2 each)
     const size_t want = runtime::prefill::step_pass_launches(*r.e->model().desc, r.e->prefill_backend(), shape,
-                                                              r.e->kv_cache()) + 2 * ending;
+                                                              r.e->kv_cache(), true) + 2 * ending;
     if (r.e->prefill_launches() - before != want) {
       std::printf("    the pass appended %zu launches, step_pass_launches + the head norms say %zu - FAIL\n",
                   r.e->prefill_launches() - before, want);

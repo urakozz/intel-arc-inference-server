@@ -186,10 +186,17 @@ class Engine {
   // DPAS, the spans merged): the f32 judge. `b70-serve --deterministic` turns them off (set_deep_lists): a request's
   // rows beside other requests take kol_attn's rows, so alone its verify keeps them too and holds the plain step's bits.
   // On the page pool its full visits then take the row step's form (lone_rows): the same bits as the one-request build.
-  static constexpr uint32_t kVerifySpans = 32, kDeepVerify = 16384;
+  // The flash costs about the same at every row count, so the fewer the rows, the deeper it starts: kDeepFrom[rows - 3],
+  // the first position of a 3, 4, 5, .. 8-row verify on the deep lists where they are the faster ones, one card's and
+  // a tp card's (half the heads); fewer rows never take them.
+  static constexpr uint32_t kVerifySpans = 32, kNeverDeep = UINT32_MAX;
+  static constexpr std::array<uint32_t, 6> kDeepFrom{kNeverDeep, 32768, 16384, 16384, 16384, 16384},
+      kTpDeepFrom{81920, 40960, 40960, 16384, 16384, 16384};
   static void set_deep_lists(bool on) { deep_lists_ = on; }
   static inline bool deep_lists_ = true;
-  static bool deep_verify(uint32_t rows, uint32_t pos) { return deep_lists_ && rows >= 3 && pos >= kDeepVerify; }
+  bool deep_verify(uint32_t rows, uint32_t pos) const {
+    return deep_lists_ && deep_attn_ && rows >= 3 && pos >= (tp_.on() ? kTpDeepFrom : kDeepFrom)[rows - 3];
+  }
   uint32_t max_len() const { return max_len_; }
   bool drafter() const { return buffers_.weights.draft != nullptr; }
   // The drafter is the DFlash 2 one (loader::Inkling2Checkpoint's `dflash` folder), not the DSpark head.
@@ -290,12 +297,18 @@ class Engine {
   // head's logits are what read_logits returns.
   // deep: a verify for depth (deep_verify), its full visits' attention on the split prompt flash.
   void record_target(l0::CmdList& list, uint32_t rows, bool candidates = false, bool deep = false);
+  std::string deep_attn() const;   // a deep verify's full visits' attention kernel
   // `--parallel tp`: the all-reduce of `rows` fp32 hidden rows in one launch (tp.cl tp_mail) - this card's `part` into
   // the other card's landing, then both cards' parts summed in one order (card 0's first) into `sum`; bounded waits. A
   // 16-row step's crossings use their own landing and counters (TpBuffers' wide ones, laid out for 16 rows). The wire
   // is fp32 at every row count, so a row's sum is the one-row crossing's whatever the list; `bf16_wire` (the DSpark
   // drafter's crossings, which only propose) halves the bytes past one row.
   void record_all_reduce(l0::CmdList& list, uint32_t rows, const void* part, void* sum, bool bf16_wire = false);
+  // The all-reduce of a sublayer's rows, then ink_post_conv over the sums (a row step: each row over its request's rows
+  // and history) into `out`: the hidden row after the sublayer. One launch (tp_mail_conv, a work-group a strip of
+  // columns at every row) at the row counts that have that kernel, else the two; the same bits.
+  void record_all_reduce_conv(l0::CmdList& list, uint32_t rows, const void* part, void* sum, const void* history,
+                              const void* taps, const void* residual, void* out, void* draft_tap);
   void record_candidate_head(l0::CmdList& list, uint32_t rows);
   StepIo* step_io() const;
   void record_step_inputs(l0::CmdList& list);
@@ -410,7 +423,8 @@ class Engine {
     uint32_t phase = 0;   // the visit's next part: 0 its attention, 1 its experts, 2 the rest of the visit
     bool gathered = false;   // tp, a split chunk: the part's glue ran and its rows crossed (the part's linears next)
     bool sent_first = false;   // tp, a split chunk: the other card's rows of the experts' sum are recorded
-    ze_event_handle_t late = nullptr;   // tp: the k and v linears' rows arrive with this event (Crossing::late)
+    const l0::SyncEventPool* late_rows = nullptr;   // tp: the k and v linears' rows arrive with its event `late` (Crossing::late)
+    uint32_t late = 0, card = 0;
     void *current = nullptr, *next = nullptr, *midpoint = nullptr, *prev_midpoint = nullptr;
     uint32_t finished = 0;
     const void* quantized = nullptr;
@@ -519,6 +533,7 @@ class Engine {
   std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, kRows> commits_;
   std::array<std::unique_ptr<l0::CmdList>, kRows - 1> rounds_, deep_rounds_;   // step_drafted's list a draft count
   std::unique_ptr<l0::CmdList> plain_;                            // append's
+  bool deep_attn_ = false;
   std::array<size_t, kRows> target_launches_{};
   std::array<std::array<size_t, kRows>, kRows> commit_launches_{};
   uint32_t committed_ = 0, pending_ = 0;

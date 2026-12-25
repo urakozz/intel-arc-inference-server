@@ -15,7 +15,8 @@
 // its last butterfly stage through the rotation mailbox): each card's 320 columns BITWISE the one-card rotation's
 // (q4_rot_h_M1_I640 over the whole 640) - the decode lists' form at M 1, 4 and 16 (rows (m, slot), the shared slot
 // untouched) and the prompt pass's (_P: rows [0, hdr[1]), the rows past it untouched); the boxes empty and the state
-// clear, twice on the same boxes.
+// clear, twice on the same boxes. The prompt pass's rotations also in two parts (rot_two_parts): each card alone puts
+// its words into its own rows, a copy carries them into the peer's box, the second launch gives the one launch's bytes.
 // `--bench-own M`: the 32- or 64-row list's q4_moe_finish_mail, its own binary against the loaded one (bench_own).
 // Needs two B70s with peer access; exit 77 otherwise.
 #include <algorithm>
@@ -394,6 +395,45 @@ std::vector<uint16_t> one_card_rot(Card& c, const std::vector<uint16_t>& full, u
   return c.read<uint16_t>(h);
 }
 
+// A prompt-pass rotation in two parts, as the prompt walk runs it with other chunks in flight: first each card's launch
+// alone - its words into `stage`, nothing waited for (the failure record it reads is a word that is never 0), `sink`
+// for the box it empties - over `first` (the bf16 form rotates in place: a copy of its rows); then every row of `stage`
+// copied into the peer's box, and the launch over `h` with its own words into `sink`. `args`: the buffers between hdr
+// and the mailbox (the int8 rows and scales, or none).
+void rot_two_parts(Card* c[2], l0::Kernel* k[2], const std::unique_ptr<l0::Mem> (&first)[2],
+                   const std::unique_ptr<l0::Mem> (&h)[2], const std::unique_ptr<l0::Mem> (&hd)[2],
+                   const std::vector<const l0::Mem*> (&args)[2], const std::unique_ptr<l0::Mem> (&box)[2],
+                   const std::unique_ptr<l0::Mem> (&st)[2], uint32_t rows) {
+  std::unique_ptr<l0::Mem> stage[2], sink[2], no_wait[2];
+  const auto launch = [&](uint32_t r, bool up) {
+    uint32_t a = 0;
+    k[r]->arg_ptr(a++, (up ? first : h)[r]->ptr());
+    k[r]->arg_ptr(a++, hd[r]->ptr());
+    for (const l0::Mem* m : args[r]) k[r]->arg_ptr(a++, m->ptr());
+    k[r]->arg_ptr(a++, (up ? stage : sink)[r]->ptr());
+    k[r]->arg_ptr(a++, (up ? sink : box)[r]->ptr());
+    k[r]->arg_ptr(a++, (up ? no_wait : st)[r]->ptr());
+    k[r]->arg<uint32_t>(a++, up ? 0u : kSpin);
+    k[r]->arg<uint32_t>(a++, r);
+    k[r]->arg<uint32_t>(a++, 0u);
+    l0::CmdList l = l0::CmdList::regular(c[r]->ctx);
+    l.launch(*k[r], qk::kRotTpGroups, rows, 1);
+    l.close();
+    c[r]->q.execute(l, &c[r]->f);
+    return c[r]->f.wait_for(uint64_t(30) * 1000000000ull);
+  };
+  for (uint32_t r = 0; r < 2; ++r) {
+    stage[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(rows) * 64 * 4));
+    sink[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(rows) * 64 * 4));
+    no_wait[r] = std::make_unique<l0::Mem>(c[r]->zeros(64, l0::MemKind::Shared));
+    *no_wait[r]->as<uint32_t>() = 1;
+    report("two parts, card " + std::to_string(r) + ": the first alone finished", launch(r, true));
+  }
+  for (uint32_t r = 0; r < 2; ++r) c[r]->imm.copy(box[1 - r]->ptr(), stage[r]->ptr(), stage[r]->size());
+  for (uint32_t r = 0; r < 2; ++r)
+    report("two parts, card " + std::to_string(r) + ": the second alone finished", launch(r, false));
+}
+
 void rot_tp(Card* c[2], uint32_t M) {
   const bool prompt = M == 0;   // the prompt pass's form: 4 lists' rows (40) routed, 7 shared rows after them
   const std::string v = prompt ? qk::tp_pf_rot_h_variant() : qk::rot_h_variant(M, true);
@@ -468,6 +508,19 @@ void rot_tp(Card* c[2], uint32_t M) {
              std::all_of(bx.begin(), bx.end(), [](uint32_t w) { return w == 0u; }));
       report("card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
     }
+  }
+  if (!prompt) return;
+  std::unique_ptr<l0::Mem> first[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    const std::vector<uint16_t> hv = half_of(in, r);
+    first[r] = std::make_unique<l0::Mem>(c[r]->up(hv));
+    c[r]->imm.copy(h[r]->ptr(), hv.data(), hv.size() * 2);
+  }
+  rot_two_parts(c, k, first, h, hd, {}, box, st, rows);
+  for (uint32_t r = 0; r < 2; ++r) {
+    report("two parts, card " + std::to_string(r) + ": its 320 columns bitwise the one-card rotation's",
+           c[r]->read<uint16_t>(*h[r]) == half_of(want, r));
+    report("two parts, card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
   }
 }
 
@@ -547,6 +600,19 @@ void rot_tp_quant(Card* c[2]) {
              std::all_of(bx.begin(), bx.end(), [](uint32_t w) { return w == 0u; }));
       report("card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
     }
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    c[r]->imm.fill(hq[r]->ptr(), 0u, hq[r]->size());
+    c[r]->imm.fill(hs[r]->ptr(), 0u, hs[r]->size());
+  }
+  rot_two_parts(c, k, h, h, hd, {{hq[0].get(), hs[0].get()}, {hq[1].get(), hs[1].get()}}, box, st, rows);
+  for (uint32_t r = 0; r < 2; ++r) {
+    report("two parts, card " + std::to_string(r) + ": its int8 words bitwise rotq_ref's",
+           c[r]->read<uint8_t>(*hq[r]) == want_q[r]);
+    const std::vector<float> gs = c[r]->read<float>(*hs[r]);
+    report("two parts, card " + std::to_string(r) + ": its group scales bitwise rotq_ref's",
+           std::memcmp(gs.data(), want_s[r].data(), gs.size() * 4) == 0);
+    report("two parts, card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
   }
 }
 

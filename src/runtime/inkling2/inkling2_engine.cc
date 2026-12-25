@@ -148,6 +148,7 @@ void Engine::select(uint32_t slot) {
 
 void Engine::loaded() {
   build_candidate_head();
+  deep_attn_ = std::filesystem::exists(kernels::path(deep_attn()));
   if (std::filesystem::exists(kernels::path(std::string(k::kHeadCandidates)))) {
     // read_top_logits' kernels built and launched once here (TopLogits::warm)
     top_ = std::make_unique<TopLogits>(ctx_, std::string(k::kHeadCandidates), D::head_rows);
@@ -378,6 +379,11 @@ void Engine::linear(l0::CmdList& list, const std::string& name, uint32_t rows, c
   }
 }
 
+std::string Engine::deep_attn() const {
+  return (tp_.on() ? k::tp_prefill_attn(false) : k::prefill_attn(false)) + (kv8_ ? "_KV8" : "") + "_PAIR_VERIFY" +
+         (pool_ ? "_PAGED" : "");
+}
+
 void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool deep) {
   const auto& s = buffers_.scratch;
   const auto& p = buffers_.persistent;
@@ -544,8 +550,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     auto* part = s.attention_parts->ptr();
     // A deep verify's full visit: the split prompt flash over the same q, keys and partials area (kVerifySpans x
     // kRows rows of {m, l, O} is kol_attn's kPartitions x kRows), then its merge into attn_output.
-    const bool flash = deep && !v.window && !tp_.on();   // tp: its half heads stay on kol_attn
-    const auto verify = k::prefill_attn(false) + (kv8 ? "_KV8_PAIR_VERIFY" : "_PAIR_VERIFY");
+    const bool flash = deep && !v.window;
+    const auto verify = deep_attn();
     static_assert(kVerifySpans == k::kPartitions);
     stage(v.window ? "attention window" : "attention full");
     if (pool_) {
@@ -598,11 +604,11 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
         launch_3d(list, attn_rows, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, runs, ctrl_, q, ck, cv, part,
                   relative, rel, rt, ring_rows, attn_pages);
       else if (flash && kv8)
-        launch_3d(list, verify + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q,
-                  ck, cv, ks, vs, s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
+        launch_3d(list, verify, "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, tp_.kv_heads(), kVerifySpans, q, ck, cv,
+                  ks, vs, s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
       else if (flash)
-        launch_3d(list, verify + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q,
-                  ck, cv, s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
+        launch_3d(list, verify, "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, tp_.kv_heads(), kVerifySpans, q, ck, cv,
+                  s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
       else if (kv8)
         launch_3d(list, av, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck, cv, ks,
                   vs, part, relative, rel, pages);
@@ -616,8 +622,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
         launch(list, attn_rows, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
                static_cast<std::byte*>(sinks) + q0 * f32, g, rt);
       else if (flash)
-        launch(list, verify + "_PAGED", "kol_pf_flash_merge", D::head_dim, D::q_heads, m, part, s.attn_output->ptr(),
-               ctrl_, kVerifySpans, sinks, g);
+        launch(list, verify, "kol_pf_flash_merge", D::head_dim, tp_.q_heads(), m, part, s.attn_output->ptr(), ctrl_,
+               kVerifySpans, static_cast<std::byte*>(sinks) + q0 * f32, g);
       else
         launch(list, attn, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
                static_cast<std::byte*>(sinks) + q0 * f32, g);
@@ -629,8 +635,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
              kt, vt, ck, cv, ks, vs, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
              desc_.log_alpha);
       if (flash)
-        launch_3d(list, verify, "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q, ck, cv, ks,
-                  vs, s.attn_output->ptr(), ctrl_, relative, weight(a + "rel_logits_proj.proj"), sinks, g, part);
+        launch_3d(list, verify, "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, tp_.kv_heads(), kVerifySpans, q, ck, cv,
+                  ks, vs, s.attn_output->ptr(), ctrl_, relative, weight(a + "rel_logits_proj.proj"), sinks, g, part);
       else
         launch_3d(list, attn_decode, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck,
                   cv, ks, vs, part, relative, weight(a + "rel_logits_proj.proj"));
@@ -640,17 +646,18 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
              kt, vt, ck, cv, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
              desc_.log_alpha);
       if (flash)
-        launch_3d(list, verify, "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q, ck, cv,
+        launch_3d(list, verify, "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, tp_.kv_heads(), kVerifySpans, q, ck, cv,
                   s.attn_output->ptr(), ctrl_, relative, weight(a + "rel_logits_proj.proj"), sinks, g, part);
       else
         launch_3d(list, attn_decode, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck,
                   cv, part, relative, weight(a + "rel_logits_proj.proj"));
     }
     if (!pool_) {   // (several requests: the merge or reduce above)
+      // tp: the sinks' projection is whole (every head's logit, 64 a row); this card's heads read theirs
       if (flash)
-        launch(list, verify, "kol_pf_flash_merge", D::head_dim, D::q_heads, m, part, s.attn_output->ptr(), ctrl_,
-               kVerifySpans, sinks, g);
-      else   // tp: the sinks' projection is whole (every head's logit, 64 a row); this card's heads read theirs
+        launch(list, verify, "kol_pf_flash_merge", D::head_dim, tp_.q_heads(), m, part, s.attn_output->ptr(), ctrl_,
+               kVerifySpans, static_cast<std::byte*>(sinks) + q0 * f32, g);
+      else
         launch(list, attn, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
                static_cast<std::byte*>(sinks) + q0 * f32, g);
     }
@@ -669,13 +676,7 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
       auto* share = buffers_.tp.tp_part->ptr();
       launch(list, k::tp_o_proj(m), "gemm_sm_i8w", 256, D::hidden / 32, 1, at(wo_arena, wo.offset),
              at(wo_arena, wo.scales), s.attn_output->ptr(), share);
-      record_all_reduce(list, m, share, fresh.attn);
-      if (recording_rows_)   // each row's convolution over its request's rows and history
-        launch(list, glue + "_ROWS", "ink_post_conv", 128, D::hidden / 128, m, fresh.attn, history, post_taps,
-               post_residual, next, nullptr, buffers_.persistent.row_table->ptr(), uint32_t(conv_h_stride_ / f32));
-      else
-        launch(list, glue, "ink_post_conv", 128, D::hidden / 128, m, fresh.attn, history, post_taps, post_residual,
-               next, nullptr);
+      record_all_reduce_conv(list, m, share, fresh.attn, history, post_taps, post_residual, next, nullptr);
       raw = nullptr;
     } else if (m == 1) {
       const auto& wo = weights_.weights.at(a + "wo_ud.weight");
@@ -747,14 +748,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
         launch(list, moe, "kol_moe_union_finish", 128, D::hidden / 128, 1, route, expert_out,
                at(p.conv_mlp, ah), weight(layer + "mlp_sconv.weight"), share, next, nullptr);
       }
-      record_all_reduce(list, m, share, fresh.mlp);
-      if (recording_rows_)
-        launch(list, glue + "_ROWS", "ink_post_conv", 128, D::hidden / 128, m, fresh.mlp, at(p.conv_mlp, ah),
-               weight(layer + "mlp_sconv.weight"), next, next, draft_tap, buffers_.persistent.row_table->ptr(),
-               uint32_t(conv_h_stride_ / f32));
-      else
-        launch(list, glue, "ink_post_conv", 128, D::hidden / 128, m, fresh.mlp, at(p.conv_mlp, ah),
-               weight(layer + "mlp_sconv.weight"), next, next, draft_tap);
+      record_all_reduce_conv(list, m, share, fresh.mlp, at(p.conv_mlp, ah), weight(layer + "mlp_sconv.weight"), next,
+                             next, draft_tap);
     } else if (m == 1) {
       launch(list, moe, "kol_moe_gate_up", 256, D::top_k * D::inter / 32, m, route, activ(0),
              weight(layer + "mlp.experts.w13_weight"), nullptr, expert);
@@ -839,6 +834,38 @@ void Engine::record_all_reduce(l0::CmdList& list, uint32_t m, const void* part, 
          (wide ? t.tp_landing_wide : t.tp_landing)->ptr(), (wide ? t.tp_sum_ctr_wide : t.tp_sum_ctr)->ptr(),
          t.tp_state->ptr(), spin_limit_, sum);
   profile_stage_ = stage;
+}
+
+void Engine::record_all_reduce_conv(l0::CmdList& list, uint32_t m, const void* part, void* sum, const void* history,
+                                    const void* taps, const void* residual, void* out, void* draft_tap) {
+  const auto& t = buffers_.tp;
+  const void* table = recording_rows_ ? buffers_.persistent.row_table->ptr() : nullptr;
+  const auto stride = uint32_t(conv_h_stride_ / sizeof(float));
+  const auto conv = (m > 1 ? k::tp_cross_f32(m, tp_.rank) : k::tp_cross(m, tp_.rank)) +
+                    (recording_rows_ ? "_CONV_ROWS" : "_CONV");
+  if (std::filesystem::exists(kernels::path(conv))) {
+    const std::string stage = profile_stage_;
+    profile_stage_ = "all-reduce";
+    const bool wide = m > kRows;
+    const auto one = [&](const auto&... rows) {
+      launch(list, conv, "tp_mail_conv", 256, kTpFoldG, 1, part,
+             wide ? peer_landing_wide_ : peer_landing_, (wide ? t.tp_landing_wide : t.tp_landing)->ptr(),
+             (wide ? t.tp_sum_ctr_wide : t.tp_sum_ctr)->ptr(), t.tp_state->ptr(), spin_limit_, sum, history, taps,
+             residual, out, draft_tap, rows...);
+    };
+    if (recording_rows_)
+      one(table, stride);
+    else
+      one();
+    profile_stage_ = stage;
+    return;
+  }
+  record_all_reduce(list, m, part, sum);
+  if (recording_rows_)
+    launch(list, glue + "_ROWS", "ink_post_conv", 128, D::hidden / 128, m, sum, history, taps, residual, out, draft_tap,
+           table, stride);
+  else
+    launch(list, glue, "ink_post_conv", 128, D::hidden / 128, m, sum, history, taps, residual, out, draft_tap);
 }
 
 // The 2-bit copy of the int8 head (loader::dflash_candidate_head2's quantisation of its fp32 values, per 64 k).

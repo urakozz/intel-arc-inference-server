@@ -166,7 +166,7 @@ void near_q(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want,
 int main() {
   Dev dev;
   const uint32_t ctrl_pos = 3000, ns = 2;
-  std::vector<uint32_t> ctrl(32, 0);
+  std::vector<uint32_t> ctrl(128, 0);   // through the per-row position, slot and stride words (64..96), all 0
   ctrl[0] = ctrl_pos;   // CTRL_POS
   ctrl[1] = 1;          // CTRL_NACT
   void* d_ctrl = dev.up(ctrl);

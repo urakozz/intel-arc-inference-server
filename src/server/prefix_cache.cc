@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "runtime/hook_copies.h"
 #include "runtime/prefill_chunks.h"
 
 namespace server {
@@ -249,6 +250,7 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
     pin(e.get());
     slot.kv.push_back({at, at + block_, p});
     slot.entries.push_back(e.get());
+    if (holding_) fresh_.push_back(e.get());
     node = e.get();
     all_.push_back(std::move(e));
     at += block_;
@@ -305,6 +307,7 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
   slot.head = e->head;
   if (kv) slot.kv.push_back({base, end, e->kv});
   slot.entries.push_back(e.get());
+  if (holding_) fresh_.push_back(e.get());
   all_.push_back(std::move(e));
   return slot;
 }
@@ -319,6 +322,7 @@ void PrefixCache::commit(const Slot& slot) {
 void PrefixCache::release() {
   holding_ = false;
   held_.clear();
+  fresh_.clear();
   for (Entry* e : pinned_) --e->pins;
   pinned_.clear();
   // Reserved and never committed (the engine threw while filling): drop, deepest first.
@@ -649,8 +653,17 @@ void PrefixCache::maybe_write(Entry* e, bool past_queue) {
 
 void PrefixCache::hold_writes(bool hold) {
   holding_ = hold;
+  fresh_.clear();
   if (!hold)
     for (Entry* e : std::exchange(held_, {})) maybe_write(e, true);
+}
+
+void PrefixCache::abandon() {
+  for (Entry* e : fresh_) {
+    mark_dead(e);
+    e->ready = true;                     // release() drops what was reserved and never committed
+    ++e->pins;                           // for good: nothing says when the copies end
+  }
 }
 
 void PrefixCache::touch(Entry* e) {
@@ -860,6 +873,14 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
   r.plan_ms = ms_since(t_plan);
   valid_ = false;
   store_ms_ = 0;
+  const auto stopped = [&] {
+    prompt_ = nullptr;
+    defer_ = false;
+    split_ = false;
+    cancel_ = nullptr;
+    deferred_.reset();
+    cache_->release();
+  };
   try {
     const auto t0 = std::chrono::steady_clock::now();
     if (plan.kind == PrefixCache::Plan::Cold) {
@@ -903,13 +924,13 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
     }
     if (split_last) engine_.ingest({prompt.back()});
     r.prefill_ms = ms_since(t1) - store_ms_;
+  } catch (const runtime::HookCopiesRunning&) {   // also where a hook stopped the pass: the engine's error is the news
+    cache_->abandon();
+    stopped();
+    cancelled_at_ = 0;
+    throw;
   } catch (...) {
-    prompt_ = nullptr;
-    defer_ = false;
-    split_ = false;
-    cancel_ = nullptr;
-    deferred_.reset();
-    cache_->release();
+    stopped();
     // the hook's stop, whatever an engine made of it on the way out
     if (cancelled_at_ != 0) throw Cancelled(std::exchange(cancelled_at_, 0u), plan.restart);
     throw;

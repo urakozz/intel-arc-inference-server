@@ -251,9 +251,15 @@ class Server {
     ParsedOutput parsed;   // chat: reasoning, content and tool calls
     std::string raw_text;  // every generated piece, before any parsing or stop
     std::string stop_sequence;   // the request's stop string that ended it (finish_reason "stop"); empty: none
-    // A Messages API request: the generated ids when the first output after the reasoning came (0: none came) - its
-    // thinking block is signed over them, streamed or not.
-    size_t reasoning_end = 0;
+    // A Messages API request: the reply's blocks in the order the model wrote them - reasoning, text, a tool call -
+    // streamed or not. A reasoning block is signed over the generated ids [from, to) (to npos: it was open at the end).
+    struct Block {
+      Delta::Kind kind = Delta::Content;
+      std::string text;   // Reasoning / Content
+      ToolCall call;      // Call
+      size_t from = 0, to = std::string::npos;
+    };
+    std::vector<Block> blocks;
     uint32_t open_calls = 0;   // the tool calls its open reasoning ended in (server/toolcall.h)
     double t_first_token = 0;
     double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
@@ -351,6 +357,8 @@ class Server {
   enum class Turn { Taken, Full, Late };
   Turn acquire(uint64_t& ticket, bool queue = true, double until = 0);
   void release();
+  // A turn taken with acquire(), given back once: by give_back(), else when its last owner goes.
+  struct HeldTurn;
   void wait_stored();   // the previous streamed request's request-end store, done
   bool bind();
   enum class Route { Completions, Chat, Messages };
@@ -407,13 +415,23 @@ class Server {
   // The request's sampling with the server-side penalties (with_loop_default: the model's loop default for the
   // prompt's mode unless the override names presence_penalty), the tool-call markers set in `seen` for the exemption.
   Sampling request_sampling(const Request& r, const std::string& prompt, SeenIds& seen);
+  // Muse Glimmer 1.5's marker ids and header rules, read from the tokenizer once (null: a marker is not one id).
+  struct MuseIds;
+  const MuseIds* muse_ids();
   // The guard of one chat request (null when neither the loop guard nor a budget applies to it).
   std::unique_ptr<LoopGuard> make_guard(const Request& r, const std::string& prompt) const;
+  // A chat request that names tools and does not forbid their calls (tool_choice none).
+  static bool may_call(const Request& r);
+  // The most ids of reasoning the request gets (< 0: no cap): its reasoning_budget, else the server's; 0 for Muse with
+  // thinking off and tools to call.
+  int64_t reasoning_budget(const Request& r) const;
   // tool_choice (Request::ToolChoice) on one chat request's text rules and sampling: none's call markers banned from
-  // the first id and its calls in open thinking left as reasoning, required's or a named tool's ToolOpener set. Where a
+  // the first id and its calls in open thinking left as reasoning, required's or a named tool's ToolOpener set; Muse's
+  // header rules (HeaderRules, read against `seen`), also under auto. Where a
   // ban may apply, a greedy request on an engine that redraws banned ids (`redraws`) keeps `s` and gets
   // TextRouter::masked; any other samples on the host.
-  void tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s, bool redraws);
+  void tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s,
+                         const SeenIds& seen, bool redraws);
   // Structured output (server/structured_output.h): the request's grammar over its output (null: it asks for none),
   // compiled once a spec and kept; `prompt` says whether the output opens in the reasoning. Throws BadRequest.
   std::unique_ptr<grammar::Constraint> make_constraint(const Request& r, const std::string& prompt);

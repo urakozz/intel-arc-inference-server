@@ -37,7 +37,7 @@
 // The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: short chunks (C <= 320) use
 // direct on-the-fly FQ4 GEMM (muse_pf_gemm_fq4); longer chunks use exact muse_dequant + pf_gemm_T0_B16_RG8 by default,
 // or opt-in native group-256 W4A8 (muse_pf_gemm_w4a8_RG8 + fused OUT_I8 muse_prep_M4096_I8, zero dequant) when
-// pf_w4a8 or MUSE_W4A8=1 is set; muse_pf_attn.cl's PAIR RB=2 flash attention; then the last row's head and argmax.
+// pf_w4a8 is set (--prefill-backend l0-int8); muse_pf_attn.cl's PAIR RB=2 flash attention; then the last row's head and argmax.
 // K/V: a sliding layer's 8192-row bf16 ring (a chunk and the window before it), a global layer's packed 4-bit cache
 // of max_len positions (320 B a position, widened once per layer into reusable bf16 scratch during prefill).
 namespace runtime::muse {
@@ -52,9 +52,9 @@ class MuseEngine {
   };
   // Loads `snapshot` (config.json read by model::muse15_desc: its layer count may be a prefix of the 52) onto
   // `ctx`'s card. `taps`: the list also copies the residual stream after the embedding and after each layer (the
-  // reference's `embed` and `resid.L<i>`), read by taps(). `deterministic`: under l0-int8 (pf_w4a8), keep W4A8 at
-  // every chunk width instead of switching to direct FQ4 bf16 on short chunks (<= 320 rows) so prefix-cache tail
-  // chunks match cold runs bit for bit.
+  // reference's `embed` and `resid.L<i>`), read by taps(). `deterministic`: under l0-int8 (pf_w4a8), a short chunk
+  // deep in the cache keeps the one-pass global attention and a hooked prefill cuts at the restore grid, so a prefix
+  // cache hit's tail chunks are a cold run's bit for bit (l0 does both without it).
   MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps = false, bool pf_w4a8 = false,
              bool deterministic = false, uint32_t max_num_seqs = 1);
 
@@ -87,8 +87,9 @@ class MuseEngine {
   // One decode step from the device's control block (as generate's), every launch's device time added to its
   // family's row (us).
   void profile_step(std::map<std::string, double>& profile);
-  // Verifies 1..16 contiguous tokens starting at pos_ in one multi-row list (M in {2, 4, 8, 16}, same per-row
-  // arithmetic and split-K order as M = 1), writes every row's soft-capped fp32 logits to logits_out ([n][vocab]),
+  // Verifies 1..16 contiguous tokens starting at pos_ in one multi-row list (M in {2, 4, 8, 16}: every kernel role
+  // the plain step's form or one with its bits, a global layer's keys in the plain step's blocks), writes every row's
+  // soft-capped fp32 logits to logits_out ([n][vocab]),
   // and advances pos_ by ids.size().
   void verify(const std::vector<uint32_t>& ids, std::vector<float>& logits_out);
   // Attaches a DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) sharing this engine's Control,
@@ -108,6 +109,19 @@ class MuseEngine {
   // Keeps media_ (cleared by set_media(nullptr)).
   void reset();
   void set_media(std::shared_ptr<const PromptMedia> m);
+  // The most bytes the l0 pass's bf16 weight copies may take, from the planner (runtime::muse::weight_cache_budget):
+  // it knows what else the card holds, the vision tower and buffers allocated later, and leaves the reserve every
+  // model keeps (kDefaultReserveGb). Set before the first prefill(). Without it the copies take what the card has
+  // free at the first prefill() less 2.5 GiB.
+  void set_weight_cache_budget(size_t bytes) { weight_cache_budget_ = bytes; }
+  // Every device byte this engine allocated, its drafter's and the weight copies included; and the copies alone.
+  size_t device_bytes() const { return vram_used_; }
+  size_t weight_copy_bytes() const {
+    size_t n = 0;
+    for (const Layer& l : layers_)
+      for (const Linear& w : l.lin) n += w.bf16_w ? w.bf16_w->size() : 0;
+    return n;
+  }
   void set_deterministic(bool on) { deterministic_ = on; }
   bool deterministic() const { return deterministic_; }
   bool pf_w4a8() const { return pf_w4a8_; }
@@ -204,9 +218,15 @@ class MuseEngine {
   uint32_t inter_loc() const { return d_.inter / tp_.world; }
   uint32_t vocab_loc() const { return d_.vocab / tp_.world; }
   uint32_t argmax_groups() const { return (vocab_loc() + 1023u) / 1024u; }
-  uint32_t full_tgt(uint32_t M = 1) const {
-    if (M >= 4u) return (512u / M) / kv_heads_loc();
-    return is_tp() ? 512u : kFullTgt;
+  // A global layer's key blocks, the same count at every row count: blk_keys() cuts a row's keys by it.
+  uint32_t full_tgt() const { return is_tp() ? 512u : kFullTgt; }
+  // muse_attn.cl's blk_keys(): the block length of a global layer's row with `len` keys.
+  uint32_t blk_keys(uint32_t len) const { return std::max(32u, ((len + full_tgt() - 1u) / full_tgt() + 31u) & ~31u); }
+  // Whether a list of M rows of ONE request, at positions first_pos .. last_pos, takes muse_attn_decode_shared in its
+  // global layers: that entry cuts every row's keys by one block length, so its bits are muse_attn_decode's where the
+  // rows' block lengths are equal (all but a list that crosses a multiple of 32 x full_tgt() keys).
+  bool shares_blocks(uint32_t M, uint32_t first_pos, uint32_t last_pos) const {
+    return M >= 4u && blk_keys(first_pos + 1u) == blk_keys(last_pos + 1u);
   }
   size_t global_kv_bytes_loc() const { return size_t(2) * (kv_n_loc() / 2 + kv_n_loc() / d_.kv_group * 4); }
 
@@ -232,7 +252,7 @@ class MuseEngine {
   void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam, uint32_t M = 1,
             void* part_out = nullptr);
   void record(l0::CmdList& L, Prof* prof);
-  void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, uint32_t shared_rg = 0);
+  void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof, bool shared = false);
   void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices,
                     uint32_t tap_row0 = 0, uint32_t tap_rows = 0);
   void ensure_verify_scratch();
@@ -249,8 +269,7 @@ class MuseEngine {
   void* slot_k(uint32_t l, uint32_t s) const;
   void* slot_v(uint32_t l, uint32_t s) const;
   void* slot_kv_so(uint32_t l, uint32_t s) const;
-  static uint32_t shared_rg_for(uint32_t M) { return M >= 16u ? 16u : (M >= 8u ? 8u : (M >= 4u ? 4u : 0u)); }
-  l0::CmdList& ensure_verify_list(uint32_t M, bool shared = true);
+  l0::CmdList& ensure_verify_list(uint32_t M, bool shared);
 
   l0::Context& ctx_;
   l0::Queue q_;
@@ -265,6 +284,7 @@ class MuseEngine {
   size_t weight_bytes_ = 0;
   size_t vision_skipped_ = 0;
   size_t vram_used_ = 0;
+  size_t weight_cache_budget_ = SIZE_MAX;
   double load_seconds_ = 0.0;
   std::string load_profile_;
 
@@ -299,8 +319,7 @@ class MuseEngine {
         post_a, post_ssa, post_ssh, post_mh, post_mn;
   };
   std::unique_ptr<VerifyBufs> verify_bufs_;
-  std::map<uint32_t, l0::CmdList> verify_lists_;
-  std::map<uint32_t, l0::CmdList> batch_verify_lists_;
+  std::map<uint32_t, l0::CmdList> verify_lists_, shared_verify_lists_;
   std::unique_ptr<MuseDFlash> drafter_;
   std::unique_ptr<l0::CmdList> tap_list_;
 };

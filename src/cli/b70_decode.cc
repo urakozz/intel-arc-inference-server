@@ -145,15 +145,16 @@ struct Flags {
               "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
               "computes them on the CPU.")]]
   runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
-  [[=Help("", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
-              "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
-              "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
-              "output), auto: ram when host memory holds it, else ssd.")]]
+  [[=Help("", "the n-gram table of Qwen3.8-Flash-Next (51.8 GB) and Qwen4-35B-A3B: ssd reads\n"
+              "its rows from the model's ple-int8/ folder on its drive as each step needs\n"
+              "them (wants a fast NVMe), ram pins it in host memory (the same output),\n"
+              "auto: ram when host memory holds it, else ssd.")]]
   Arg<cli::qwen4exp::DecodeArgs::PleTable> n_gram_location{cli::qwen4exp::DecodeArgs::PleTable::Ssd};
-  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
-  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (53 GB int3, 68 GB int4). The\n"
-                 "first load writes them; a later load of the same checkpoint and layout reads\n"
-                 "them instead of repacking. Off without it; other models load without it.")]]
+  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's other spelling
+  [[=Help("DIR", "Qwen3.8-Flash-Next and Qwen4-35B-A3B: keep the repacked weights in DIR (Flash-Next:\n"
+                 "53 GB int3, 68 GB int4). The first load writes them; a later load of the same\n"
+                 "checkpoint and layout reads them instead of repacking. Off without it; other models\n"
+                 "load without it.")]]
   std::string weights_cache;
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
     =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout. With --ids and --n:"
@@ -191,7 +192,7 @@ struct Flags {
                   "Qwen4-35B-A3B: --ids and --dump-taps take\n"
                   "comma-separated lists, one output a prompt.")]]
   std::string dump_taps;
-  [[=Section("\nstill being measured (they go when their numbers decide):\n"),
+  [[=Section("\nnumber formats:\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
   [[=Help("",
@@ -215,8 +216,9 @@ void usage() {
       "  ids in, ids out (no tokenizer: tools/oracle/tokenize.py turns text into an --ids file);\n"
       "  stdout is one generated id per line, everything else goes to stderr. The model is chosen\n"
       "  from the checkpoint's config.json; the lm_head is int8 and the device memory the plan leaves\n"
-      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70, B65 or B60. Two cards must be the same\n"
-      "  model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
+      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70, B65 or B60; the Intel D270\n"
+      "  (Crescent Island) has experimental support. Two cards must be the same model with peer\n"
+      "  access. ZE_AFFINITY_MASK picks which the driver shows.\n"
       "\n"
       "  <snapshot-or-repo>  a snapshot directory, or an HF repo id resolved against the local\n"
       "                 cache ($HF_HOME or ~/.cache/huggingface). Never downloads.\n"
@@ -910,8 +912,7 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (f.bench || f.profile) {
     if (depth == 0 || depth + needed > model::Inkling2Desc::trained_max_len)
       throw std::runtime_error("Inkling --depth and --tg must fit the trained context");
-    ids.resize(depth);
-    for (size_t i = 0; i < ids.size(); ++i) ids[i] = kBenchPrompt[i % kBenchPromptLen];
+    ids = cli::bench_ids(depth, kBenchPrompt, model::Inkling2Desc::vocab);
     if (!f.ids.empty()) first = read_ids(f.ids, model::Inkling2Desc::vocab);
   } else {
     ids = read_ids(f.ids, model::Inkling2Desc::vocab);
@@ -1428,6 +1429,9 @@ int run_muse(const std::string& path, const Flags& f) {
       throw std::runtime_error("Muse Glimmer 1.5 TP planned max_len " + std::to_string(max_len) +
                                " is below needed length " + std::to_string(need_len));
     runtime::muse::MuseTpEngine engine(d0, d1, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
+    engine.set_weight_cache_budget(
+        runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, max_len, pf_w4a8, 0, drafter_bytes, 1, 2),
+        runtime::muse::weight_cache_budget(desc, d1.memory_bytes(), reserve, max_len, pf_w4a8, 0, drafter_bytes, 1, 2));
     return run_engine(engine, /*is_tp=*/true);
   }
   const size_t drafter_bytes = draft ? runtime::muse::muse_dflash_bytes(desc, 1, 1) : 0;
@@ -1437,6 +1441,8 @@ int run_muse(const std::string& path, const Flags& f) {
     throw std::runtime_error("Muse Glimmer 1.5 planned max_len " + std::to_string(max_len) +
                              " is below needed length " + std::to_string(need_len));
   runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
+  engine.set_weight_cache_budget(
+      runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, max_len, pf_w4a8, 0, drafter_bytes, 1, 1));
   return run_engine(engine, /*is_tp=*/false);
 }
 
@@ -1489,8 +1495,7 @@ int run(int argc, char** argv) {
   if (n_gram.given && !cli::qwen4exp::is_qwen4exp(path))
     throw std::runtime_error(cli::qwen4exp::ple_table_refusal(common::enum_name(ple_table)));
   if (!f.weights_cache.empty() && !cli::qwen4exp::is_qwen4exp(path))   // the others load in 10-20 s, little of it repack
-    std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
-               "model\n");
+    std::print(stderr, "--weights-cache is for Qwen3.8-Flash-Next and Qwen4-35B-A3B; ignored for this model\n");
   if (f.audio_seconds.given && !cli::d1::is_d1(path))
     throw std::runtime_error("--audio-seconds times d1-Omni-2B's audio encoder; this model has none");
   if (inkling) return run_inkling(path, f);
@@ -1725,8 +1730,7 @@ int run(int argc, char** argv) {
   const uint32_t asked_cap = have_prefill_len || prefill ? runtime::prefill_chunk_cap_for(pp_chunk, desc) : 0;
   if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
   if (synthetic) {
-    ids.resize(depth);
-    for (uint32_t i = 0; i < depth; ++i) ids[i] = kBenchPrompt[i % kBenchPromptLen];
+    ids = cli::bench_ids(depth, kBenchPrompt, Qwen35::kVocab);
   }
 
   const cli::Hardware hw = cli::hardware_gate();

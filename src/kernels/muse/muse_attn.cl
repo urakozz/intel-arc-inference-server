@@ -427,7 +427,10 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 //   - All work-group SGs cooperatively dequant SH_KT keys of 4-bit K (first half) and V (second half) once into SLM
 //     (32 KB for KT=64, 64 KB for KT=128; zero redundant KV reads across all SHARED_RG rows; only 2 barriers/tile).
 //   - Non-pair layout (1 row x 8 Q heads x all 128 output dims per SG) keeps softmax and hi + lo bf16 P in
-//     registers with zero sm_m/sm_l/sm_p traffic, stepping 64-key sub-chunks in 256 GRF with zero spills.
+//     registers with zero sm_m/sm_l/sm_p traffic, in 256 GRF with zero spills.
+//   - Every output bit is muse_attn_decode's for the same row: the softmax steps 32 keys as its tile does, each row
+//     over its own keys only. One block length serves the list (blk_keys of its last row), so the host launches this
+//     entry only for rows of one request whose block lengths are equal; any other list takes muse_attn_decode.
 #define SH_NKA (SH_KT / 16u)
 #define SH_WG_SGS (DEC_SGS * SHARED_RG)
 
@@ -563,32 +566,34 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
     barrier(CLK_LOCAL_MEM_FENCE);
 
 #pragma unroll
-    for (uint sub_k = 0; sub_k < SH_NKA; sub_k += 4u) {
+    for (uint sub_k = 0; sub_k < SH_NKA; sub_k += 2u) {
       const uint t_sub = t0 + 16u * sub_k;
       if (t_sub >= bend) break;
-      float8 sacc[4];
-      sacc[0] = (float8)(0.0f); sacc[1] = (float8)(0.0f);
-      sacc[2] = (float8)(0.0f); sacc[3] = (float8)(0.0f);
+      // muse_attn_decode's tile, operation for operation: 32 keys a softmax step, and a row's walk ends at the tile
+      // that holds its last key.
+      if (!active_row || t_sub > bound) continue;
+      float8 sacc[2];
+      sacc[0] = (float8)(0.0f);
+      sacc[1] = (float8)(0.0f);
 #pragma unroll
       for (uint kk = 0; kk < NDA; ++kk) {
 #pragma unroll
-        for (uint b = 0; b < 4u; ++b) {
+        for (uint b = 0; b < 2u; ++b) {
           const uint8 kb = intel_sub_group_block_read8((__local const uint*)&smem_k[sub_k + b][kk][0][0]);
           sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(kb), sacc[b]);
         }
       }
-      if (t_sub + 63u < bend && t_sub + 63u <= bound) {
-        sacc[0] *= SSCALE_L2; sacc[1] *= SSCALE_L2;
-        sacc[2] *= SSCALE_L2; sacc[3] *= SSCALE_L2;
+      if (t_sub + 31u <= bound) {
+        sacc[0] *= SSCALE_L2;
+        sacc[1] *= SSCALE_L2;
       } else {
 #pragma unroll
-        for (uint b = 0; b < 4u; ++b) {
+        for (uint b = 0; b < 2u; ++b) {
           const uint key = t_sub + 16u * b + l;
-          const bool vis = (key < bend && key <= bound);
-          sacc[b] = vis ? sacc[b] * SSCALE_L2 : (float8)(-INFINITY);
+          sacc[b] = (key <= bound) ? sacc[b] * SSCALE_L2 : (float8)(-INFINITY);
         }
       }
-      const float8 tmax = fmax(fmax(sacc[0], sacc[1]), fmax(sacc[2], sacc[3]));
+      const float8 tmax = fmax(sacc[0], sacc[1]);
       float8 mnew;
       mnew.s0 = fmax(mx.s0, sub_group_reduce_max(tmax.s0));
       mnew.s1 = fmax(mx.s1, sub_group_reduce_max(tmax.s1));
@@ -606,7 +611,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
         for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
       }
       float8 psum = (float8)(0.0f);
-      short8 pa[4], pl[4];
+      short8 pa[2], pl[2];
 #define CV_HL(r)                                                            \
   {                                                                         \
     const ushort hb = rne_bf16(p.s##r);                                     \
@@ -614,7 +619,7 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
     pl[b].s##r = as_short(rne_bf16(p.s##r - bf16f(hb)));                    \
   }
 #pragma unroll
-      for (uint b = 0; b < 4u; ++b) {
+      for (uint b = 0; b < 2u; ++b) {
         const float8 p = exp2(sacc[b] - msafe);
         psum += p;
         CV_HL(0) CV_HL(1) CV_HL(2) CV_HL(3) CV_HL(4) CV_HL(5) CV_HL(6) CV_HL(7)
@@ -628,25 +633,14 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
       lsum += rsum;
       mx = mnew;
 
-      if (t_sub + 64u <= bend) {
+      // The key atoms past the list's last key hold nothing (their P is 0 in muse_attn_decode, which adds 0 there).
+      const uint nka_live = min(2u, (bend - t_sub + 15u) >> 4);
 #pragma unroll
-        for (uint ks = 0; ks < 4u; ++ks) {
-#pragma unroll
-          for (uint dd = 0; dd < NDA; ++dd) {
-            const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[sub_k + ks][dd][0][0]));
-            o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
-            o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vmat, o[dd]);
-          }
-        }
-      } else {
-        const uint nka_live = min(4u, (bend - t_sub + 15u) >> 4);
+      for (uint dd = 0; dd < NDA; ++dd) {
         for (uint ks = 0; ks < nka_live; ++ks) {
-#pragma unroll
-          for (uint dd = 0; dd < NDA; ++dd) {
-            const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[sub_k + ks][dd][0][0]));
-            o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
-            o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vmat, o[dd]);
-          }
+          const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[sub_k + ks][dd][0][0]));
+          o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
+          o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vmat, o[dd]);
         }
       }
     }
@@ -865,6 +859,9 @@ __kernel void muse_attn_reduce_gate_h2(__global const uint* restrict ctrl, __glo
                                        __global const float2* restrict attn_ms, __global const ushort* restrict g,
                                        __global ushort* restrict attn_out, __global float* restrict amax) {
   __local float hw[TGT], hsm[TGT], red[4];
+  // The work-group's maximum and sum have words of their own: sub-group 0 writes its next partial into red[0] while
+  // the others may still be reading the result.
+  __local float wg_max, wg_sum;
   const uint grp = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
   const uint h = grp >> 1u, half_id = grp & 1u;
   const uint d = half_id * 64u + lid;
@@ -900,10 +897,10 @@ __kernel void muse_attn_reduce_gate_h2(__global const uint* restrict ctrl, __glo
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0u) {
       const float r = sub_group_reduce_max(lane < 4u ? red[lane] : -INFINITY);
-      if (lane == 0u) red[0] = r;
+      if (lane == 0u) wg_max = r;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float gmx = red[0];
+    const float gmx = wg_max;
     float lsm = 0.0f;
     for (uint b = lid; b < nb; b += 64u) {
       const float w = hw[b] > -INFINITY ? exp(hw[b] - gmx) : 0.0f;
@@ -915,10 +912,10 @@ __kernel void muse_attn_reduce_gate_h2(__global const uint* restrict ctrl, __glo
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0u) {
       const float r = sub_group_reduce_add(lane < 4u ? red[lane] : 0.0f);
-      if (lane == 0u) red[0] = r;
+      if (lane == 0u) wg_sum = r;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv = red[0] > 0.0f ? (1.0f / red[0]) : 0.0f;
+    const float inv = wg_sum > 0.0f ? (1.0f / wg_sum) : 0.0f;
     float acc = 0.0f;
     __global const float* restrict ap = attn_acc + (((size_t)h * TGT) * M + m) * HD + d;
     const size_t stride = (size_t)M * HD;

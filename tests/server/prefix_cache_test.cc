@@ -636,6 +636,55 @@ void test_session_cancel() {
               "generates the cold run's ids OK\n");
 }
 
+// A stop at a snapshot point whose KV copies land late (StateMockEngine::late_kv). They ended as begin() throws: the
+// retry restores the point and generates a cold run's ids. They did not (stuck_kv): the engine's error comes out, not
+// Cancelled, nothing the pass stored is a hit, and the late copies land in memory that no later entry holds.
+void test_session_cancel_late_copies() {
+  const Ids prompt = seq(30, 500);
+  for (const bool stuck : {false, true}) {
+    StateMockEngine e, cold;
+    for (uint32_t i = 0; i < 24; ++i) e.words.push_back(1000 + i);
+    cold.words = e.words;
+    e.late_kv = true;
+    e.stuck_kv = stuck;
+    MallocAlloc m;
+    server::PrefixSession s(e, size_t(1) << 20, &m);
+    const std::function<bool()> stop_at_12 = [&] { return e.p >= 12; };
+    bool cancelled = false, running = false;
+    try {
+      (void)s.begin(prompt, false, true, stop_at_12);
+    } catch (const server::PrefixSession::Cancelled&) {
+      cancelled = true;
+    } catch (const runtime::HookCopiesRunning&) {
+      running = true;
+    }
+    CHECK_EQ(cancelled, !stuck);
+    CHECK_EQ(running, stuck);
+    s.fail();
+    const std::vector<StateMockEngine::LateCopy> late = std::exchange(e.late, {});
+    CHECK_EQ(late.size(), size_t(stuck ? 3 : 0));   // the blocks that end at 4, 8 and 12
+    e.stuck_kv = false;
+    const server::PrefixSession::Report r = s.begin(prompt, false, true);
+    (void)s.store_deferred();
+    CHECK(r.kind == (stuck ? PrefixCache::Plan::Cold : PrefixCache::Plan::Restore));
+    CHECK_EQ(r.restart, stuck ? 0u : 12u);
+    for (const StateMockEngine::LateCopy& c : late) {
+      const auto at = m.live.find(c.host);
+      CHECK(at != m.live.end() && at->second == size_t(c.e - c.b) * 4);
+      std::memset(c.host, 0x5A, at->second);
+    }
+    (void)s.begin(seq(5, 900), false, true);   // another session, then the prompt from the store again
+    (void)s.store_deferred();
+    CHECK(s.begin(prompt, false, true).kind == PrefixCache::Plan::Restore);
+    (void)s.store_deferred();
+    cold.prefill(prompt);
+    const server::Sampling greedy;
+    for (int i = 0; i < 8; ++i) CHECK_EQ(e.step(greedy), cold.step(greedy));
+  }
+  std::printf("session cancel, late copies: ended, the retry restores at 12; still running, nothing stored is a hit and "
+              "their memory stays OK\n");
+}
+
 // the grid (PrefixCache's `grid`: EngineIface::restore_grid, the engines' 64 under 2048-position blocks; kB here): a
 // snapshot the prompt pass wrote is a restore point below a longer prompt's end only on the grid - a prompt end off
 // it is not, the grid point below it is - while one stored `anywhere` (a request end, decode's state) restores where
@@ -766,6 +815,7 @@ int main() {
   test_grid();
   test_prompt_pass_only();
   test_session_cancel();
+  test_session_cancel_late_copies();
   test_keep();
   test_pinned_pieces();
   test_tail();

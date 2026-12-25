@@ -1211,7 +1211,7 @@ int main() {
     CHECK_EQ(seen.output_count(kOpen), 1u);
     CHECK(seen.outside_counts().at(0) == 1u && seen.outside_counts().at(1) == 1u);   // the 0 and 1 inside not counted
     CHECK(!seen.outside_counts().contains(kOpen) && !seen.outside_counts().contains(kClose));
-    CHECK(!seen.in_call() && seen.contains(kOpen) && seen.contains(7));
+    CHECK(!seen.call_state().in_call && seen.contains(kOpen) && seen.contains(7));
     const std::vector<float> row = {1.0f, 2.0f, 3.0f, 0.5f, 0.0f, 1.0f, 1.0f, 0.0f};
     std::vector<float> got = row;
     const uint32_t opened[] = {kOpen, 2};   // the row is inside a block: no server penalty at all
@@ -1232,7 +1232,7 @@ int main() {
     server::apply_additive_penalties(got.data(), 8, &seen, opened, 1.5f, 1.0f, true, false);
     CHECK(got == (std::vector<float>{-1.0f, 0.0f, 2.0f, 0.5f, 0.0f, -1.0f, 0.0f, 0.0f}));
     seen.add_output(kOpen);   // the counted ids end inside a block: the row is not penalised until the tail closes it
-    CHECK(seen.in_call());
+    CHECK(seen.call_state().in_call);
     got = row;
     server::apply_additive_penalties(got.data(), 8, &seen, {}, 1.5f, 0.0f, true, false);
     CHECK(got == row);
