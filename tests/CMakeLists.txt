@@ -4400,7 +4400,7 @@ set_tests_properties(muse15_card_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(mistral5_card_test model/mistral5/mistral5_card_test.cc)
 target_include_directories(mistral5_card_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(mistral5_card_test PRIVATE ze_null b70_family_mistral5 b70_mqb_engine_sides b70_mqb_speculation_kinds)
+target_link_libraries(mistral5_card_test PRIVATE ze_null b70_family_mistral5 b70_mqb_engine_sides b70_mqb_speculation_kinds b70_mqb_media_tower)
 target_compile_definitions(mistral5_card_test PRIVATE B70_TEST_MODELS="${CMAKE_SOURCE_DIR}/tests/model")
 add_test(NAME mistral5_card_test COMMAND mistral5_card_test)
 add_executable(mistral5_checkpoints_test model/mistral5/mistral5_checkpoints_test.cc)
@@ -4540,6 +4540,15 @@ target_link_libraries(muse_image_test PRIVATE b70_muse15_media b70_mqb_media_ima
 add_test(NAME muse_image_test COMMAND muse_image_test ${CMAKE_SOURCE_DIR}/tests/model/muse15/muse_fixtures
          ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures)
 set_tests_properties(muse_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
+
+# host: Mistral 5's image preprocessing (src/model/mistral5/picture.h) against mistral-common's ImageEncoder, from the fixtures
+# tools/oracle/nemochonk_image_fixtures.py wrote (its inputs are image_test's and pictures it computes).
+add_executable(mistral5_image_test model/mistral5/mistral5_image_test.cc)
+target_include_directories(mistral5_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mistral5_image_test PRIVATE b70_mistral5_media b70_mqb_media_image)
+add_test(NAME mistral5_image_test COMMAND mistral5_image_test ${CMAKE_SOURCE_DIR}/tests/model/mistral5
+         ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures)
+set_tests_properties(mistral5_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
 # $B70_DATA/oracle-out/qwen4-vision (tools/oracle/qwen4_vision_ref.py writes them) and the export's snapshot. SKIP 77
@@ -4554,13 +4563,14 @@ add_dependencies(qwen4_vision_test ${B70_VISION_KERNELS} kernel_linear_prompt_bf
 add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test "${B70_QWEN4_MOE_SNAPSHOT}" ${B70_ORACLE}/qwen4-vision)
 set_tests_properties(qwen4_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # media_flash_attn against media_attn on seeded random q, k, v at several frame sizes, and the device time of both; the same
-# for Inkling's head size (media_flash_attn_hd64 against media_attn_hd64). No model data: it needs a card (SKIP 77 without).
+# for Inkling's head size (media_flash_attn_hd64 against media_attn_hd64); Mistral 5's media_flash_attn_hd128 against
+# the host's walk alone. No model data: it needs a card (SKIP 77 without).
 add_executable(vis_flash_attn_test kernels/vis_flash_attn_test.cc)
 target_include_directories(vis_flash_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(vis_flash_attn_test PRIVATE b70_mqb_media_image_tower b70_l0)
 b70_target_kernel_dir(vis_flash_attn_test)
 add_dependencies(vis_flash_attn_test kernel_media_attn kernel_media_flash_attn kernel_media_attn_hd64
-  kernel_media_flash_attn_hd64)
+  kernel_media_flash_attn_hd64 kernel_media_flash_attn_hd128)
 add_test(NAME vis_flash_attn_test COMMAND vis_flash_attn_test)
 set_tests_properties(vis_flash_attn_test PROPERTIES LABELS vision SKIP_RETURN_CODE 77 TIMEOUT 600)
 # the sizes and the description, host only
@@ -4599,6 +4609,37 @@ add_test(NAME muse_vision_plan_test COMMAND muse_vision_plan_test)
 set_tests_properties(muse_vision_plan_test PROPERTIES LABELS vision)
 # ==== Inkling 2 Mini's vision tower ==== (end) ====
 
+# ==== Mistral 5's vision tower ==== (begin) ====
+# The image path against the release's vision encoder on the CPU: the oracle's cases under
+# $B70_DATA/oracle-out/mistral5-vision (tools/oracle/nemochonk_vision_ref.py writes them) and the checkpoint's snapshot. SKIP 77
+# without a card, the snapshot or the cases.
+add_executable(mistral5_vision_test model/mistral5/mistral5_vision_test.cc)
+target_include_directories(mistral5_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mistral5_vision_test PRIVATE b70_mistral5_media b70_mqb_media_tower b70_mqb_media_image b70_l0)
+b70_target_kernel_dir(mistral5_vision_test)
+add_dependencies(mistral5_vision_test ${B70_VISION_KERNELS} kernel_linear_prompt_bf16_T0 kernel_linear_prompt_bf16_short_A2_B2_S4
+  kernel_linear_prompt_bf16_short_A4_B2_S4)
+add_test(NAME mistral5_vision_test COMMAND mistral5_vision_test urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound
+         ${B70_ORACLE}/mistral5-vision)
+set_tests_properties(mistral5_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# the sizes, the description and the table of weights, host only
+add_executable(mistral5_vision_plan_test model/mistral5/mistral5_vision_plan_test.cc)
+target_include_directories(mistral5_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mistral5_vision_plan_test PRIVATE ze_null b70_mistral5_media b70_mistral5_tensors b70_mqb_media_image)
+add_test(NAME mistral5_vision_plan_test COMMAND mistral5_vision_plan_test ${CMAKE_SOURCE_DIR}/tests/model/mistral5/params.json)
+set_tests_properties(mistral5_vision_plan_test PROPERTIES LABELS vision)
+# the norm, the rotation and the gate against the encoder's math on the host. No checkpoint: it needs a card (SKIP 77
+# without).
+add_executable(mistral5_vis_exact_test kernels/mistral5_vis_exact_test.cc)
+target_include_directories(mistral5_vis_exact_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mistral5_vis_exact_test PRIVATE b70_mqb_media_image_tower b70_l0)
+b70_target_kernel_dir(mistral5_vis_exact_test)
+add_dependencies(mistral5_vis_exact_test kernel_media_rms_norm_2048 kernel_media_qkv_rows_first
+  kernel_media_epilogue_gated_silu)
+add_test(NAME mistral5_vis_exact_test COMMAND mistral5_vis_exact_test)
+set_tests_properties(mistral5_vis_exact_test PROPERTIES LABELS vision SKIP_RETURN_CODE 77 TIMEOUT 600)
+# ==== Mistral 5's vision tower ==== (end) ====
+
 # The towers in a process of their own (docs/20-vision-sidecar.md): the framing on a socketpair, the daemon's round trips and
 # the rules of starting it over b70-visiond with the small test family in the registry's place and the driver that is not
 # there, and a start that encodes through it. That daemon lies beside the tests' programs under the name of the real one.
@@ -4626,11 +4667,14 @@ add_test(NAME media_remote_test COMMAND media_remote_test ${_s}/small)
 # checkpoints' weights are read: SKIP 77 without them.
 add_executable(family_tower_test model/family_tower_test.cc)
 target_include_directories(family_tower_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(family_tower_test PRIVATE ze_null b70_mqb_engine_sides b70_model_registry b70_mqb_loader b70_l0)
-foreach(_m MUSE15 INKLING QWEN4_MOE)
+target_link_libraries(family_tower_test PRIVATE ze_null b70_mqb_engine_sides b70_model_registry b70_mqb_loader
+                      b70_mqb_media_image b70_l0)
+set(B70_MISTRAL5_SNAPSHOT urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound)
+set(_transparent_MISTRAL5 white)   # its processor lays every picture on white
+foreach(_m MUSE15 INKLING QWEN4_MOE MISTRAL5)
   string(TOLOWER ${_m} _n)
   add_test(NAME family_tower_${_n}_test COMMAND family_tower_test "${B70_${_m}_SNAPSHOT}"
-           ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures)
+           ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures ${_transparent_${_m}})
   set_tests_properties(family_tower_${_n}_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 600)
 endforeach()
 
@@ -4710,8 +4754,8 @@ set(B70_HOST_TESTS
   dflash_variant_names_test drafter_kernels_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
-  image_test images_server_test media_place_test inkling_image_test muse_image_test
-  inkling_vision_plan_test muse_vision_plan_test qwen4_vision_plan_test
+  image_test images_server_test media_place_test inkling_image_test muse_image_test mistral5_image_test
+  inkling_vision_plan_test muse_vision_plan_test mistral5_vision_plan_test qwen4_vision_plan_test
   picture_units_test cli_reject_serve_d1_vision cli_reject_serve_d1_request_timeout
   cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
@@ -4936,7 +4980,7 @@ add_executable(computed_weights_test model/computed_weights_test.cc)
 target_include_directories(computed_weights_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
                            ${CMAKE_SOURCE_DIR}/tests/model)
 target_link_libraries(computed_weights_test PRIVATE b70_family_qwen38 b70_qwen4_weights b70_mqb_experts_plan b70_qwen_vision
-                      b70_family_muse15 b70_muse15_media b70_inkling2_family b70_mistral5_tensors)
+                      b70_family_muse15 b70_muse15_media b70_inkling2_family b70_mistral5_tensors b70_mistral5_media)
 if(B70_LFM3)
   target_compile_definitions(computed_weights_test PRIVATE B70_LFM3)
   target_link_libraries(computed_weights_test PRIVATE b70_family_d1)
@@ -5374,6 +5418,13 @@ foreach(_f qwen38 muse15 inkling2 qwen4 flash_next mistral5)
       endif()
       add_test(NAME family_media_${_f}_${_c}_${_pass}_test COMMAND family_media_test "${_snapshot}" "${_long}"
                --cards ${_c} ${_x} ${_rows_${_f}})
+      if(_f STREQUAL mistral5)
+        # beside the drafting layer, which lays the image rows out again for its own K/V; its drafts are not read
+        add_test(NAME family_media_head_${_f}_${_c}_${_pass}_test COMMAND family_media_test "${_snapshot}" "${_long}"
+                 --cards ${_c} ${_x} ${_rows_${_f}} --draft own)
+        set_tests_properties(family_media_head_${_f}_${_c}_${_pass}_test PROPERTIES LABELS "${_labels}"
+                             SKIP_RETURN_CODE 77 TIMEOUT 900)
+      endif()
       set_tests_properties(family_copy_${_f}_${_c}_${_pass}_test family_copy_free_${_f}_${_c}_${_pass}_test
         family_judge_${_f}_${_c}_${_pass}_test family_media_${_f}_${_c}_${_pass}_test PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77 TIMEOUT 900)
       if(DEFINED _picture_${_f} AND TARGET family_picture_test)

@@ -133,8 +133,9 @@ Each tool's docstring holds its full usage.
 
 | File | What it does |
 |---|---|
-| `qwen4_vision_ref.py`, `inkling2_vision_ref.py` | the vision towers in bf16 and fp32, on synthetic or given images |
-| `qwen4_image_fixtures.py`, `inkling2_image_fixtures.py` | the image preprocessing fixtures in `tests/mqb/media_tower/image/` and `tests/model/` |
+| `qwen4_vision_ref.py`, `inkling2_vision_ref.py`, `nemochonk_vision_ref.py` | the vision towers in bf16 and fp32, on synthetic or given images |
+| `nemochonk_vision_fork_probe.py` | Mistral 5 Nano's vision reference against the makers' own classes in fp64 |
+| `qwen4_image_fixtures.py`, `inkling2_image_fixtures.py`, `nemochonk_image_fixtures.py` | the image preprocessing fixtures in `tests/mqb/media_tower/image/` and `tests/model/` |
 | `hostile_image_corpus.py` | malformed and oversized images for `hostile_image_test` |
 | `audio_fixtures.py` | the audio decoding fixtures of `tests/mqb/media_tower/audio/` |
 
@@ -270,3 +271,49 @@ python -m tools.oracle.nemochonk_ref run $S --dtype fp32 --prompt prompts/code.i
 
 A pass reads the experts from all over the files, so the files belong on a fast disk. `nemochonk_mtp.py` is the MTP layer (a fixture for the engine's test, and its candidates on recorded texts),
 `dflash_ref.py` the DFlash 2 drafter; `drafter_replay.py walk` turns the recorded candidates of either into ids a round.
+
+## Mistral 5 Nano vision reference
+
+`nemochonk_vision_ref.py` runs the release's vision encoder on the CPU, in fp32 and in bf16, and writes what
+`mistral5_vision_test` compares a card with. The release and the int4 export hold the same tower, in bf16.
+
+```sh
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install safetensors 'opencv-python-headless>=4.13' 'git+https://github.com/mistralai/mistral-common@d4343493d6'
+S=<snapshot of urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound>
+python tools/oracle/nemochonk_vision_ref.py --weights $S
+```
+
+Its default cases, with the time and the memory each takes on 16 threads of a Threadripper 3970X. The memory is the
+process's own; the weights' file, 3.3 GB of it, is mapped beside that. The files take 0.9 GB.
+
+| Case | Pixels | Patches | Image tokens | Time | Memory |
+|---|---|---:|---:|---:|---:|
+| `rgb_77x45` | 77 x 45, from `tests/mqb/media_tower/image/fixtures/` | 24 | 6 | 6 s | 0.3 GB |
+| `small` | 300 x 200 | 352 | 88 | 10 s | 0.4 GB |
+| `wide` | 1,500 x 90 | 864 | 216 | 14 s | 0.5 GB |
+| `tall` | 120 x 900 | 660 | 165 | 12 s | 0.5 GB |
+| `screen` | 1,920 x 1,080 | 6,820 | 1,705 | 98 s | 1.2 GB |
+| `largest` | 1,540 x 1,540 | 12,100 | 3,025 | 201 s | 2.1 GB |
+
+On `rgb_77x45` rounding stays small to the last stage. `largest` has the most image tokens a picture can have, which the
+card's projector takes in two chunks, 2,048 and 977. torch's attention goes through the queries a few hundred at a time,
+so no table of patches by patches (9.4 GB for `largest`) is held.
+
+`nemochonk_vision_fork_probe.py` holds the reference to the makers' own encoder classes: `pixtral.py` of their vLLM
+fork at a fixed commit, fetched when the probe runs, with plain stand-ins for the parts of vLLM it uses. Both sides run
+in fp64.
+
+```sh
+python tools/oracle/nemochonk_vision_fork_probe.py --weights $S
+```
+
+Its default pictures are seven codes of 152 image tokens and a page of 1,705. The largest figure of the codes, and the
+page's; from the second row on it is 1 - cosine of an image token, the mean:
+
+| | Codes | Page |
+|---|---:|---:|
+| Largest difference between the two, of values up to 1.4 | 1.1e-13 | 1.5e-12 |
+| The fork's exact GELU against the tanh one `params.json` asks for | 5.2e-9 | 2.1e-9 |
+| The reference in fp32 against fp64 | 1.6e-10 | 7.2e-9 |
+| The reference in bf16 against fp64 | 0.018 | 0.054 |
