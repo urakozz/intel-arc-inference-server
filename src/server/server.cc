@@ -500,6 +500,7 @@ void Server::start_scheduler(bool restart) {
   so.eos_ids = opts_.eos_ids;
   so.kv_usage = opts_.metrics;
   so.pool_status = true;   // GET /v1/status
+  so.prompt_cache_min_tokens = opts_.prompt_cache_min_tokens;
   so.media_held = restart && opts_.media != nullptr;
   if (opts_.prefix_cache_bytes != 0) {
     if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
@@ -1367,6 +1368,8 @@ void Server::log_request(const Request& r, const std::string& body, double t_sta
                  ms(outcome.t_granted, outcome.t_begun) - p.plan_ms - p.restore_ms - p.prefill_ms,
                  ms(outcome.t_begun, t_first));
     }
+    if (outcome.prefix_cache_bypass)
+      std::print(stderr, "request: prefix cache bypassed below {:d} tokens\n", opts_.prompt_cache_min_tokens);
     std::fflush(stderr);
   }
   if (opts_.log_requests_dir.empty()) return;
@@ -1442,7 +1445,8 @@ void Server::meter(const Request& r, double t_start, const Outcome& outcome) {
   q.finished = steady_seconds();
   // it left the queue: the scheduler's grant (never granted: it waited to its end)
   q.scheduled = outcome.t_granted != 0 ? outcome.t_granted : q.finished;
-  q.prefix_cache = opts_.prefix_cache_bytes != 0;
+  q.prefix_cache = opts_.prefix_cache_bytes != 0 && !outcome.prefix_cache_bypass;
+  q.prefix_cache_bypass = outcome.prefix_cache_bypass;
   q.key = key_name(r);
   m->finished(q);
   if (impl_->tracer) trace(r, q, &outcome, nullptr);
@@ -1491,12 +1495,13 @@ void Server::trace(const Request& r, const Metrics::Request& q, const Outcome* o
     attrs.push_back(int_attr("b70.slot", slot));
     spans.push_back(otlp_span(trace_id, random_hex(8), root, "queue", 1, ns(q.arrived), ns(q.scheduled),
                               nlohmann::json::array({int_attr("b70.slot", slot)})));
+    nlohmann::json prompt_attrs = nlohmann::json::array(
+        {int_attr("b70.prompt.ids", q.prompt_tokens), int_attr("b70.prompt.computed_ids", q.prompt_tokens - cached),
+         bool_attr("b70.prefix_cache.on", q.prefix_cache), bool_attr("b70.prefix_cache.hit", cached > 0),
+         int_attr("b70.prefix_cache.reused_ids", cached)});
+    if (q.prefix_cache_bypass) prompt_attrs.push_back(bool_attr("b70.prefix_cache.bypass", true));
     spans.push_back(otlp_span(trace_id, random_hex(8), root, "prompt", 1, ns(q.scheduled), ns(first),
-                              nlohmann::json::array({int_attr("b70.prompt.ids", q.prompt_tokens),
-                                                     int_attr("b70.prompt.computed_ids", q.prompt_tokens - cached),
-                                                     bool_attr("b70.prefix_cache.on", q.prefix_cache),
-                                                     bool_attr("b70.prefix_cache.hit", cached > 0),
-                                                     int_attr("b70.prefix_cache.reused_ids", cached)})));
+                              std::move(prompt_attrs)));
     nlohmann::json decode = nlohmann::json::array(
         {int_attr("b70.decode.ids", q.generation_tokens), str_attr("b70.finish_reason", q.reason)});
     if (o->spec_rounds != 0) {   // a drafter ran
@@ -2186,11 +2191,12 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   sr.on_done = [rp, slot_cache, store_request = std::move(store_request)](const mqb::scheduler::Finish& fin) mutable {
     Outcome& o = rp->out;
     rp->fin = fin;
+    o.prefix_cache_bypass = fin.cache_bypass;
     o.cancelled = fin.reason == mqb::scheduler::Finish::Cancelled;
     o.t_granted = fin.granted;
     // done is set whatever the text rules below throw - the HTTP thread waits for it.
     try {
-      if (slot_cache && fin.slot >= 0) o.prefix = slot_cache->report(uint32_t(fin.slot));
+      if (slot_cache && fin.slot >= 0 && !fin.cache_bypass) o.prefix = slot_cache->report(uint32_t(fin.slot));
       o.prefix.prefill_ms = fin.prefill_ms;
       o.t_begun = fin.begun;
       if (fin.reason == mqb::scheduler::Finish::Stop || fin.reason == mqb::scheduler::Finish::Length) {
@@ -2261,7 +2267,10 @@ Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const
     }
   }
   const mqb::scheduler::Finish& fin = run->fin;
-  if (impl_->slot_cache) {
+  if (fin.cache_bypass) {
+    std::print(stderr, "prefix: slot {:d} bypassed below {:d} tokens\n", fin.slot, opts_.prompt_cache_min_tokens);
+    std::fflush(stderr);
+  } else if (impl_->slot_cache) {
     const mqb::mnemosyne::PrefixReport& p = outcome.prefix;
     std::print(stderr, "prefix: slot {:d} kind {} restart {:d} of {:d} kv_bytes {:d} restore_ms {:.1f} prefill_ms {:.1f}"
                        " store_ms {:.1f}\n", fin.slot, fin.slot >= 0 ? mqb::mnemosyne::plan_kind_name(p.kind) : "none", fin.cached_tokens,

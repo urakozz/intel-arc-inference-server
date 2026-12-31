@@ -69,6 +69,12 @@ const std::array kTable{
             "it keeps nothing of a request and has no prefix cache"},
     FlagRow{"--prefix-cache-disk-gb", [](const Flags& f) { return text(f.prefix_cache_disk_gb, "auto"); }, W,
             "it keeps nothing of a request and has no prefix cache"},
+    FlagRow{"--prompt-cache-min-tokens",
+            [](const Flags& f) -> Given {
+              if (f.prompt_cache_min_tokens.value == 0) return std::nullopt;   // explicit zero is the old behavior
+              return arg(f.prompt_cache_min_tokens);
+            },
+            W, "it keeps nothing of a request and has no prefix cache"},
     FlagRow{"--prefix-split-last", [](const Flags& f) { return flag(f.prefix_split_last); }, W,
             "it keeps nothing of a request and has no prefix cache"},
     FlagRow{"--session-record", [](const Flags& f) { return flag(f.session_record); }, W,

@@ -54,6 +54,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -218,6 +219,11 @@ class PrefixCache {
   // restores nothing, so those snapshots go first once the last holder has left: a holder about to leave gives the
   // rows back first (hollow_line, reserve's `fill`).
   void on_card(uint32_t holder, const std::vector<uint32_t>& ids, uint32_t end);
+  // A bypassed request reset the rows of holder. Keep the entries and their eviction order, but stop counting those
+  // rows as card-held until on_card() replaces the line. No entry is evicted or made hollow here.
+  void detach(uint32_t holder);
+  // Whether the current line has rows that exist only on the card (hollow blocks).
+  bool detachable(uint32_t holder) const;
   bool hollow_line(const std::vector<uint32_t>& ids, uint32_t end) const   // ids[0:end) has a hollow block
     pre(end <= ids.size());
   // Memory for a session set aside whole: its state and its KV [0, end) in block pieces, the budget's as the entries'
@@ -294,6 +300,7 @@ class PrefixCache {
   std::vector<std::unique_ptr<Entry>> all_;
   std::vector<Entry*> pinned_;
   std::map<uint64_t, std::vector<Entry*>> kept_;   // keep()'s entries by handle
+  std::set<uint32_t> detached_;          // holders whose card_ lines no longer have rows on the card
   std::map<uint32_t, std::vector<Entry*>> card_;   // on_card()'s lines by holder: their blocks, from the root on
   struct System {
     uint64_t hash;

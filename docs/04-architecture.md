@@ -366,6 +366,12 @@ multiplied on the matrix engine; `--prefill-backend l0-int8` multiplies in int8 
 An agentic session sends the same long prefix with every request: the system prompt, the tools, the conversation so far.
 The prefix cache skips the part of a prompt the engine has already read.
 
+`--prompt-cache-min-tokens N` (or `B70_PROMPT_CACHE_MIN_TOKENS`) makes that reuse conditional on the complete tokenized
+effective prompt, including chat-template and special-token effects and any media cache keys. The count is computed once
+from those existing ids; there is no second tokenization pass. Exactly `N` tokens is eligible. A shorter request bypasses
+reusable lookup, prefix matching, insertion and saving, does not consume reusable capacity or evict reusable entries, and
+still runs the ordinary prefill/decode path. The default and explicit `0` leave the cache behavior unchanged.
+
 | Tier | Holds | Flag |
 |---|---|---|
 | card | the sessions resident in the KV cache | |

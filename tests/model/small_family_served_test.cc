@@ -808,6 +808,193 @@ void one_form(std::span<l0::Context* const> ctx) {
   }
   CHECK(why.contains("card 1 multiplies [\"experts\"] in int8 in the prompt pass, the model names []"));
 }
+struct CountingSlots final : mqb::mnemosyne::PrefixSlots {
+  using PrefixSlots::PrefixSlots;
+  struct Counts {
+    size_t match = 0, known = 0, begin = 0, prefill = 0, fed = 0, end = 0, fail = 0, detach = 0, ease = 0;
+    size_t prompt_end = 0, system = 0, settle = 0, settle_ended = 0;
+    bool operator==(const Counts&) const = default;
+  } c;
+  bool hold_settlement = false, pending_override = false;
+  std::vector<std::vector<uint32_t>> looked;
+  uint32_t match(uint32_t slot, const std::vector<uint32_t>& prompt) override {
+    looked.push_back(prompt);
+    ++c.match;
+    return PrefixSlots::match(slot, prompt);
+  }
+  mqb::mnemosyne::SlotCacheIface::Known known(uint32_t slot, const std::vector<uint32_t>& prompt) override {
+    looked.push_back(prompt);
+    ++c.known;
+    return PrefixSlots::known(slot, prompt);
+  }
+  uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt, bool whole, bool beside) override {
+    looked.push_back(prompt);
+    ++c.begin;
+    return PrefixSlots::begin(slot, prompt, whole, beside);
+  }
+  void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) override {
+    ++c.prefill;
+    PrefixSlots::prefilled(slot, end, last, pass_end);
+  }
+  void fed(uint32_t slot, uint32_t id) override {
+    ++c.fed;
+    PrefixSlots::fed(slot, id);
+  }
+  void end(uint32_t slot) override {
+    ++c.end;
+    PrefixSlots::end(slot);
+  }
+  void fail(uint32_t slot) override {
+    ++c.fail;
+    PrefixSlots::fail(slot);
+  }
+  void detach(uint32_t slot) override {
+    ++c.detach;
+    PrefixSlots::detach(slot);
+  }
+  void ease() override {
+    ++c.ease;
+    PrefixSlots::ease();
+  }
+  void settle() override {
+    ++c.settle;
+    if (hold_settlement) {
+      pending_override = false;
+      return;
+    }
+    PrefixSlots::settle();
+  }
+  void settle_ended() override {
+    ++c.settle_ended;
+    if (hold_settlement) {
+      pending_override = false;
+      return;
+    }
+    PrefixSlots::settle_ended();
+  }
+  bool pending() const override { return hold_settlement ? pending_override : PrefixSlots::pending(); }
+  void* prompt_end(uint32_t slot, bool alone) override {
+    ++c.prompt_end;
+    return PrefixSlots::prompt_end(slot, alone);
+  }
+  uint32_t system_point(uint32_t slot, uint32_t system, uint32_t pass_end) override {
+    ++c.system;
+    return PrefixSlots::system_point(slot, system, pass_end);
+  }
+};
+
+void prompt_cache_min_lifecycle(std::span<l0::Context* const> all) {
+  Server s(all, 1, 1, {.drafts = false, .copies = false, .cache = true, .pages = 32});
+  s.sched.reset();
+  auto store = std::make_unique<CountingSlots>(*s.places, size_t(64) << 20, s.heap);
+  CountingSlots& cache = *store;
+  s.store = std::move(store);
+  mqb::scheduler::SchedulerOptions o;
+  o.queue_depth = s.form.queue;
+  o.prompt_cache_min_tokens = 80;
+  s.sched = std::make_unique<mqb::scheduler::MQBScheduler>(*s.places, o, s.store.get());
+  const std::vector<uint32_t> long_prompt = prompt_of(80, 11), short_prompt = prompt_of(20, 12);
+  const auto a = s.ask(long_prompt, 3);
+  s.run();
+  s.right(*a, long_prompt, 3);
+  const auto b = s.ask(long_prompt, 3);
+  s.run();
+  s.right(*b, long_prompt, 3);
+  CHECK(b->fin.cached_tokens > 0);
+  const auto no_lookup_or_save = [&](const CountingSlots::Counts& before) {
+    CHECK_EQ(cache.c.match, before.match);
+    CHECK_EQ(cache.c.known, before.known);
+    CHECK_EQ(cache.c.begin, before.begin);
+    CHECK_EQ(cache.c.prefill, before.prefill);
+    CHECK_EQ(cache.c.fed, before.fed);
+    CHECK_EQ(cache.c.end, before.end);
+    CHECK_EQ(cache.c.prompt_end, before.prompt_end);
+    CHECK_EQ(cache.c.system, before.system);
+  };
+  CountingSlots::Counts before = cache.c;
+  const auto small = s.ask(short_prompt, 3);
+  s.run();
+  s.right(*small, short_prompt, 3);
+  no_lookup_or_save(before);
+  CHECK_EQ(cache.c.fail, before.fail);
+  CHECK_EQ(cache.c.ease, before.ease);
+  CHECK(cache.c.detach > before.detach);
+  const auto again = s.ask(long_prompt, 3);
+  s.run();
+  s.right(*again, long_prompt, 3);
+  CHECK(again->fin.cached_tokens > 0);
+
+  cache.hold_settlement = true;
+  cache.pending_override = true;
+  before = cache.c;
+  const auto pending_small = s.ask(short_prompt, 3);
+  s.run();
+  s.right(*pending_small, short_prompt, 3);
+  no_lookup_or_save(before);
+  CHECK(cache.c.settle + cache.c.settle_ended > before.settle + before.settle_ended);
+  CHECK_EQ(cache.c.ease, before.ease);
+  cache.hold_settlement = false;
+  cache.pending_override = false;
+  s.run();
+
+  const auto read_only = [](SchedRequest& r, Asked&) {
+    r.reads = SchedRequest::Reads{};
+    r.on_read = [](auto&&) {};
+  };
+  before = cache.c;
+  const auto read_long = s.ask(long_prompt, 1, read_only);
+  s.run();
+  CHECK_EQ(read_long->done, 1u);
+  CHECK(read_long->fin.reason == Finish::Stop);
+  CHECK(cache.c.fail > before.fail);
+  CHECK_EQ(cache.c.begin, before.begin);
+  CHECK_EQ(cache.c.prefill, before.prefill);
+  CHECK_EQ(cache.c.fed, before.fed);
+  CHECK_EQ(cache.c.end, before.end);
+
+  before = cache.c;
+  const auto read_short = s.ask(short_prompt, 1, read_only);
+  s.run();
+  CHECK_EQ(read_short->done, 1u);
+  CHECK(read_short->fin.reason == Finish::Stop);
+  no_lookup_or_save(before);
+  CHECK_EQ(cache.c.fail, before.fail);
+  CHECK_EQ(cache.c.ease, before.ease);
+
+  before = cache.c;
+  const auto cancelled = s.ask(short_prompt, 3);
+  s.sched->cancel(cancelled->job);
+  s.run();
+  CHECK_EQ(cancelled->done, 1u);
+  CHECK(cancelled->fin.reason == Finish::Cancelled);
+  CHECK(cancelled->fin.cache_bypass);
+  no_lookup_or_save(before);
+  CHECK_EQ(cache.c.fail, before.fail);
+  CHECK_EQ(cache.c.ease, before.ease);
+  std::printf("prompt cache minimum lifecycle: exact/above hits, short and read-only bypass, cancellation quiet OK\n");
+}
+
+void prompt_cache_min_pressure(std::span<l0::Context* const> all) {
+  Server s(all, 1, 2, {.drafts = false, .copies = false, .cache = true, .pages = 4, .length = 512});
+  s.sched.reset();
+  auto store = std::make_unique<CountingSlots>(*s.places, size_t(64) << 20, s.heap);
+  CountingSlots& cache = *store;
+  s.store = std::move(store);
+  mqb::scheduler::SchedulerOptions o;
+  o.queue_depth = s.form.queue;
+  o.prompt_cache_min_tokens = 80;
+  s.sched = std::make_unique<mqb::scheduler::MQBScheduler>(*s.places, o, s.store.get());
+  const std::vector<uint32_t> eligible_prompt = prompt_of(100, 21), bypass_prompt = prompt_of(20, 22);
+  const auto eligible = s.ask(eligible_prompt, 100), bypass = s.ask(bypass_prompt, 100);
+  s.run();
+  s.right(*eligible, eligible_prompt, 100);
+  s.right(*bypass, bypass_prompt, 100);
+  CHECK(!eligible->fin.cache_bypass);
+  CHECK(bypass->fin.cache_bypass);
+  for (const auto& prompt : cache.looked) CHECK(prompt != bypass_prompt);
+  std::printf("prompt cache minimum pressure: eligible and bypassed requests both infer, short lookup quiet OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -820,6 +1007,8 @@ int main() {
   std::vector<l0::Context*> all{&first};
   for (uint32_t r = 1; r < 4; ++r) all.push_back(views.emplace_back(std::make_unique<l0::Context>(first, r)).get());
   one_form(std::span(all).first(2));
+  prompt_cache_min_lifecycle(all);
+  prompt_cache_min_pressure(all);
   small::drafts_wrong_from(UINT32_MAX);
   for (const uint32_t cards : {1u, 2u, 4u}) {
     for (const uint32_t requests : {1u, 2u, 8u, 16u}) {

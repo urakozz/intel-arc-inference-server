@@ -44,6 +44,7 @@ struct PrefixCache::Entry {
   // its place in the tree stay. `cards`: the holders whose line it is on.
   bool hollow = false;
   int cards = 0;
+  int detached_cards = 0;                // card holders that have detached their rows
   bool with_head = false;                // a snapshot that keeps a head image
   bool anywhere = false;                 // a restore point off the grid (reserve's `anywhere`)
   bool on_disk = false;                  // its file is complete
@@ -287,7 +288,8 @@ bool PrefixCache::evict_one(size_t room) {
   for (auto& u : all_) {
     Entry* e = u.get();
     if (!e->resident || !evictable(*e)) continue;
-    if (e->is_block && e->cards != 0 && (!disk_ || e->on_disk) && (held == nullptr || e->lru < held->lru) && serves(*e))
+    if (e->is_block && e->cards != e->detached_cards && (!disk_ || e->on_disk) &&
+        (held == nullptr || e->lru < held->lru) && serves(*e))
       held = e;
     if (e->res_kids != 0) continue;
     if ((victim == nullptr || e->old > victim->old || (e->old == victim->old && e->lru < victim->lru)) && serves(*e))
@@ -343,7 +345,22 @@ void PrefixCache::hollow(Entry* e) {
   e->hollow = true;
 }
 
+void PrefixCache::detach(uint32_t holder) {
+  if (!detached_.insert(holder).second) return;
+  if (const auto it = card_.find(holder); it != card_.end())
+    for (Entry* b : it->second) ++b->detached_cards;
+}
+
+bool PrefixCache::detachable(uint32_t holder) const {
+  const auto it = card_.find(holder);
+  if (it == card_.end()) return true;
+  for (const Entry* b : it->second)
+    if (b->hollow && b->cards != b->detached_cards) return false;
+  return true;
+}
+
 void PrefixCache::on_card(uint32_t holder, const std::vector<uint32_t>& ids, uint32_t end) {
+  const bool detached = detached_.erase(holder) != 0;
   std::vector<Entry*> line;
   for (Entry* node = root_.get(); node->end + block_ <= end && node->end + block_ <= ids.size();) {
     node = find_block(node, ids.data() + node->end, /*reserved=*/true);
@@ -356,14 +373,17 @@ void PrefixCache::on_card(uint32_t holder, const std::vector<uint32_t>& ids, uin
   bool lost = false;
   for (Entry* b : left) {
     --b->cards;
-    lost = lost || (b->hollow && !b->resident && b->cards == 0);
-    if (lost && b->cards == 0)
+    if (detached) --b->detached_cards;
+    const int active = b->cards - b->detached_cards;
+    lost = lost || (b->hollow && !b->resident && active == 0);
+    if (lost && active == 0)
       for (Entry* c : b->children)
         if (!c->is_block) c->lru = 0;
   }
   // the line's last block, hollow with nothing under it: it and the hollow ones before it leave the tree
   if (Entry* b = left.empty() ? nullptr : left.back();
-      b != nullptr && b->hollow && !b->resident && b->children.empty() && b->cards == 0 && b->pins == 0 && !b->in_plan)
+      b != nullptr && b->hollow && !b->resident && b->children.empty() &&
+      b->cards - b->detached_cards == 0 && b->pins == 0 && !b->in_plan)
     but_a_rooms_too_small_cant_fit_that_mass(b);
 }
 

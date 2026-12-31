@@ -2356,6 +2356,32 @@ fi
     EXPECT "--max-num-seqs 0 would serve no request")
   b70_serve_reject(cli_reject_serve_flag_cache_gb ${B70_NO_MODEL} --prefix-cache-gb x
     EXPECT "--prefix-cache-gb expects a non-negative integer, got 'x'")
+  b70_serve_reject(cli_reject_serve_prompt_cache_min_text ${B70_NO_MODEL} --prompt-cache-min-tokens x
+    EXPECT "--prompt-cache-min-tokens expects a non-negative integer, got 'x'")
+  b70_serve_reject(cli_reject_serve_prompt_cache_min_range ${B70_NO_MODEL} --prompt-cache-min-tokens 4294967296
+    EXPECT "--prompt-cache-min-tokens is out of range: 4294967296")
+  b70_serve_reject(cli_reject_serve_prompt_cache_min_environment ${B70_NO_MODEL}
+    EXPECT "B70_PROMPT_CACHE_MIN_TOKENS is out of range: 4294967296")
+  set_property(TEST cli_reject_serve_prompt_cache_min_environment APPEND PROPERTY ENVIRONMENT
+    "B70_PROMPT_CACHE_MIN_TOKENS=4294967296")
+  b70_serve_reject(cli_accept_serve_prompt_cache_min_precedence ${B70_NO_MODEL} --prompt-cache-min-tokens 0
+    EXPECT "not a directory and not an <org>/<name> repo id")
+  set_property(TEST cli_accept_serve_prompt_cache_min_precedence APPEND PROPERTY ENVIRONMENT
+    "B70_PROMPT_CACHE_MIN_TOKENS=not-a-number")
+  b70_serve_reject(cli_reject_serve_prompt_cache_min_negative ${B70_NO_MODEL} --prompt-cache-min-tokens -1
+    EXPECT "--prompt-cache-min-tokens expects a non-negative integer, got '-1'")
+  b70_serve_reject(cli_reject_serve_prompt_cache_min_environment_text ${B70_NO_MODEL}
+    EXPECT "B70_PROMPT_CACHE_MIN_TOKENS expects a non-negative integer, got 'not-a-number'")
+  set_property(TEST cli_reject_serve_prompt_cache_min_environment_text APPEND PROPERTY ENVIRONMENT
+    "B70_PROMPT_CACHE_MIN_TOKENS=not-a-number")
+  b70_serve_reject(cli_accept_serve_prompt_cache_min_empty_environment ${B70_NO_MODEL}
+    EXPECT "not a directory and not an <org>/<name> repo id")
+  set_property(TEST cli_accept_serve_prompt_cache_min_empty_environment APPEND PROPERTY ENVIRONMENT
+    "B70_PROMPT_CACHE_MIN_TOKENS=")
+  b70_serve_reject(cli_accept_serve_prompt_cache_min_max_precedence ${B70_NO_MODEL} --prompt-cache-min-tokens 4294967295
+    EXPECT "not a directory and not an <org>/<name> repo id")
+  set_property(TEST cli_accept_serve_prompt_cache_min_max_precedence APPEND PROPERTY ENVIRONMENT
+    "B70_PROMPT_CACHE_MIN_TOKENS=not-a-number")
   b70_serve_reject(cli_reject_serve_flag_disk_missing ${B70_NO_MODEL} --prefix-cache-disk /nonexistent/b70-kv
     EXPECT "--prefix-cache-disk: /nonexistent/b70-kv does not exist")
   b70_serve_reject(cli_reject_serve_flag_disk_without_ram ${B70_NO_MODEL} --prefix-cache-disk ${CMAKE_CURRENT_BINARY_DIR}
@@ -2377,7 +2403,7 @@ fi
   b70_serve_reject(cli_reject_serve_missing_snapshot ${B70_NO_MODEL} --port 0
     EXPECT "not a directory and not an <org>/<name> repo id")
   b70_serve_reject(cli_accept_serve_flags ${B70_NO_MODEL} --host 127.0.0.1 --port 8001 --max-len 8192 --max-num-seqs 1
-    --log-requests /nonexistent/log --prefix-cache-gb 0 --prefix-split-last --spec mtp --spec-max 2 --prefill-backend l0
+    --log-requests /nonexistent/log --prefix-cache-gb 0 --prompt-cache-min-tokens 64 --prefix-split-last --spec mtp --spec-max 2 --prefill-backend l0
     --kv-cache bf16 --parallel 1 EXPECT "not a directory and not an <org>/<name> repo id")
   b70_serve_reject(cli_accept_serve_flags_draft ${B70_NO_MODEL} --spec dflash --draft-model /nonexistent/drafter
     --prefix-cache-gb auto --parallel auto --max-len auto
@@ -2392,8 +2418,8 @@ shift
 out=$("$bin" --help 2>&1) || { echo "cli_serve_help: --help did not exit 0" >&2; exit 1; }
 for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_help: --help does not name $f" >&2; exit 1; }; done
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
-    --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
-    --kv-cache
+    --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
+    --prompt-cache-min-tokens --prefix-split-last --kv-cache
     --prefill-backend --vision --vision-max-pixels --vision-min-pixels --vision-sidecar --vision-device --limit-mm-per-prompt)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
@@ -4630,7 +4656,11 @@ set(B70_HOST_TESTS
   cli_reject_serve_dropped_architecture
   cli_reject_serve_dropped_name cli_reject_serve_flag_cache_gb cli_reject_serve_flag_disk_gb
   cli_reject_serve_flag_disk_gb_alone cli_reject_serve_flag_disk_gb_zero cli_reject_serve_flag_disk_missing
-  cli_reject_serve_flag_disk_without_ram cli_reject_serve_flag_extra
+  cli_reject_serve_flag_disk_without_ram cli_reject_serve_flag_extra cli_reject_serve_prompt_cache_min_text
+  cli_reject_serve_prompt_cache_min_range cli_reject_serve_prompt_cache_min_environment
+  cli_accept_serve_prompt_cache_min_precedence
+  cli_reject_serve_prompt_cache_min_negative cli_reject_serve_prompt_cache_min_environment_text
+  cli_accept_serve_prompt_cache_min_empty_environment cli_accept_serve_prompt_cache_min_max_precedence
   cli_reject_serve_flag_needs_value cli_reject_serve_flag_no_model
   cli_reject_serve_flag_port cli_reject_serve_otlp_without_metrics cli_reject_serve_flag_seqs_zero cli_reject_serve_flag_u32 cli_reject_serve_flag_unknown
   cli_reject_serve_missing_snapshot

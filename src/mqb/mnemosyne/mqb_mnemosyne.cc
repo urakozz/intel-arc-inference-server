@@ -396,6 +396,23 @@ void PrefixSlots::fail(uint32_t slot) {
   cache_.on_card(slot, {}, 0);
 }
 
+void PrefixSlots::detach(uint32_t slot) {
+  // A bypassed request may reset this engine slot, but it must not save its rows or evict the old session's entries.
+  // Wait for work belonging to the old session, then retire only the per-slot session. In particular, do not call
+  // cache_.on_card(): detach() only marks the old line as detached; entries and their eviction order stay unchanged
+  // until a cache-aware grant replaces it. The new session number keeps late copies from being attached to this request.
+  filled(slot);
+  engine_.save_wait();
+  if (!cache_.detachable(slot)) throw std::logic_error("prefix cache: refusing to detach a hollow card line");
+  cache_.detach(slot);
+  Slot& s = slots_.at(slot);
+  const uint64_t session = s.session + 1;
+  void* const head = s.head;
+  s = Slot{};
+  s.session = session;
+  s.head = head;
+}
+
 uint32_t PrefixSlots::evict(uint32_t slot, uint32_t upto) {
   filled(slot);
   settle_ended();   // the entries of copies that have ended may make room; the others run on

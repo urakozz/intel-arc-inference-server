@@ -80,6 +80,10 @@ struct Flags {
   [[=Help("auto|N", "the most DIR may hold, GiB, counting every model's files in it (the oldest used go first).\n"
                     "auto: half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB.")]]
   std::string prefix_cache_disk_gb = "auto";
+  [[=Help("N", "the minimum complete prompt size eligible for the prefix cache, in tokens. Prompts below it\n"
+               "bypass cache lookup, prefix matching and storage; 0: no minimum. B70_PROMPT_CACHE_MIN_TOKENS\n"
+               "is used when the flag is not given.", "0")]]
+  Arg<uint32_t> prompt_cache_min_tokens{0};
   [[=Help("F", "/v1/messages: sign thinking blocks with the key in F (32 bytes or more, e.g. head -c 32 /dev/urandom),\n"
                "shared by every server behind one load balancer, so a block one signed verifies on another.\n"
                "Refused at start when F cannot be read. Without it each server makes and keeps its own key.")]]

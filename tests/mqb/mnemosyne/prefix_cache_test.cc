@@ -1097,6 +1097,7 @@ void test_card_lines() {
   put(1, b);
   CHECK_EQ(c.bytes_used(), 2 * chat);
   put(2, d);   // no room for a third chat's blocks and snapshot: a's blocks give their memory
+  CHECK(!c.detachable(0));   // hollow rows are unsafe to reset
   CHECK(has(c, a, 12) && has(c, b, 12) && has(c, d, 12));
   CHECK(c.bytes_used() <= c.budget());
   CHECK_EQ(m.bytes, c.bytes_used());
@@ -1114,6 +1115,7 @@ void test_card_lines() {
   CHECK_EQ(next(a16, false), 0u);
   // a leaves its card: its snapshots go before another chat loses anything it restores from
   c.on_card(0, {}, 0);
+  CHECK(c.detachable(0));
   put(3, e);
   CHECK(!has(c, a16, 16) && !has(c, a, 12));
   CHECK(has(c, b, 12) && has(c, d, 12) && has(c, e, 12));
@@ -1160,9 +1162,42 @@ void test_card_lines() {
               "restores from host memory then, or goes first OK\n");
 }
 
+void test_detached_card_lines() {
+  MallocAlloc m;
+  constexpr size_t chat = 3 * kB * kKv + kState;
+  PrefixCache c(2 * chat + kState + 16, kState, kKv, kB, m);
+  const Ids a = seq(12, 1000), b = seq(12, 2000), d = seq(12, 3000);
+  const auto put = [&](uint32_t holder, const Ids& ids) {
+    store(c, ids, uint32_t(ids.size()));
+    c.on_card(holder, ids, uint32_t(ids.size()));
+    c.release();
+  };
+  put(0, a);
+  put(1, b);
+  const size_t before = c.bytes_used();
+  c.detach(0);   // the bypass reset: entries and their order stay, but the rows are no longer card-held
+  CHECK(c.detachable(0));
+  CHECK_EQ(c.bytes_used(), before);
+  bool snap = false;
+  CHECK_EQ(c.holds(a, 12, &snap), 3u);
+  CHECK(snap);
+  const Ids prompt = cat(a, seq(3, 90000));
+  const PrefixCache::Plan restored = c.plan(prompt, {}, false);
+  CHECK(restored.kind == PrefixCache::Plan::Restore && restored.restart == 12);
+  check_plan(restored, prompt);
+  c.release();
+  put(2, d);   // pressure must not hollow a line whose rows were detached
+  CHECK(!c.hollow_line(a, 12));
+  CHECK(c.detachable(0));
+  c.on_card(0, {}, 0);
+  CHECK(c.detachable(0));
+  std::printf("detached card lines: entries stay, pressure does not hollow them, and host restore still works OK\n");
+}
+
 int main() {
   test_state_sizes();
   test_card_lines();
+  test_detached_card_lines();
   test_used();
   test_old_snapshots();
   test_shared_snapshots();

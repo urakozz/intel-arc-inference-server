@@ -101,6 +101,8 @@ struct Options {
   // the prefix cache's byte budget (0 = off: reset() and a full prefill per
   // request, exactly the server before it) and the pinned host allocator it draws from.
   size_t prefix_cache_bytes = 0;
+  // --prompt-cache-min-tokens / B70_PROMPT_CACHE_MIN_TOKENS: complete prompt tokens required for cache eligibility.
+  uint32_t prompt_cache_min_tokens = 0;
   mqb::mnemosyne::HostAlloc* prefix_alloc = nullptr;
   // The disk tier behind the prefix cache (mqb/mnemosyne/prefix_disk.h): every entry also goes to a directory and survives eviction
   // from RAM and a restart. Off (an empty dir) by default; needs prefix_cache_bytes != 0.
@@ -232,6 +234,7 @@ class Server {
     // prefix session begun (restore + prefill).
     double t_generate = 0, t_rendered = 0, t_encoded = 0, t_begun = 0;
     mqb::mnemosyne::PrefixReport prefix;
+    bool prefix_cache_bypass = false;   // the minimum-token threshold bypassed the cache
     int slot = -1;         // the slot that served it (-1: never granted one)
     double t_granted = 0;  // the scheduler granted it a slot (steady seconds; 0: never)
     mqb::scheduler::SessionLookupCounts session_lookup;

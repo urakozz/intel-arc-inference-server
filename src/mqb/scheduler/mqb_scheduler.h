@@ -72,6 +72,8 @@ struct SchedulerOptions {
   bool kv_usage = false;
   // b70-serve's /v1/status: pool_status() kept current after every tick.
   bool pool_status = false;
+  // --prompt-cache-min-tokens: the complete effective prompt token count required for cache eligibility.
+  uint32_t prompt_cache_min_tokens = 0;
   // The places may hold an earlier scheduler's images (ServedCopy::set_media): each place's first request sets its own,
   // null for a text one. The server's restart after a control route, with a vision side.
   bool media_held = false;
@@ -104,6 +106,7 @@ struct Finish {
   uint32_t prompt_tokens = 0;
   uint32_t completion_tokens = 0;   // ids passed to on_token
   uint32_t cached_tokens = 0;       // prompt positions the grant reused
+  bool cache_bypass = false;        // the threshold bypassed the prefix cache for this request
   int slot = -1;                    // -1: never granted
   double granted = 0;               // the clock (SchedulerOptions::clock) at its first grant; 0: never granted
   double begun = 0;                 // ... when its prompt was in and its first id pending; 0: not reached
@@ -125,6 +128,8 @@ struct SchedRequest {
   // --prefix-split-last (a chat request): the prompt is read to len - 1 and its last id goes in with the first step, so
   // the prompt-end snapshot lies at len - 1. Only with a cache.
   bool split_last = false;
+  // Set once at submit from the complete effective prompt IDs; reused if this request is paused or recomputed.
+  bool cache_eligible = true;
   // the ids of the prompt's start that are the chat's system prompt and tools (mqb::chat::SystemEnd; 0: none): their end
   // is a snapshot point (SlotCacheIface::system_point)
   uint32_t system = 0;

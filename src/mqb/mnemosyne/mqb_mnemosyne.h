@@ -459,10 +459,19 @@ struct SlotCacheIface {
   // prompt call, settle() before it sleeps.
   virtual void settle() {}
   virtual void settle_ended() { settle(); }
+  // Whether already-started restore/save work still needs settlement. This does not authorize new cache eviction.
+  virtual bool pending() const { return false; }
   virtual void fail(uint32_t slot) = 0;  // the slot's session is unknown after an error
+  // Make the slot's resident session unknown without saving or evicting reusable entries. Prior restore/save copies
+  // finish first; the old card line stays reserved until the next cache-aware grant replaces it.
+  virtual void detach(uint32_t slot) = 0;
   // positions the slot's resident session holds (what a grant there would evict);
   // the grant prefers, among equal matches, the slot that holds least.
   virtual uint32_t held(uint32_t /*slot*/) { return 0; }
+  // Whether the slot's resident session is still valid after a cache operation that can invalidate it.
+  virtual bool resident_valid(uint32_t /*slot*/) const { return true; }
+  // Whether resetting this slot would leave only host copies of every reusable block.
+  virtual bool detachable(uint32_t /*slot*/) const { return true; }
   // positions of it a prompt must share to be that session's next turn: up to the restore point near its last prompt's
   // end. Such a prompt drops the answer alone (a turn without the thinking, the same prompt again), whose rows no other
   // prompt goes on from.
@@ -533,8 +542,12 @@ class PrefixSlots : public SlotCacheIface {
   void end(uint32_t slot) override;
   void settle() override;   // never throws: a copy that failed is said, its slot's session given up
   void settle_ended() override;
+  bool pending() const override { return !open_.empty() || filling_ != 0; }
   void fail(uint32_t slot) override;
+  void detach(uint32_t slot) override;
   uint32_t held(uint32_t slot) override;
+  bool resident_valid(uint32_t slot) const override { return slots_.at(slot).valid; }
+  bool detachable(uint32_t slot) const override { return cache_.detachable(slot); }
   uint32_t turn_from(uint32_t slot) override;
   uint32_t evict(uint32_t slot, uint32_t upto) override;
   void leaving(uint32_t slot, uint32_t upto) override;

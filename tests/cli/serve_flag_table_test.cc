@@ -1,11 +1,13 @@
 // b70-serve's flags by what a model is (cli/serve_flag_table.h), host only: a flag of a property the model lacks is
 // refused with the flag's name and what the model does instead; a flag only some models name is one line where it changes
 // nothing; a flag not given says nothing; every row names a flag once.
+#include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 
 #include "check.h"
+#include "cli/prompt_cache_min_tokens.h"
 #include "cli/serve_flag_table.h"
 
 using namespace cli::serve;
@@ -28,6 +30,31 @@ int main() {
   const ModelFlags experts{.model = "Experts", .takes = {"--host-experts", "--n-gram-location"}};
   const ModelFlags blind{.model = "Blind", .pictures = false};
   const ModelFlags routes{.model = "Routes", .writes = false, .chat = false, .pictures = false};
+
+  {   // CLI over environment, with the same unsigned 32-bit validation in both
+    const auto resolves = [](const cli::flags::Arg<uint32_t>& flag, const char* environment) {
+      return resolve_prompt_cache_min_tokens(flag, environment);
+    };
+    CHECK_EQ(resolves({}, nullptr), 0u);
+    CHECK_EQ(resolves({}, ""), 0u);
+    CHECK_EQ(resolves({}, "0"), 0u);
+    CHECK_EQ(resolves({}, "4096"), 4096u);
+    CHECK_EQ(resolves({}, "4294967295"), UINT32_MAX);
+    cli::flags::Arg<uint32_t> flag{7, true};
+    CHECK_EQ(resolves(flag, "not-a-number"), 7u);   // a given CLI value wins without reading the environment
+    flag = {0, true};
+    CHECK_EQ(resolves(flag, "4096"), 0u);           // explicit zero wins too
+    const auto rejects = [](const char* environment) {
+      try {
+        (void)resolve_prompt_cache_min_tokens(cli::flags::Arg<uint32_t>{}, environment);
+      } catch (const std::runtime_error&) {
+        return true;
+      }
+      return false;
+    };
+    for (const char* const value : {"-1", "abc", "1.0", "+1", " 1", "1 ", "4294967296", "999999999999999999999"})
+      CHECK(rejects(value));
+  }
 
   // nothing given: nothing said, by any model
   for (const ModelFlags* m : {&dense, &experts, &blind, &routes}) CHECK(check_flags(Flags{}, *m).empty());
@@ -83,6 +110,7 @@ int main() {
                            one([](Flags& f) { f.draft_model.given = true; }), one([](Flags& f) { f.prefix_cache_gb = "4"; }),
                            one([](Flags& f) { f.prefix_cache_disk = "/tmp"; }),
                            one([](Flags& f) { f.prefix_cache_disk_gb = "4"; }),
+                           one([](Flags& f) { f.prompt_cache_min_tokens = {64, true}; }),
                            one([](Flags& f) { f.prefix_split_last = true; }), one([](Flags& f) { f.session_record = true; }),
                            one([](Flags& f) { f.session_lookup = true; }), one([](Flags& f) { f.thinking_key_file = "k"; }),
                            one([](Flags& f) { f.log_requests = "/tmp"; })};
@@ -91,6 +119,9 @@ int main() {
       CHECK(why.starts_with("--") && why.contains(": Routes ") && why.ends_with("; drop the flag"));
       CHECK(check_flags(f, dense).empty());
     }
+    Flags zero_minimum;
+    zero_minimum.prompt_cache_min_tokens = {0, true};
+    CHECK(check_flags(zero_minimum, routes).empty());   // zero changes nothing, even on a model without a cache
     // what every model takes: the cards, the requests at once, the longest run, the traces
     Flags all;
     all.max_len = "8192";

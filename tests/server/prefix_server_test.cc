@@ -53,7 +53,7 @@ struct Fixture {
   // grid as the engines' 2048 is of 64, wide enough that the grid point (mqb::prefill::kGridMargin ids before the prompt's
   // end) of these tests' prompts lies above their last block end
   explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "", uint32_t grid = 1,
-                   bool recompute = false, size_t state_extra = 0, uint32_t places = 1)
+                   bool recompute = false, size_t state_extra = 0, uint32_t places = 1, uint32_t min_tokens = 0)
       : slots(models(places)) {
     engine.state_extra = state_extra;
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
@@ -66,6 +66,7 @@ struct Fixture {
     options.served_model = "mock-model";
     options.eos_ids = {248046};
     options.prefix_cache_bytes = cache_bytes;
+    options.prompt_cache_min_tokens = min_tokens;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = split;   // the mechanism tests run the opt-in split
     options.recompute_answers = recompute;
@@ -878,6 +879,108 @@ void test_places_that_copy() {
               "together (%.0f ms) OK\n", after);
 }
 
+
+// The minimum is the complete rendered prompt's token count, not its character count or output length. A request below
+// it does no cache restore or save, even when its system prefix is already cached; the next eligible request still hits.
+void test_min_tokens() {
+  const json longer_system = json::array({msg("system", words("sys", 40)), msg("user", words("question", 20))});
+  const json shorter = json::array({msg("system", words("sys", 40)), msg("user", "x")});
+  Fixture probe(0);
+  const auto count = [&](Fixture& f, const json& conversation) {
+    return f.tok.encode(f.tmpl.render(conversation, json::array(), false)).size();
+  };
+  const size_t long_n = count(probe, longer_system), short_n = count(probe, shorter);
+  CHECK(long_n > short_n + 1);
+  const uint32_t minimum = uint32_t(long_n);   // the long prompt is exactly at the boundary
+
+  Fixture on(kStore, true, "", 1, false, 0, 1, minimum), off(0, true, "", 1, false, 0, 1, minimum);
+  const auto both = [&](const json& conversation, uint32_t max_tokens = 5) {
+    const Fixture::Reply a = on.chat(conversation, max_tokens), b = off.chat(conversation, max_tokens);
+    CHECK_EQ(a.status, b.status);
+    CHECK_EQ(b.cached, 0u);   // the comparison server has no reusable cache
+    if (a.status == 200) {
+      CHECK(a.content == b.content);
+      CHECK(a.out_ids == b.out_ids);
+    }
+    return a;
+  };
+
+  const auto first = both(longer_system);
+  CHECK_EQ(first.prompt_ids.size(), long_n);
+  CHECK_EQ(first.cached, 0u);
+  CHECK(on.engine.state_saves != 0 || on.engine.kv_saved != 0);   // an eligible cold request stores
+  const auto second = both(longer_system);
+  CHECK(second.cached > 0);   // exactly N is eligible, including prefix reuse
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const size_t loads = on.engine.state_loads, kv = on.engine.kv_loaded;
+  const size_t saves = on.engine.state_saves, saved_kv = on.engine.kv_saved;
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto small = both(shorter);
+    CHECK_EQ(small.cached, 0u);   // no matching system prefix is reused below N
+    CHECK_EQ(on.engine.state_loads, loads);
+    CHECK_EQ(on.engine.kv_loaded, kv);
+    CHECK_EQ(on.engine.state_saves, saves);
+    CHECK_EQ(on.engine.kv_saved, saved_kv);
+  }
+  const auto after_small = both(longer_system);
+  CHECK(after_small.cached > 0);   // repeated small requests did not evict the eligible entry
+
+  // A failed call puts the same short request back through requeue/recompute. Its eligibility is the submit-time
+  // decision, not a new cache lookup or a new opportunity to store the recomputed prompt.
+  const size_t requeue_loads = on.engine.state_loads, requeue_kv = on.engine.kv_loaded;
+  const size_t requeue_saves = on.engine.state_saves, requeue_saved_kv = on.engine.kv_saved;
+  const uint32_t failed_call = on.engine.calls + 1;
+  on.engine.late_calls = {failed_call};
+  const auto recomputed = both(shorter);
+  on.engine.late_calls.clear();
+  CHECK_EQ(recomputed.status, 200);
+  CHECK_EQ(recomputed.cached, 0u);
+  CHECK(on.engine.calls > failed_call);   // the failed call was made again
+  CHECK_EQ(on.engine.state_loads, requeue_loads);
+  CHECK_EQ(on.engine.kv_loaded, requeue_kv);
+  CHECK_EQ(on.engine.state_saves, requeue_saves);
+  CHECK_EQ(on.engine.kv_saved, requeue_saved_kv);
+  CHECK(both(longer_system).cached > 0);
+
+  json above = longer_system;
+  above.push_back(msg("user", words("extra", 12)));
+  const auto above_first = both(above);
+  CHECK(above_first.status == 200);
+  CHECK(count(on, above) > minimum);   // above the boundary remains eligible
+  const auto above_second = both(above);
+  CHECK(above_second.cached > 0);
+
+  Fixture zero(kStore, true, "", 1, false, 0, 1, 0), zero_off(0, true, "", 1, false, 0, 1, 0);
+  const auto z1 = zero.chat(longer_system, 5), z2 = zero.chat(longer_system, 5);
+  const auto zo = zero_off.chat(longer_system, 5);
+  CHECK(z1.out_ids == zo.out_ids && z2.out_ids == zo.out_ids);
+  CHECK(z2.cached > 0);   // explicit zero preserves the old behavior
+
+  Fixture disabled(0, true, "", 1, false, 0, 1, minimum + 1), disabled_off(0, true, "", 1, false, 0, 1, minimum + 1);
+  const auto d1 = disabled.chat(shorter, 5), d2 = disabled.chat(shorter, 5);
+  const auto dout = disabled_off.chat(shorter, 5);
+  CHECK(d1.out_ids == dout.out_ids && d2.out_ids == dout.out_ids);
+  CHECK_EQ(d1.cached, 0u);
+  CHECK_EQ(d2.cached, 0u);
+  CHECK_EQ(disabled.alloc.live, size_t(0));
+
+  // A cache-enabled server that sees only short prompts never allocates reusable capacity. Its first exactly-N request
+  // afterwards is still cold, and the following one can hit it.
+  Fixture cold_small(kStore, true, "", 1, false, 0, 1, minimum), cold_small_off(0, true, "", 1, false, 0, 1, minimum);
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto small = cold_small.chat(shorter, 5), plain = cold_small_off.chat(shorter, 5);
+    CHECK_EQ(small.status, plain.status);
+    CHECK(small.out_ids == plain.out_ids);
+    CHECK_EQ(small.cached, 0u);
+    CHECK_EQ(cold_small.alloc.live, size_t(0));
+  }
+  CHECK_EQ(cold_small.chat(longer_system, 5).cached, 0u);
+  CHECK(cold_small.chat(longer_system, 5).cached > 0);
+  std::printf("minimum tokens: below %u bypasses lookup and save, exact/above and zero retain hits, disabled is unchanged\n",
+              minimum);
+}
+
 }  // namespace
 
 int main() {
@@ -888,6 +991,7 @@ int main() {
   test_system_end();
   test_system_prompt();
   test_conversation();
+  test_min_tokens();
   test_failure();
   test_late_partner();
   test_hang_up_mid_prompt();

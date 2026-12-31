@@ -15,6 +15,7 @@ same setting. The diagnostic and test variables are for development; leave them 
 | `ZE_AFFINITY_MASK` | every card | read by the Level Zero driver: the cards the process sees. With `ZE_AFFINITY_MASK=1` it sees only the second card, as device 0 |
 | `B70_HOST_MARGIN_GB` | `16` | Qwen4-35B-A3B and Qwen3.8-Flash-Next: the host memory in GiB, from 1 to 64, that stays free when the n-gram table, the host experts and the prefix cache are pinned. A host with 64 GB that runs Qwen4-35B-A3B with `--n-gram-location ram` may need a lower value, such as 4 |
 | `B70_LOOP_GUARD` | `on` | `off` turns the [repetition guard](#the-repetition-guard) of `b70-serve` off |
+| `B70_PROMPT_CACHE_MIN_TOKENS` | `0` | `b70-serve`'s `--prompt-cache-min-tokens` when the flag is not given: the minimum complete prompt token count eligible for the prefix cache. An empty value is unset; a given command-line flag, including explicit `0`, takes precedence |
 | `B70_KV_CACHE` | `bf16` | the default of `--kv-cache`: `bf16` or `int8` |
 | `XDG_CACHE_HOME` | `~/.cache` | the cache directory. `b70/session-lookup/` under it holds the session recordings (`--session-record`, `--session-lookup`), and `b70/` the record of the n-gram table's check |
 | `XDG_RUNTIME_DIR` | `/tmp` | where `--vision-sidecar on` makes the private directory of the daemon's socket |

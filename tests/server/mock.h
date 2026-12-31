@@ -328,6 +328,7 @@ struct StateMockEngine : MockModel {
   size_t state_extra = 0;   // bytes a saved state takes beside `state` (a model's are as large as thousands of rows)
   uint32_t p = 0;
   size_t prefilled = 0, ingested = 0, resets = 0, state_loads = 0, kv_loaded = 0;
+  size_t state_saves = 0, kv_saved = 0;
   std::shared_ptr<const mqb::media_tower::Placed> seen;    // the last set_media's that was not null
   size_t media_sets = 0;
   // The numbers of the calls (a prompt call, a step; from 1) whose second card came too late: the call throws and the
@@ -413,14 +414,20 @@ struct StateMockEngine : MockModel {
   uint32_t restore_grid() override { return grid; }
   size_t state_bytes() override { return sizeof state + state_extra; }
   size_t kv_bytes(uint32_t n) override { return size_t(n) * sizeof(uint32_t); }
-  void save_state(void* host) override { std::memcpy(host, &state, sizeof state); }
+  void save_state(void* host) override {
+    std::memcpy(host, &state, sizeof state);
+    ++state_saves;
+  }
   void load_state(const void* host, uint32_t at) override {
     std::memcpy(&state, host, sizeof state);
     p = at;
     lost = false;
     ++state_loads;
   }
-  void save_kv(uint32_t b, uint32_t e, void* host) override { std::memcpy(host, kv.data() + b, size_t(e - b) * 4); }
+  void save_kv(uint32_t b, uint32_t e, void* host) override {
+    std::memcpy(host, kv.data() + b, size_t(e - b) * 4);
+    kv_saved += e - b;
+  }
   void load_kv(uint32_t b, uint32_t e, const void* host) override {
     std::memcpy(kv.data() + b, host, size_t(e - b) * 4);
     kv_loaded += e - b;

@@ -19,6 +19,7 @@
 #include "cli/dropped_models.h"
 #include "cli/flags.h"
 #include "cli/max_len.h"
+#include "cli/prompt_cache_min_tokens.h"
 #include "cli/model_table.h"
 #include "cli/prefill_chunk.h"
 #include "mqb/serve/mqb_serve.h"
@@ -85,6 +86,13 @@ int run(int argc, char** argv) {
     throw std::runtime_error(why);
   options.otlp_traces_endpoint = f.otlp_traces_endpoint;
   options.prefix_split_last = f.prefix_split_last;
+  const char* const prompt_cache_min_environment = std::getenv("B70_PROMPT_CACHE_MIN_TOKENS");
+  options.prompt_cache_min_tokens =
+      resolve_prompt_cache_min_tokens(f.prompt_cache_min_tokens, prompt_cache_min_environment);
+  // check_flags() and the model table see the effective setting too, not just the command-line Arg's given bit.
+  f.prompt_cache_min_tokens.value = options.prompt_cache_min_tokens;
+  f.prompt_cache_min_tokens.given = f.prompt_cache_min_tokens.given ||
+                                    (prompt_cache_min_environment != nullptr && *prompt_cache_min_environment != '\0');
   options.recompute_answers = f.deterministic;
   if (const char* v = std::getenv("B70_LOOP_GUARD")) {   // an experiment switch: the guard is always on otherwise
     const std::string guard = v;

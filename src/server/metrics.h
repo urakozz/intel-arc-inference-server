@@ -117,6 +117,7 @@ class Metrics {
     double first_token = 0;               // 0: none came
     double finished = 0;
     bool prefix_cache = false;   // the prefix cache was on: its query and hit counters move only then, as vLLM's
+    bool prefix_cache_bypass = false;   // the minimum-token threshold bypassed lookup and storage
     std::string key;             // its API key's name (read only when keyed)
   };
   void finished(const Request& r);
