@@ -47,7 +47,7 @@ One engine runs every model. A model is a plug-in, its layers and one `config.js
 [The architecture](docs/04-architecture.md) describes each part.
 
 <div align="center">
-<a href="docs/04-architecture.md"><img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/architecture-rounded.png" width="900" alt="MQB, Modular Query Blocks: the models plug into one engine. MQBServe, MQBScheduler, Berghain, XMXCaesar, SpeculationEngine, MQBMnemosyne, MQBEngine, and UbersMeerFiber between the cards"></a>
+<a href="docs/04-architecture.md"><img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/architecture-rounded.png" width="900" alt="MQB, Modular Query Blocks: the models plug into one engine. MQBServe, MQBScheduler, MQBAndermatt, XMXCaesar, SpeculationEngine, MQBMnemosyne, MQBEngine, and UbersMeerFiber between the cards"></a>
 </div>
 
 ---

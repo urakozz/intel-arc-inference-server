@@ -32,10 +32,10 @@ Four words come up in every part:
 flowchart TD
     client([HTTP client]) --> server[server: APIs, chat templates, streaming]
     server --> scheduler[MQBScheduler: which request holds a place]
-    scheduler --> berghain[Berghain: what a round holds]
-    berghain --> caesar[XMXCaesar: reads prompts]
-    berghain --> spec[SpeculationEngine: drafts]
-    berghain --> engine[MQBEngine: runs the lists on the cards]
+    scheduler --> andermatt[MQBAndermatt: what a round holds]
+    andermatt --> caesar[XMXCaesar: reads prompts]
+    andermatt --> spec[SpeculationEngine: drafts]
+    andermatt --> engine[MQBEngine: runs the lists on the cards]
     caesar --> engine
     spec --> engine
     engine --> plugin[the model's plug-in]
@@ -58,7 +58,7 @@ A **copy** is the model once, on one card or split over several. `--parallel rep
 MQBScheduler (`src/mqb/scheduler/mqb_scheduler.h`) decides which request holds a **place**, one of the slots for a request on a
 copy. A request waits in a queue, is granted a place, has its prompt read and writes until it ends. When a place is
 granted, the scheduler asks how much of the prompt the engine already holds, in the prefix cache or in the place's last
-conversation. Each round it hands the requests of a copy to Berghain and passes on what each got. A request that is
+conversation. Each round it hands the requests of a copy to MQBAndermatt and passes on what each got. A request that is
 cancelled leaves at the next round and never stalls the others.
 
 The rules that depend on a request's text run inside the round, between the model's answer and what the request keeps:
@@ -68,9 +68,10 @@ holds afterwards is exactly the prompt and the ids it wrote.
 With several copies each one steps on a thread of its own. A new request goes to the copy with a free place that holds
 the longest start of it, else to the least busy one.
 
-### Berghain
+### MQBAndermatt
 
-Berghain (`src/mqb/berghain`) batches the requests. A **round** is one turn of a copy's cards for every request on it:
+MQBAndermatt (`src/mqb/berghain`) batches the requests. A **round** is one turn of a copy's cards for every request on
+it:
 
 1. one call of the prompts that wait,
 2. one draft pass, in which a drafter proposes tokens,
@@ -113,7 +114,7 @@ lost and leaves the others as they were.
 A **drafter** is a small model, or a part of the large one, that proposes the next tokens. SpeculationEngine
 (`src/mqb/speculation`) runs every drafter of every model: it loads and unloads it, keeps its memory per
 conversation, drafts for several requests, on one card or several, feeds it the rows a step kept and the rows of a
-prompt, and returns drafts with their probabilities. How many drafts a request gets is Berghain's decision.
+prompt, and returns drafts with their probabilities. How many drafts a request gets is MQBAndermatt's decision.
 
 Two things plug into it:
 
@@ -142,9 +143,9 @@ MQBEngine (`src/mqb/engine`) is what computes on the cards. It has two layers, n
   after a step, what a request keeps, and a conversation's position, pages and bytes.
 
 The model's lists are a table of data: how many rows each one computes, for how many requests, from which position, and
-how its rows are dealt to the requests. Berghain picks a row of that table and the card engine runs exactly that list.
-A list is recorded once, with its buffers and dispatch sizes fixed; per step the host writes the ids and positions, and
-reads the new ids back.
+how its rows are dealt to the requests. MQBAndermatt picks a row of that table and the card engine runs exactly that
+list. A list is recorded once, with its buffers and dispatch sizes fixed; per step the host writes the ids and
+positions, and reads the new ids back.
 
 `src/mqb/engine/copy.h` puts a whole copy together from a model's plug-in: the model's share on each card, the card
 engines, the conductor and, on top of them, XMXCaesar and SpeculationEngine.
@@ -231,7 +232,7 @@ A model is a folder, `src/model/<model>/`, with its settings file and one object
 |---|---|
 | what the model is: name, sizes, trained context, drafters, prompt passes, KV cache forms, image and sound input, its own options | MQBServe and the programs |
 | how much card memory a share takes, before anything is loaded | MQBServe, for the plan |
-| its lists as a table: rows, requests, positions, the deal | Berghain, through MQBEngine |
+| its lists as a table: rows, requests, positions, the deal | MQBAndermatt, through MQBEngine |
 | the launches of a list, recorded into a list it is handed | the card engine |
 | which words the host writes before a step and reads after it | the card engine |
 | where a conversation's state and KV rows lie, as pieces of memory | the card engine and MQBMnemosyne's copier |
@@ -462,7 +463,7 @@ src/
   mqb/                 the engine, the same for every model:
     serve/             MQBServe: the start, the copies, the memory plan
     scheduler/         MQBScheduler: the queue, the places, the sampler
-    berghain/          Berghain: the rounds, the drafting plan, the prompts' turns
+    berghain/          MQBAndermatt: the rounds, the drafting plan, the prompts' turns
     engine/            MQBEngine: the conductor, the card engine, a copy of a model
     prefill/           XMXCaesar: the prompt pass
     speculation/       SpeculationEngine and the drafter kinds

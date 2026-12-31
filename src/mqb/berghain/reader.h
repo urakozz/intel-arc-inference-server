@@ -8,7 +8,7 @@
 //   be such a call goes with the rows before it.
 // - A burst (prompts that waited together when the first of them was granted) is read in turn in whole calls: its
 //   answers start one after the other and get one round between two calls. An answer that is not of the burst is owed
-//   the short calls.
+//   the short calls. A prompt whose rest fits one call goes before the long ones, at most every second call.
 // A prompt is cut at fixed points of its own (Reading::points), however many rows a call takes: a run holds whole cuts
 // or lies inside one.
 #include <cstdint>
@@ -78,6 +78,7 @@ class Reader {
   const Book& book_;
   const PromptFacts& facts_;
   bool oldest_last_ = false;   // the last call beside answers was the oldest prompt's
+  bool passed_ = false;        // the last call was a short prompt's that went before the oldest
 };
 
 }  // namespace mqb::berghain

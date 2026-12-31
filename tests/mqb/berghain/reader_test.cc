@@ -143,6 +143,33 @@ void test_burst() {
   CHECK(older.pause <= Reader::kCallMs + fake::kRoundMs);
 }
 
+// A short prompt that comes while a burst of long ones is read starts within two calls, also where the oldest prompt's
+// call would take all its rows, and the long ones end no later than its rows and its answer cost.
+void test_short() {
+  for (const bool reads_on : {false, true}) {
+    double end[2] = {0, 0};
+    for (const bool with : {false, true}) {
+      fake::Fake f(17);
+      f.drafters.facts_.clear();
+      f.prompts.facts_.reads_on = reads_on;
+      fake::Serve s(f, {.copies = false, .plain_share = fake::kShare});
+      std::vector<uint32_t> points;
+      for (uint32_t p = 2048; p < 17000; p += 2048) points.push_back(p);
+      for (uint32_t r = 0; r < 6; ++r)
+        s.jobs.push_back({.request = r, .prompt = 17000, .ids = 100, .burst = 1, .points = points});
+      if (with) s.jobs.push_back({.request = 6, .prompt = 3000, .ids = 20, .arrives = 100.0, .burst = 2});
+      s.run([] { return false; });
+      for (uint32_t r = 0; r < 6; ++r) end[with] = std::max(end[with], s.jobs[r].first_ms);
+      if (!with) continue;
+      const double whole = 20 + 0.09 * (reads_on ? 17000 : f.prompts.facts_.most_rows);
+      std::printf("a prompt of 3,000 beside 6 of 17,000 ids%s: first id after %.0f ms, the last long one's after %.0f ms (%.0f "
+                  "without it)\n", reads_on ? ", read on" : "", s.jobs[6].first_ms - 100, end[1], end[0]);
+      CHECK(s.jobs[6].first_ms - 100 <= 1.5 * whole + whole + 2 * fake::kRoundMs);
+      CHECK(end[1] <= 1.15 * end[0]);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -150,5 +177,6 @@ int main() {
   test_least_rate();
   test_no_least();
   test_burst();
+  test_short();
   std::printf("berghain reader_test: ok\n");
 }

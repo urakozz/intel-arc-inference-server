@@ -87,7 +87,17 @@ Reader::Call Reader::plan(std::span<const Reading> prompts, std::span<const uint
     oldest_last_ = first == 0;
   }
   uint32_t most = facts_.most_rows;
-  if (call.owed) {
+  // Nobody is owed: a prompt whose rest fits one call does not wait for the long ones before it. The oldest has the call
+  // after it.
+  const auto fits = [&](uint32_t i) { return prompts[i].ids.size() <= facts_.most_rows; };
+  uint32_t passes = 0;
+  if (!call.owed && !passed_ && !prompts[0].alone && !prompts[0].reads && !fits(0))
+    for (uint32_t i = 1; i < prompts.size() && passes == 0; ++i)
+      if (!prompts[i].alone && !prompts[i].reads && fits(i)) passes = i;
+  passed_ = passes != 0;
+  if (passed_) {
+    first = passes;
+  } else if (call.owed) {
     const uint32_t worth = book_.prompt_rows_at(kLeastRate, pos[first]), left = uint32_t(prompts[first].ids.size());
     most = std::max(book_.prompt_rows(kCallMs, pos[first]), worth);
     if (left > most && left - most < worth) most = std::min(left, facts_.most_rows);
