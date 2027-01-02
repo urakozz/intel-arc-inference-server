@@ -8,7 +8,8 @@
 //
 // The loader picks the samples (each block's first and last word and one every 1 MiB,
 // so every 2 MiB page of every arena and mirror is read) and keeps the checkpoint's words beside them; the engine
-// compares. Runs once, at engine construction, with the host indirect-access flag the MoE launches set.
+// compares. Runs once, at engine construction, over the words in card memory; the engine checks the host mirror's
+// words on the CPU (model/qwen4/load_check.cc).
 //
 // Plain OpenCL C (no sub-group functions).
 #define WG_CHECK 64

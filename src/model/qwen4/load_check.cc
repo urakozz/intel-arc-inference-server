@@ -1,7 +1,9 @@
 #include "model/qwen4/load_check.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -65,39 +67,72 @@ void check_pages(l0::Context& ctx, const Q4LoadedModel& m, uint32_t rank) {
     }
 }
 
+[[noreturn]] void expert_mismatch(const Q4LoadedModel& m, const Q4DevicePart& p, uint32_t rank, uint32_t g) {
+  const uint32_t experts = m.desc.experts;
+  const uint32_t l = p.check_idx[g] / (2 * experts), e = p.check_idx[g] % (2 * experts);
+  const mqb::experts::Tier& tier = rank ? m.tier1 : m.tier;
+  throw std::runtime_error(std::format(
+      "card {} reads layer {}'s expert {} ({} block, in {} memory) at byte {} as a different word than the "
+      "checkpoint's: the upload or its address in the table is wrong, or a pinned page is aliased or unmapped. Load "
+      "again; if it repeats, report it with this line",
+      rank, l, e % experts, e < experts ? "gate and up" : "down", tier.resident(l, e % experts) ? "card" : "host",
+      p.check_off[g]));
+}
+
 void check_experts(l0::Context& ctx, const Q4LoadedModel& m, uint32_t rank) {
   const Q4DevicePart& p = m.parts[rank];
   const uint32_t n = uint32_t(p.check_words.size()), experts = m.desc.experts;
   if (n == 0 || p.check_idx.size() != n || p.check_off.size() != n || !p.experts.table())
     throw std::logic_error(std::format("card {} holds an experts' table and no words to check it by", rank));
-  l0::Mem idx(ctx, l0::MemKind::Device, size_t(n) * 4), off(ctx, l0::MemKind::Device, size_t(n) * 4),
-      out(ctx, l0::MemKind::Device, size_t(n) * 8);
+  const mqb::experts::Tier& tier = rank ? m.tier1 : m.tier;
   l0::CmdList now = l0::CmdList::immediate(ctx);
-  now.copy(idx.ptr(), p.check_idx.data(), size_t(n) * 4);
-  now.copy(off.ptr(), p.check_off.data(), size_t(n) * 4);
+  // The host mirror is CPU memory the loader just filled: verify its words on the host. A kernel reading these
+  // addresses through the table in this early launch faults on the host pages (DEVICE_LOST, xe -ENOENT/-EINVAL) for
+  // multi-GB mirrors; the card's words go through the kernel and its table as before.
+  const size_t table_words = p.experts.part().layers.size() * 2 * size_t(experts);
+  std::vector<uint64_t> table(table_words);
+  if (table_words != 0) now.copy(table.data(), p.experts.table(), table_words * 8);
+  std::vector<uint32_t> card_idx, card_off, card_g;
+  card_idx.reserve(n), card_off.reserve(n), card_g.reserve(n);
+  for (uint32_t g = 0; g < n; ++g) {
+    const uint32_t entry = p.check_idx[g];
+    const uint32_t l = entry / (2 * experts), e = (entry % (2 * experts)) % experts;
+    if (tier.resident(l, e)) {
+      card_idx.push_back(entry), card_off.push_back(p.check_off[g]), card_g.push_back(g);
+      continue;
+    }
+    if (entry >= table_words)
+      throw std::logic_error(std::format("card {} checks table entry {} of {}", rank, entry, table_words));
+    const uint64_t at = table[entry] + p.check_off[g];
+    const mqb::experts::Layer& layer = p.experts.part().layers.at(l);
+    const uint64_t base = reinterpret_cast<uint64_t>(layer.host.base);
+    if (!layer.host.base || at < base || at - base + sizeof(uint64_t) > layer.host.bytes)
+      throw std::runtime_error(std::format(
+          "card {}'s experts' table points layer {}'s expert {} ({} block, in host memory) at {:#x}, outside its mirror",
+          rank, l, e, entry % (2 * experts) < experts ? "gate and up" : "down", at));
+    uint64_t got = 0;
+    std::memcpy(&got, reinterpret_cast<const void*>(static_cast<uintptr_t>(at)), sizeof got);
+    if (got != p.check_words[g]) expert_mismatch(m, p, rank, g);
+  }
+  if (card_idx.empty()) return;
+  const uint32_t words = uint32_t(card_idx.size());
+  l0::Mem idx(ctx, l0::MemKind::Device, size_t(words) * 4), off(ctx, l0::MemKind::Device, size_t(words) * 4),
+      out(ctx, l0::MemKind::Device, size_t(words) * 8);
+  now.copy(idx.ptr(), card_idx.data(), size_t(words) * 4);
+  now.copy(off.ptr(), card_off.data(), size_t(words) * 4);
   l0::Module module(ctx, kernels::path(kernels::experts::expert_check_variant()));
   l0::Kernel k = module.kernel("experts_load_check");
   k.group_size(kernels::experts::kExpertCheckWg);
-  k.indirect_host();   // the host's experts are reached through the table, as the step's launches reach them
   k.arg_ptr(0, p.experts.table());
   k.arg_ptr(1, idx.ptr());
   k.arg_ptr(2, off.ptr());
   k.arg_ptr(3, out.ptr());
-  k.arg<uint32_t>(4, n);
-  now.launch(k, (n + kernels::experts::kExpertCheckWg - 1) / kernels::experts::kExpertCheckWg);
-  std::vector<uint64_t> got(n);
-  now.copy(got.data(), out.ptr(), size_t(n) * 8);
-  for (uint32_t g = 0; g < n; ++g)
-    if (got[g] != p.check_words[g]) {
-      const uint32_t l = p.check_idx[g] / (2 * experts), e = p.check_idx[g] % (2 * experts);
-      const mqb::experts::Tier& tier = rank ? m.tier1 : m.tier;
-      throw std::runtime_error(std::format(
-          "card {} reads layer {}'s expert {} ({} block, in {} memory) at byte {} as a different word than the "
-          "checkpoint's: the upload or its address in the table is wrong, or a pinned page is aliased or unmapped. Load "
-          "again; if it repeats, report it with this line",
-          rank, l, e % experts, e < experts ? "gate and up" : "down", tier.resident(l, e % experts) ? "card" : "host",
-          p.check_off[g]));
-    }
+  k.arg<uint32_t>(4, words);
+  now.launch(k, (words + kernels::experts::kExpertCheckWg - 1) / kernels::experts::kExpertCheckWg);
+  std::vector<uint64_t> got(words);
+  now.copy(got.data(), out.ptr(), size_t(words) * 8);
+  for (uint32_t i = 0; i < words; ++i)
+    if (got[i] != p.check_words[card_g[i]]) expert_mismatch(m, p, rank, card_g[i]);
 }
 }  // namespace
 
